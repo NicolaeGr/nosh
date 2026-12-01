@@ -39,7 +39,7 @@ window.LockScreen {
     border: 0.0625em solid @bar_surface_edge;
     border-radius: 0 1.5em 0 1.5em;
     box-shadow:
-        0 2em 6em rgba(0, 0, 0, 0.45),
+        -2em 2em 6em rgba(0, 0, 0, 0.45),
         inset 0 0.0625em 0 @bar_highlight;
 }
 

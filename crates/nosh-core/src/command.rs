@@ -156,6 +156,9 @@ pub enum Command {
     },
     MenuReload(String),
     MenuClose(String),
+    /// Forwarded to the panel feed script as `open` and `close`.
+    PanelFeedOpened,
+    PanelFeedClosed,
 }
 
 /// The idle inhibitor command behind a routed [`Command`].
@@ -186,10 +189,11 @@ pub enum Service {
     Auth,
     Polkit,
     Power,
+    PanelFeed,
 }
 
 impl Service {
-    pub const COUNT: usize = 14;
+    pub const COUNT: usize = 15;
 }
 
 impl Command {
@@ -254,6 +258,7 @@ impl Command {
             Self::AuthAuthenticate { .. } => Service::Auth,
             Self::PolkitRespond { .. } | Self::PolkitCancel { .. } => Service::Polkit,
             Self::PowerAction(_) => Service::Power,
+            Self::PanelFeedOpened | Self::PanelFeedClosed => Service::PanelFeed,
         }
     }
 
@@ -455,6 +460,8 @@ mod tests {
             ),
             (Command::MenuReload("apps".to_string()), Service::Menu),
             (Command::MenuClose("apps".to_string()), Service::Menu),
+            (Command::PanelFeedOpened, Service::PanelFeed),
+            (Command::PanelFeedClosed, Service::PanelFeed),
             (Command::NotificationDismiss(3), Service::Notifications),
             (Command::NotificationExpire(3), Service::Notifications),
             (

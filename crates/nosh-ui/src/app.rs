@@ -11,8 +11,8 @@ use nosh_core::{
     volume_icon, AudioEndpoint, AudioEvent, AudioModel, AuthEvent, BatteryEvent, BatteryModel,
     BrightnessDevice, BrightnessEvent, ChangeOrigin, Command, Core, DimReason, EndpointKind, Event,
     IdleInhibitEvent, IdleInhibitState, LayoutPreset, MediaEvent, MediaModel, MenuEvent,
-    MonitorEvent, NetworkEvent, NetworkModel, NotificationEvent, PolkitEvent, PowerEvent,
-    PowerModel, PowerProfilesEvent, PowerProfilesModel, SessionLockEvent, SystemStats,
+    MonitorEvent, NetworkEvent, NetworkModel, NotificationEvent, PanelFeedEvent, PolkitEvent,
+    PowerEvent, PowerModel, PowerProfilesEvent, PowerProfilesModel, SessionLockEvent, SystemStats,
     SystemStatsEvent, TrayEvent, TrayItemModel, TrayMenu, WorkspaceEvent, WorkspaceSnapshot,
     BRIGHTNESS_STEP, DIM_PERCENT, VOLUME_STEP,
 };
@@ -372,6 +372,10 @@ impl Ui {
                 *self.stats.borrow_mut() = stats;
                 self.render_stats();
             }
+            Event::PanelFeed(PanelFeedEvent::Snapshot(snapshot)) => {
+                self.center_panel.set_feed(Some(&snapshot));
+            }
+            Event::PanelFeed(PanelFeedEvent::Unavailable) => self.center_panel.set_feed(None),
             Event::Audio(event) => self.apply_audio_event(event),
             Event::Brightness(event) => self.apply_brightness_event(event),
             Event::Battery(event) => self.apply_battery_event(event),
@@ -692,6 +696,12 @@ impl Ui {
     fn apply_menu_event(&self, event: MenuEvent) {
         match event {
             MenuEvent::Opened { id, menu } => {
+                // A menu requested just before the lock must not map a new
+                // surface under it.
+                if self.lock_screen.is_locked() {
+                    self.core.send(Command::MenuClose(id));
+                    return;
+                }
                 refresh_user_style();
                 self.menus
                     .borrow_mut()
@@ -742,6 +752,12 @@ impl Ui {
     fn lock(&self) {
         self.quick_settings.close();
         self.power_menu.close();
+        // Closing the centre panel also sends `close` to the panel feed script.
+        self.center_panel.close_now();
+        let menus = self.menus.borrow_mut().close_all();
+        for id in menus {
+            self.core.send(Command::MenuClose(id));
+        }
         // A prompt opened before the lock must not wait behind the lock screen.
         self.polkit_prompt.cancel();
         self.lock_screen.lock();

@@ -21,6 +21,7 @@ pub mod monitors;
 pub mod network;
 pub mod notifications;
 pub mod origin;
+pub mod panel_feed;
 pub mod paths;
 pub mod polkit;
 pub mod power;
@@ -99,6 +100,10 @@ pub use notifications::{
     NotificationState, NotificationStore, OwnDaemonBackend, Urgency, DEFAULT_CAPABILITIES,
 };
 pub use origin::ChangeOrigin;
+pub use panel_feed::{
+    load_panel_feed_config, FeedCard, FeedPoint, FeedSnapshot, PanelFeedConfig, PanelFeedEvent,
+    PanelFeedService,
+};
 pub use paths::{HyprlandPaths, NoshPaths};
 pub use polkit::{
     AgentRequest, HelperMessage, HelperSession, Identity, PolkitAgentBackend, PolkitBackend,

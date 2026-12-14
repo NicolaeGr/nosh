@@ -8,6 +8,7 @@ use crate::monitors::MonitorLayout;
 use crate::network::model::NetworkModel;
 use crate::notifications::model::{ClosedReason, Notification, NotificationModel};
 use crate::origin::ChangeOrigin;
+use crate::panel_feed::model::FeedSnapshot;
 use crate::polkit::model::PolkitEvent;
 use crate::power::model::{PowerAction, PowerModel};
 use crate::power_profiles::model::PowerProfilesModel;
@@ -25,6 +26,7 @@ pub enum Event {
     Brightness(BrightnessEvent),
     Battery(BatteryEvent),
     SystemStats(SystemStatsEvent),
+    PanelFeed(PanelFeedEvent),
     IdleInhibit(IdleInhibitEvent),
     PowerProfiles(PowerProfilesEvent),
     Network(NetworkEvent),
@@ -139,6 +141,14 @@ pub enum BatteryEvent {
 pub enum SystemStatsEvent {
     /// A fresh CPU and memory sample.
     Changed(SystemStats),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum PanelFeedEvent {
+    /// The script's latest output.
+    Snapshot(FeedSnapshot),
+    /// The script is not running. Sent only when a feed is configured.
+    Unavailable,
 }
 
 #[derive(Debug, Clone)]

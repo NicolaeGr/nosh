@@ -16,6 +16,7 @@ use crate::menu::service::{MenuService, MenuServiceConfig};
 use crate::monitors::service::{MonitorService, MonitorServiceConfig};
 use crate::network::service::{NetworkService, NetworkServiceConfig};
 use crate::notifications::service::{NotificationService, NotificationServiceConfig};
+use crate::panel_feed::{load_panel_feed_config, PanelFeedConfig, PanelFeedService};
 use crate::polkit::service::PolkitService;
 use crate::power::service::{PowerService, PowerServiceConfig};
 use crate::power_profiles::service::{PowerProfilesService, PowerProfilesServiceConfig};
@@ -32,6 +33,7 @@ pub struct CoreSettings {
     pub brightness: BrightnessServiceConfig,
     pub battery: BatteryServiceConfig,
     pub stats: SystemStatsServiceConfig,
+    pub panel_feed: PanelFeedConfig,
     pub idle_inhibit: IdleInhibitServiceConfig,
     pub power_profiles: PowerProfilesServiceConfig,
     pub network: NetworkServiceConfig,
@@ -70,6 +72,12 @@ impl Core {
                     Ok(config) => settings.menu.menus = config.menus,
                     Err(error) => tracing::error!(%error, "the menu config could not be loaded"),
                 }
+                match load_panel_feed_config(&paths.config_dir) {
+                    Ok(config) => settings.panel_feed = config,
+                    Err(error) => {
+                        tracing::error!(%error, "the panel feed config could not be loaded")
+                    }
+                }
                 settings.menu.paths = Some(paths.clone());
                 settings.notifications.paths = Some(paths);
             }
@@ -97,6 +105,7 @@ impl Core {
         let (brightness_commands, brightness_receiver) = async_channel::bounded(COMMAND_CAPACITY);
         let (battery_commands, battery_receiver) = async_channel::bounded(COMMAND_CAPACITY);
         let (stats_commands, stats_receiver) = async_channel::bounded(COMMAND_CAPACITY);
+        let (panel_feed_commands, panel_feed_receiver) = async_channel::bounded(COMMAND_CAPACITY);
         let (idle_inhibit_commands, idle_inhibit_receiver) =
             async_channel::bounded(COMMAND_CAPACITY);
         let (power_profiles_commands, power_profiles_receiver) =
@@ -133,6 +142,7 @@ impl Core {
                                 auth_commands,
                                 polkit_commands,
                                 power_commands,
+                                panel_feed_commands,
                             ],
                             _passive: vec![battery_commands, stats_commands],
                         },
@@ -154,6 +164,8 @@ impl Core {
                         .run(battery_receiver, service_events.clone());
                     let stats = SystemStatsService::from_env_with(settings.stats)
                         .run(stats_receiver, service_events.clone());
+                    let panel_feed = PanelFeedService::new(settings.panel_feed)
+                        .run(panel_feed_receiver, service_events.clone());
                     let idle_inhibit = IdleInhibitService::from_env_with(settings.idle_inhibit)
                         .run(idle_inhibit_receiver, service_events.clone());
                     let power_profiles =
@@ -187,6 +199,7 @@ impl Core {
                         brightness,
                         battery,
                         stats,
+                        panel_feed,
                         idle_inhibit,
                         power_profiles,
                         network,
@@ -290,6 +303,7 @@ mod tests {
         let (auth_tx, _auth_rx) = async_channel::unbounded();
         let (polkit_tx, _polkit_rx) = async_channel::unbounded();
         let (power_tx, _power_rx) = async_channel::unbounded();
+        let (panel_feed_tx, _panel_feed_rx) = async_channel::unbounded();
 
         let task = tokio::spawn(route_commands(
             public_rx,
@@ -309,6 +323,7 @@ mod tests {
                     auth_tx,
                     polkit_tx,
                     power_tx,
+                    panel_feed_tx,
                 ],
                 _passive: vec![battery_tx, stats_tx],
             },

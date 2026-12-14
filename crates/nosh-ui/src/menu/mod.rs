@@ -92,6 +92,18 @@ impl MenuManager {
             window.destroy();
         }
     }
+
+    /// Destroys every open menu window and returns their ids, so the caller
+    /// can end the matching core sessions.
+    pub fn close_all(&mut self) -> Vec<String> {
+        self.windows
+            .drain()
+            .map(|(id, window)| {
+                window.destroy();
+                id
+            })
+            .collect()
+    }
 }
 
 struct MenuWindow {

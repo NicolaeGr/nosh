@@ -304,8 +304,15 @@ unsafe extern "C" fn conversation(
         });
     }
 
-    *responses = answers.as_mut_ptr();
-    std::mem::forget(answers);
+    // PAM frees the array with `free`, so it must come from the C allocator,
+    // not from Rust's, which need not be malloc.
+    let array = libc::calloc(count, std::mem::size_of::<PamResponse>()).cast::<PamResponse>();
+    if array.is_null() {
+        free_answers(&mut answers);
+        return PAM_CONV_ERR;
+    }
+    std::ptr::copy_nonoverlapping(answers.as_ptr(), array, count);
+    *responses = array;
     PAM_SUCCESS
 }
 

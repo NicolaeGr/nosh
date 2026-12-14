@@ -349,12 +349,23 @@ async fn sender_is_root(connection: &zbus::Connection, header: &Header<'_>) -> b
 /// change it. The uid from the request, or the agent's own uid, is resolved
 /// through NSS the same way polkit resolves it.
 fn identity_username(identities: &[Identity]) -> Option<String> {
-    identities
+    username_for(select_uid(identities, current_uid()))
+}
+
+/// The uid to authenticate as. polkitd lists every admin when an action needs
+/// admin rights, in no particular order, so the session user wins whenever it
+/// is listed; otherwise the prompt would ask for another admin's password.
+fn select_uid(identities: &[Identity], current: u32) -> u32 {
+    let users: Vec<u32> = identities
         .iter()
         .filter(|identity| identity.kind == "unix-user")
-        .find_map(|identity| identity.uid)
-        .or_else(|| Some(current_uid()))
-        .and_then(username_for)
+        .filter_map(|identity| identity.uid)
+        .collect();
+    if users.contains(&current) {
+        current
+    } else {
+        users.first().copied().unwrap_or(current)
+    }
 }
 
 fn dbus_error(error: zbus::Error) -> BackendError {
@@ -403,5 +414,30 @@ mod tests {
             Identity::unix_user(current_uid()),
         ];
         assert_eq!(identity_username(&identities), username_for(current_uid()));
+    }
+
+    #[test]
+    fn the_session_user_wins_over_an_earlier_admin() {
+        let identities = [
+            Identity::unix_user(0),
+            Identity::unix_user(1001),
+            Identity::unix_user(1000),
+        ];
+        assert_eq!(select_uid(&identities, 1000), 1000);
+    }
+
+    #[test]
+    fn another_admin_is_used_when_the_session_user_is_not_listed() {
+        let identities = [Identity::unix_user(1001), Identity::unix_user(0)];
+        assert_eq!(select_uid(&identities, 1000), 1001);
+    }
+
+    #[test]
+    fn no_user_identity_falls_back_to_the_session_user() {
+        let identities = [Identity {
+            kind: "unix-group".to_string(),
+            uid: None,
+        }];
+        assert_eq!(select_uid(&identities, 1000), 1000);
     }
 }

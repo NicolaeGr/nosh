@@ -1,4 +1,5 @@
-//! The centre island panel: notifications, calendar, and media.
+//! The centre island panel: notifications, calendar, room temperatures, and
+//! media.
 //!
 //! The panel is a transparent overlay window with a single card. The card
 //! starts at the measured centre island, grows to the panel size with an
@@ -7,6 +8,7 @@
 //! so they travel to opposite corners while the card grows.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime};
@@ -16,7 +18,9 @@ use gtk::glib;
 use gtk::prelude::*;
 use gtk4 as gtk;
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
-use nosh_core::{Command, Core, MediaModel, Notification, Urgency};
+use nosh_core::{
+    Command, Core, FeedCard, FeedPoint, FeedSnapshot, MediaModel, Notification, Urgency,
+};
 
 use crate::notifications::{format_time, set_body_markup, NotificationHistory};
 
@@ -35,6 +39,8 @@ const ART_SQUARE: i32 = 168;
 /// Players publish the art URL before they finish writing the file, so a
 /// failed read is retried once a second for this many ticks.
 const ART_RETRIES: u8 = 10;
+/// How far past now a feed point may be stamped and still be drawn.
+const FUTURE_TOLERANCE: Duration = Duration::from_secs(60);
 /// The browser art fallback accepts files modified this close to the track
 /// change, which covers the browser writing the image just before it reports
 /// the new track.
@@ -55,6 +61,19 @@ const DAY_CELL: i32 = 21;
 /// The calendar column keeps one third of the panel content width. The panel
 /// padding and divider take the rest.
 const CALENDAR_COLUMN_WIDTH: i32 = 176;
+/// Cards that fit in the calendar column.
+const FEED_CARDS: usize = 3;
+/// The graph fills what the calendar column leaves below the cards: about
+/// 55px in a five-row month and 35px in a six-row one. Below this it would
+/// be unreadable.
+const GRAPH_MIN_HEIGHT: i32 = 24;
+/// Room on the graph's right for the min and max labels.
+const GRAPH_GUTTER: f64 = 24.0;
+/// Keeps the line from reaching the graph's top and bottom edges.
+const GRAPH_PAD_Y: f64 = 3.0;
+/// The smallest value span the graph scales to, so noise on a steady reading
+/// stays a nearly flat line.
+const GRAPH_MIN_SPAN: f64 = 0.5;
 
 /// Which tab the panel shows.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -104,6 +123,7 @@ pub struct CenterPanelWindow {
 }
 
 struct Inner {
+    core: Rc<Core>,
     window: gtk::ApplicationWindow,
     card: gtk::Overlay,
     viewport: gtk::ScrolledWindow,
@@ -165,7 +185,7 @@ impl CenterPanelWindow {
         media.set_can_target(false);
 
         let (content, stack, calendar, media_view, notifications_view) =
-            build_content(core, history);
+            build_content(Rc::clone(&core), history);
         content.set_can_target(false);
 
         let viewport = gtk::ScrolledWindow::new();
@@ -194,6 +214,7 @@ impl CenterPanelWindow {
         window.set_child(Some(&background));
 
         let inner = Rc::new(Inner {
+            core,
             window,
             card,
             viewport,
@@ -278,6 +299,27 @@ impl CenterPanelWindow {
         self.inner.state.get() != State::Closed
     }
 
+    /// Closes without the animation. Used when the session locks: the lock
+    /// can stop the frame clock of covered surfaces, and an animated close
+    /// would then never finish.
+    pub fn close_now(&self) {
+        let inner = &self.inner;
+        match inner.state.get() {
+            State::Closed => return,
+            // Already told the panel feed; just cancel the animation.
+            State::Closing => inner.generation.set(inner.generation.get().wrapping_add(1)),
+            _ => {
+                begin_close(inner);
+            }
+        }
+        finish_close(inner);
+    }
+
+    /// Shows the panel feed section. `None` means the script is not running.
+    pub fn set_feed(&self, snapshot: Option<&FeedSnapshot>) {
+        self.inner.calendar.set_feed(snapshot);
+    }
+
     /// Rebuilds the notification list after the history changed.
     pub fn refresh_notifications(&self) {
         self.inner.notifications_view.refresh();
@@ -358,6 +400,7 @@ impl CenterPanelWindow {
         self.inner.media.add_css_class("is-open");
         self.inner.stack.set_visible_child_name(tab_name(tab));
         self.inner.calendar.render();
+        self.inner.core.send(Command::PanelFeedOpened);
         self.inner.notifications_view.refresh();
         *self.inner.restore.borrow_mut() = Some(Box::new(restore));
 
@@ -449,18 +492,7 @@ fn close_window(inner: &Rc<Inner>) {
     let from_media_top = inner.media.margin_top();
     let collapsed = inner.collapsed.get();
 
-    inner.state.set(State::Closing);
-    inner.content.set_can_target(false);
-    inner.clock.set_can_target(false);
-    inner.media.set_can_target(false);
-    inner.clock.remove_css_class("is-active");
-    inner.media.remove_css_class("is-active");
-    inner.clock.remove_css_class("is-open");
-    inner.media.remove_css_class("is-open");
-    cancel_leave(inner);
-    let generation = inner.generation.get().wrapping_add(1);
-    inner.generation.set(generation);
-
+    let generation = begin_close(inner);
     let start = Instant::now();
     let window = inner.window.clone();
     let inner = Rc::clone(inner);
@@ -492,19 +524,43 @@ fn close_window(inner: &Rc<Inner>) {
         inner.content.set_opacity(1.0 - hidden);
 
         if t >= 1.0 {
-            inner.window.set_visible(false);
-            inner.state.set(State::Closed);
-            inner.hover_close.set(false);
-            inner.media_view.set_visible(false);
-            let restore = inner.restore.borrow_mut().take();
-            if let Some(restore) = restore {
-                restore();
-            }
+            finish_close(&inner);
             glib::ControlFlow::Break
         } else {
             glib::ControlFlow::Continue
         }
     });
+}
+
+/// Starts a close: stops input, tells the panel feed, and cancels any
+/// running animation. Returns the new animation generation.
+fn begin_close(inner: &Rc<Inner>) -> u64 {
+    inner.state.set(State::Closing);
+    inner.core.send(Command::PanelFeedClosed);
+    inner.content.set_can_target(false);
+    inner.clock.set_can_target(false);
+    inner.media.set_can_target(false);
+    inner.clock.remove_css_class("is-active");
+    inner.media.remove_css_class("is-active");
+    inner.clock.remove_css_class("is-open");
+    inner.media.remove_css_class("is-open");
+    cancel_leave(inner);
+    let generation = inner.generation.get().wrapping_add(1);
+    inner.generation.set(generation);
+    generation
+}
+
+/// Hides the window and brings the bar island back. `open` sets the card
+/// geometry again, so nothing else needs resetting here.
+fn finish_close(inner: &Rc<Inner>) {
+    inner.window.set_visible(false);
+    inner.state.set(State::Closed);
+    inner.hover_close.set(false);
+    inner.media_view.set_visible(false);
+    let restore = inner.restore.borrow_mut().take();
+    if let Some(restore) = restore {
+        restore();
+    }
 }
 
 fn animate_open(inner: Rc<Inner>, from_width: i32, from_height: i32, tab: Tab, generation: u64) {
@@ -963,12 +1019,18 @@ fn notification_row(
     row
 }
 
-/// The calendar side: a working month switcher, the day grid, and the events
-/// placeholder.
+/// The calendar side: a working month switcher, the day grid, and the panel
+/// feed's cards with a graph of the selected card's history.
 struct CalendarView {
     root: gtk::Box,
     month_label: gtk::Label,
     grid_slot: gtk::Box,
+    /// Hidden until the panel feed reports, so without a script the calendar
+    /// column shows nothing of it.
+    feed: gtk::Box,
+    feed_title: gtk::Label,
+    cards: gtk::Box,
+    graph: Rc<FeedGraph>,
     offset: Cell<i32>,
 }
 
@@ -996,20 +1058,35 @@ impl CalendarView {
         let grid_slot = gtk::Box::new(gtk::Orientation::Vertical, 0);
         root.append(&grid_slot);
 
-        let events_title = section_title("Events");
-        events_title.set_margin_top(4);
-        root.append(&events_title);
+        // The same spacing as `root`, so the section lays out as if its
+        // children sat in the column directly.
+        let feed = gtk::Box::new(gtk::Orientation::Vertical, 5);
+        feed.add_css_class("FeedSection");
+        feed.set_vexpand(true);
+        feed.set_visible(false);
 
-        let empty = gtk::Label::new(Some("Not Available"));
-        empty.add_css_class("CalendarEventEmpty");
-        empty.set_xalign(0.0);
-        root.append(&empty);
+        let feed_title = section_title("");
+        feed_title.set_margin_top(4);
+        feed.append(&feed_title);
+
+        let cards = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        cards.add_css_class("FeedRow");
+        cards.set_homogeneous(true);
+        feed.append(&cards);
+
+        let graph = FeedGraph::new();
+        feed.append(graph.widget());
+        root.append(&feed);
 
         let month_click = month_label.clone();
         let view = Rc::new(Self {
             root,
             month_label,
             grid_slot,
+            feed,
+            feed_title,
+            cards,
+            graph,
             offset: Cell::new(0),
         });
         {
@@ -1050,12 +1127,77 @@ impl CalendarView {
         &self.root
     }
 
+    /// `None` means the script is not running. The selected card stays
+    /// selected while it is listed, and the first card is selected otherwise.
+    fn set_feed(self: &Rc<Self>, snapshot: Option<&FeedSnapshot>) {
+        self.feed.set_visible(true);
+        while let Some(child) = self.cards.first_child() {
+            self.cards.remove(&child);
+        }
+
+        let title = snapshot.and_then(|snapshot| snapshot.title.as_deref());
+        self.feed_title.set_text(title.unwrap_or_default());
+        self.feed_title.set_visible(title.is_some());
+
+        let cards = snapshot
+            .map(|snapshot| &snapshot.cards[..snapshot.cards.len().min(FEED_CARDS)])
+            .unwrap_or_default();
+        let has_history = cards.iter().any(|card| !card.history.is_empty());
+        self.graph.widget().set_visible(has_history);
+        if let Some(snapshot) = snapshot {
+            self.graph.set_snapshot(snapshot);
+        }
+
+        if cards.is_empty() {
+            let text = snapshot
+                .and_then(|snapshot| snapshot.message.as_deref())
+                .unwrap_or("Not Available");
+            let empty = gtk::Label::new(Some(text));
+            empty.add_css_class("FeedEmpty");
+            empty.set_xalign(0.0);
+            self.cards.append(&empty);
+            self.graph.select(None);
+            return;
+        }
+
+        let selected = self
+            .graph
+            .selected()
+            .filter(|(id, _)| cards.iter().any(|card| &card.id == id))
+            .map_or_else(|| cards[0].id.clone(), |(id, _)| id);
+        for card in cards {
+            let button = feed_card(card);
+            if card.id == selected {
+                button.add_css_class("selected");
+                self.graph
+                    .select(Some((card.id.clone(), card.label.clone())));
+            }
+            let weak = Rc::downgrade(self);
+            let (id, label) = (card.id.clone(), card.label.clone());
+            button.connect_clicked(move |button| {
+                let Some(view) = weak.upgrade() else {
+                    return;
+                };
+                let mut child = view.cards.first_child();
+                while let Some(widget) = child {
+                    widget.remove_css_class("selected");
+                    child = widget.next_sibling();
+                }
+                button.add_css_class("selected");
+                view.graph.select(Some((id.clone(), label.clone())));
+            });
+            self.cards.append(&button);
+        }
+    }
+
     fn shift(&self, delta: i32) {
         self.offset.set(self.offset.get() + delta);
         self.render();
     }
 
     fn render(&self) {
+        // The time axis ends at now, so it moves on while the panel is shut.
+        self.graph.refresh();
         let month = Month::for_offset(self.offset.get());
         self.month_label.set_text(&month.label);
         while let Some(child) = self.grid_slot.first_child() {
@@ -1063,6 +1205,302 @@ impl CalendarView {
         }
         self.grid_slot.append(&day_grid(&month));
     }
+}
+
+fn feed_card(card: &FeedCard) -> gtk::Button {
+    let button = gtk::Button::new();
+    button.add_css_class("FeedCard");
+    button.set_focus_on_click(false);
+    let tooltip = card
+        .tooltip
+        .clone()
+        .unwrap_or_else(|| format!("{}: {}", card.label, card.value));
+    button.set_tooltip_text(Some(&tooltip));
+
+    let body = gtk::Box::new(gtk::Orientation::Vertical, 1);
+
+    let name = gtk::Label::new(Some(&card.label));
+    name.add_css_class("FeedName");
+    name.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    name.set_max_width_chars(1);
+    name.set_hexpand(true);
+    body.append(&name);
+
+    let value = gtk::Label::new(Some(&card.value));
+    value.add_css_class("FeedValue");
+    value.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    body.append(&value);
+    button.set_child(Some(&body));
+    button
+}
+
+/// The selected card's history over the snapshot's window, ending at now. The
+/// line takes the label colour of `.FeedGraphLine`, and the top and bottom of
+/// the scale sit in a gutter on the right.
+struct FeedGraph {
+    root: gtk::Overlay,
+    area: gtk::DrawingArea,
+    max: gtk::Label,
+    min: gtk::Label,
+    empty: gtk::Label,
+    data: Rc<RefCell<GraphData>>,
+}
+
+struct GraphData {
+    history: HashMap<String, Vec<FeedPoint>>,
+    /// Card id and label.
+    selected: Option<(String, String)>,
+    window: Duration,
+    unit: String,
+}
+
+impl Default for GraphData {
+    fn default() -> Self {
+        Self {
+            history: HashMap::new(),
+            selected: None,
+            window: nosh_core::panel_feed::DEFAULT_WINDOW,
+            unit: String::new(),
+        }
+    }
+}
+
+impl GraphData {
+    /// The selected card's points inside the window, as seconds into the
+    /// window and values.
+    fn points(&self, now: SystemTime) -> Vec<(f64, f64)> {
+        let start = now
+            .checked_sub(self.window)
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        let Some(points) = self
+            .selected
+            .as_ref()
+            .and_then(|(id, _)| self.history.get(id))
+        else {
+            return Vec::new();
+        };
+        // A point a little after now (the script's clock may run ahead) sits
+        // on the right edge; one further ahead would draw past the plot.
+        let latest = self.window + FUTURE_TOLERANCE;
+        points
+            .iter()
+            .filter_map(|point| {
+                let offset = point.at.duration_since(start).ok()?;
+                (offset <= latest).then(|| (offset.min(self.window).as_secs_f64(), point.value))
+            })
+            .collect()
+    }
+}
+
+impl FeedGraph {
+    fn new() -> Rc<Self> {
+        let area = gtk::DrawingArea::new();
+        area.add_css_class("FeedGraphLine");
+        area.set_size_request(-1, GRAPH_MIN_HEIGHT);
+        area.set_vexpand(true);
+
+        let label = |class: &str, valign: gtk::Align| {
+            let label = gtk::Label::new(None);
+            label.add_css_class(class);
+            label.set_halign(gtk::Align::End);
+            label.set_valign(valign);
+            label.set_can_target(false);
+            label
+        };
+        let max = label("FeedGraphLabel", gtk::Align::Start);
+        let min = label("FeedGraphLabel", gtk::Align::End);
+        let empty = label("FeedEmpty", gtk::Align::Center);
+        empty.set_halign(gtk::Align::Center);
+
+        let root = gtk::Overlay::new();
+        root.add_css_class("FeedGraph");
+        root.set_vexpand(true);
+        root.set_child(Some(&area));
+        root.add_overlay(&max);
+        root.add_overlay(&min);
+        root.add_overlay(&empty);
+
+        let data = Rc::new(RefCell::new(GraphData::default()));
+        {
+            let data = Rc::clone(&data);
+            area.set_draw_func(move |area, cr, width, height| {
+                let data = data.borrow();
+                let points = data.points(SystemTime::now());
+                draw_graph(
+                    area,
+                    cr,
+                    f64::from(width),
+                    f64::from(height),
+                    &points,
+                    data.window,
+                );
+            });
+        }
+
+        let graph = Rc::new(Self {
+            root,
+            area,
+            max,
+            min,
+            empty,
+            data,
+        });
+        graph.refresh();
+        graph
+    }
+
+    fn widget(&self) -> &gtk::Overlay {
+        &self.root
+    }
+
+    fn selected(&self) -> Option<(String, String)> {
+        self.data.borrow().selected.clone()
+    }
+
+    fn select(&self, card: Option<(String, String)>) {
+        if self.data.borrow().selected == card {
+            return;
+        }
+        self.data.borrow_mut().selected = card;
+        self.refresh();
+    }
+
+    fn set_snapshot(&self, snapshot: &FeedSnapshot) {
+        {
+            let mut data = self.data.borrow_mut();
+            data.history = snapshot
+                .cards
+                .iter()
+                .map(|card| (card.id.clone(), card.history.clone()))
+                .collect();
+            data.window = snapshot.window;
+            data.unit = snapshot.unit.clone();
+        }
+        self.refresh();
+    }
+
+    /// Updates the labels and redraws.
+    fn refresh(&self) {
+        let data = self.data.borrow();
+        let points = data.points(SystemTime::now());
+        let drawable = points.len() >= 2;
+        self.max.set_visible(drawable);
+        self.min.set_visible(drawable);
+        self.empty.set_visible(!drawable && data.selected.is_some());
+        self.empty
+            .set_text(&format!("No readings in the {}", window_text(data.window)));
+        // The labels mark the plot's top and bottom, so they use the same
+        // widened range as the line.
+        if let Some((lo, hi)) = display_range(&points) {
+            self.max.set_text(&format!("{hi:.1}{}", data.unit));
+            self.min.set_text(&format!("{lo:.1}{}", data.unit));
+        }
+        self.root.set_tooltip_text(
+            data.selected
+                .as_ref()
+                .map(|(_, label)| format!("{label}, {}", window_text(data.window)))
+                .as_deref(),
+        );
+        self.area.queue_draw();
+    }
+}
+
+/// `last hour`, `last 6 hours`, `last 2 days`, `last 30 minutes`.
+fn window_text(window: Duration) -> String {
+    const HOUR: u64 = 3600;
+    const DAY: u64 = 24 * HOUR;
+    let seconds = window.as_secs();
+    let (count, unit) = if seconds.is_multiple_of(DAY) {
+        (seconds / DAY, "day")
+    } else if seconds.is_multiple_of(HOUR) {
+        (seconds / HOUR, "hour")
+    } else {
+        ((seconds + 30) / 60, "minute")
+    };
+    if count == 1 {
+        format!("last {unit}")
+    } else {
+        format!("last {count} {unit}s")
+    }
+}
+
+/// The value range the graph spans: the data's, widened to at least
+/// [`GRAPH_MIN_SPAN`] around its middle.
+fn display_range(points: &[(f64, f64)]) -> Option<(f64, f64)> {
+    let (lo, hi) = points
+        .iter()
+        .fold(None, |range: Option<(f64, f64)>, &(_, value)| {
+            Some(range.map_or((value, value), |(lo, hi)| (lo.min(value), hi.max(value))))
+        })?;
+    if hi - lo < GRAPH_MIN_SPAN {
+        let middle = (lo + hi) / 2.0;
+        Some((middle - GRAPH_MIN_SPAN / 2.0, middle + GRAPH_MIN_SPAN / 2.0))
+    } else {
+        Some((lo, hi))
+    }
+}
+
+fn draw_graph(
+    area: &gtk::DrawingArea,
+    cr: &gtk::cairo::Context,
+    width: f64,
+    height: f64,
+    points: &[(f64, f64)],
+    window: Duration,
+) {
+    if points.len() < 2 {
+        return;
+    }
+    let Some((lo, hi)) = display_range(points) else {
+        return;
+    };
+
+    let plot_width = (width - GRAPH_GUTTER).max(1.0);
+    let plot_height = (height - 2.0 * GRAPH_PAD_Y).max(1.0);
+    let window = window.as_secs_f64().max(1.0);
+    let to_xy = |&(seconds, value): &(f64, f64)| {
+        (
+            seconds / window * plot_width,
+            GRAPH_PAD_Y + (hi - value) / (hi - lo) * plot_height,
+        )
+    };
+    let coords: Vec<(f64, f64)> = points.iter().map(to_xy).collect();
+    let color = area.color();
+    let (r, g, b) = (
+        f64::from(color.red()),
+        f64::from(color.green()),
+        f64::from(color.blue()),
+    );
+
+    let trace = |cr: &gtk::cairo::Context| {
+        cr.move_to(coords[0].0, coords[0].1);
+        for &(x, y) in &coords[1..] {
+            cr.line_to(x, y);
+        }
+    };
+
+    // Area under the line, fading out towards the bottom.
+    let (first_x, last_x) = (coords[0].0, coords[coords.len() - 1].0);
+    trace(cr);
+    cr.line_to(last_x, height);
+    cr.line_to(first_x, height);
+    cr.close_path();
+    let fill = gtk::cairo::LinearGradient::new(0.0, 0.0, 0.0, height);
+    fill.add_color_stop_rgba(0.0, r, g, b, 0.28);
+    fill.add_color_stop_rgba(1.0, r, g, b, 0.0);
+    let _ = cr.set_source(&fill);
+    let _ = cr.fill();
+
+    trace(cr);
+    cr.set_source_rgb(r, g, b);
+    cr.set_line_width(1.5);
+    cr.set_line_join(gtk::cairo::LineJoin::Round);
+    cr.set_line_cap(gtk::cairo::LineCap::Round);
+    let _ = cr.stroke();
+
+    let (x, y) = coords[coords.len() - 1];
+    cr.arc(x, y, 2.25, 0.0, std::f64::consts::TAU);
+    let _ = cr.fill();
 }
 
 fn weekday_header() -> gtk::Box {
@@ -1927,5 +2365,35 @@ impl Month {
             days,
             today,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn graph_points_stay_inside_the_window() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(10_000);
+        let at = |offset: i64| FeedPoint {
+            at: SystemTime::UNIX_EPOCH
+                + Duration::from_secs(10_000_u64.saturating_add_signed(offset)),
+            value: offset as f64,
+        };
+        let data = GraphData {
+            history: HashMap::from([(
+                "a".to_string(),
+                vec![at(-4000), at(-1800), at(0), at(30), at(600)],
+            )]),
+            selected: Some(("a".to_string(), "A".to_string())),
+            window: Duration::from_secs(3600),
+            unit: String::new(),
+        };
+        // Before the window: dropped. Slightly ahead: on the right edge.
+        // Far ahead: dropped.
+        assert_eq!(
+            data.points(now),
+            vec![(1800.0, -1800.0), (3600.0, 0.0), (3600.0, 30.0)]
+        );
     }
 }

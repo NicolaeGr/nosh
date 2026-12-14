@@ -15,7 +15,7 @@
 </p>
 
 > [!NOTE]
-> nosh is at 0.2.3. I use it every day, but parts of it still need work. If something breaks, open an issue with your compositor, monitor layout, and the steps that led to it.
+> nosh is at 0.2.4. I use it every day, but parts of it still need work. If something breaks, open an issue with your compositor, monitor layout, and the steps that led to it.
 
 ## Why I built it
 
@@ -277,6 +277,7 @@ All paths resolve from the XDG base directories.
 | `$XDG_CONFIG_HOME/nosh/menus.toml`              | main menu definitions                |
 | `$XDG_CONFIG_HOME/nosh/menus.d/*.toml`          | drop-ins, loaded in file name order  |
 | `$XDG_CONFIG_HOME/nosh/apps.d/*.toml`           | custom app entries                   |
+| `$XDG_CONFIG_HOME/nosh/config.toml`             | general settings, such as the panel feed |
 | `$XDG_CONFIG_HOME/nosh/style.css`               | user stylesheet                      |
 | `$XDG_CONFIG_HOME/nosh/menus.d/<id>.css`        | per-menu stylesheet                  |
 | `$XDG_DATA_HOME/nosh/app_usage.json`            | launch history                       |
@@ -348,6 +349,18 @@ exec = "systemctl reboot"
 ```
 
 The `apps` source orders entries by launch history first and alphabetically after that. Typing `vscode` finds `Visual Studio Code`, and `shatdown` finds `Shutdown`, because the scorer accepts contiguous matches, one or two typos, and word-start subsequences.
+
+### Panel feed
+
+The centre panel's calendar column can show a few cards and a history graph fed by your own script, for example room temperatures or a weather station. nosh starts the script, tells it on stdin when the panel opens and closes, and renders each JSON line it prints. Without a script the section does not exist.
+
+```toml
+# ~/.config/nosh/config.toml
+[panel_feed]
+command = ["feeds/thermal.sh"]
+```
+
+The protocol is in [docs/panel-feed.md](docs/panel-feed.md), and [docs/examples/feeds/thermal.sh](docs/examples/feeds/thermal.sh) is a working example.
 
 ### Styling
 
@@ -467,7 +480,7 @@ The per-service details and the event bridge are in [docs/architecture.md](docs/
 | Component        | What it does                                                                                                                         |
 | ---------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
 | Bar              | one layer-shell surface per monitor; workspaces, clock, media, stats, tray, idle inhibitor, battery, network, volume, quick settings |
-| Centre island    | clock and now playing, growing into notification history, calendar, and media                                                        |
+| Centre island    | clock and now playing, growing into notification history, calendar, panel feed, and media                                                      |
 | Quick settings   | connectivity, volume, microphone, brightness, DND, no sleep, VPN, power profiles                                                     |
 | Notifications    | freedesktop daemon, card stack, history, do not disturb                                                                              |
 | Menus            | TOML definitions, builtin and external sources, fuzzy search, per-menu CSS, launch history                                           |

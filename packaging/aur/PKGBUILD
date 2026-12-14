@@ -1,6 +1,6 @@
 # Maintainer: NicolaeGr
 pkgname=nosh-git
-pkgver=0.2.2
+pkgver=0.2.3
 pkgrel=1
 pkgdesc="A Wayland desktop shell written in Rust"
 arch=('x86_64' 'aarch64')
@@ -14,6 +14,7 @@ depends=(
 )
 optdepends=(
   'pam: lock screen, power menu, and polkit prompt'
+  'webp-pixbuf-loader: WebP images in menus, such as a wallpaper picker'
   'brightnessctl: brightness on the internal panel'
   'ddcutil: brightness on external monitors over DDC/CI'
   'upower: battery meter'
@@ -36,7 +37,7 @@ pkgver() {
     git describe --long --tags --abbrev=7 |
       sed 's/^v//;s/\([^-]*-g\)/r\1/;s/-/./g'
   else
-    printf '0.2.2.r%s.%s' "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
+    printf '0.2.3.r%s.%s' "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
   fi
 }
 

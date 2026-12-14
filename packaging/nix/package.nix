@@ -1,15 +1,19 @@
 {
   lib,
   craneLib,
-  makeWrapper,
+  runCommand,
+  gdk-pixbuf,
   pkg-config,
+  wrapGAppsHook4,
   brightnessctl,
   ddcutil,
   gtk4,
   gtk4-layer-shell,
   libpulseaudio,
+  librsvg,
   pulseaudio,
   wayland,
+  webp-pixbuf-loader,
   wireplumber,
 }:
 
@@ -22,6 +26,21 @@ let
     pulseaudio
     wireplumber
   ];
+
+  # gdk-pixbuf's own loaders plus SVG and WebP, in one cache. wrapGAppsHook4
+  # would point the wrapper at only the first loader cache it finds, and
+  # without this one WebP wallpapers and SVG pictures do not load.
+  pixbufLoaders =
+    runCommand "nosh-pixbuf-loaders.cache" { nativeBuildInputs = [ gdk-pixbuf.dev ]; }
+      ''
+        gdk-pixbuf-query-loaders ${
+          lib.concatMapStringsSep " " (package: "${package}/${gdk-pixbuf.moduleDir}/*.so") [
+            gdk-pixbuf
+            librsvg
+            webp-pixbuf-loader
+          ]
+        } > $out
+      '';
 
   src = lib.cleanSourceWith {
     src = ../..;
@@ -44,8 +63,8 @@ let
     strictDeps = true;
 
     nativeBuildInputs = [
-      makeWrapper
       pkg-config
+      wrapGAppsHook4
     ];
 
     buildInputs = [
@@ -104,9 +123,11 @@ craneLib.buildPackage (
     cargoBuildExtraArgs = buildFlags;
     cargoTestExtraArgs = testFlags;
 
-    postFixup = ''
-      wrapProgram $out/bin/nosh \
+    preFixup = ''
+      gappsWrapperArgs+=(
         --prefix PATH : ${lib.makeBinPath runtimeDeps}
+        --set GDK_PIXBUF_MODULE_FILE ${pixbufLoaders}
+      )
     '';
 
     meta = {

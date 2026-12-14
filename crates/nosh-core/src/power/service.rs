@@ -3,12 +3,13 @@
 //! Reads the available actions at startup, then forwards one action per
 //! command after the UI has authenticated the user.
 
-use async_channel::{Receiver, Sender};
+use async_channel::Receiver;
 
-use crate::command::Command;
-use crate::event::{Event, PowerEvent};
+use crate::event::Emitter;
 use crate::power::backend::PowerBackendRef;
 use crate::power::logind::LogindBackend;
+use crate::power::model::PowerAction;
+use crate::power::PowerEvent;
 
 #[derive(Debug, Clone, Default)]
 pub struct PowerServiceConfig;
@@ -29,7 +30,12 @@ impl PowerService {
     }
 
     /// Runs until the command receiver closes or the event receiver is dropped.
-    pub async fn run(self, commands: Receiver<Command>, events: Sender<Event>) {
+    pub async fn run(
+        self,
+        commands: Receiver<PowerAction>,
+        events: impl Into<Emitter<PowerEvent>>,
+    ) {
+        let events = events.into();
         let available = match self.backend.probe().await {
             Ok(()) => true,
             Err(error) => {
@@ -38,11 +44,7 @@ impl PowerService {
                     %error,
                     "session actions are unavailable"
                 );
-                if events
-                    .send(Event::Power(PowerEvent::Unavailable))
-                    .await
-                    .is_err()
-                {
+                if events.send(PowerEvent::Unavailable).await.is_err() {
                     return;
                 }
                 false
@@ -52,11 +54,7 @@ impl PowerService {
         if available {
             match self.backend.read().await {
                 Ok(model) => {
-                    if events
-                        .send(Event::Power(PowerEvent::Snapshot(model)))
-                        .await
-                        .is_err()
-                    {
+                    if events.send(PowerEvent::Snapshot(model)).await.is_err() {
                         return;
                     }
                 }
@@ -66,28 +64,20 @@ impl PowerService {
                         %error,
                         "the logind capabilities could not be read"
                     );
-                    if events
-                        .send(Event::Power(PowerEvent::Unavailable))
-                        .await
-                        .is_err()
-                    {
+                    if events.send(PowerEvent::Unavailable).await.is_err() {
                         return;
                     }
                 }
             }
         }
 
-        while let Ok(command) = commands.recv().await {
-            let Command::PowerAction(action) = command else {
-                continue;
-            };
-
+        while let Ok(action) = commands.recv().await {
             if !available {
                 if events
-                    .send(Event::Power(PowerEvent::ActionFailed {
+                    .send(PowerEvent::ActionFailed {
                         action,
                         message: "Session actions are unavailable".to_string(),
-                    }))
+                    })
                     .await
                     .is_err()
                 {
@@ -97,7 +87,7 @@ impl PowerService {
             }
 
             if events
-                .send(Event::Power(PowerEvent::ActionStarted(action)))
+                .send(PowerEvent::ActionStarted(action))
                 .await
                 .is_err()
             {
@@ -108,7 +98,7 @@ impl PowerService {
                 Ok(()) => {
                     tracing::info!(action = action.as_str(), "session action accepted");
                     if events
-                        .send(Event::Power(PowerEvent::ActionCompleted(action)))
+                        .send(PowerEvent::ActionCompleted(action))
                         .await
                         .is_err()
                     {
@@ -122,10 +112,10 @@ impl PowerService {
                         "the session action failed"
                     );
                     if events
-                        .send(Event::Power(PowerEvent::ActionFailed {
+                        .send(PowerEvent::ActionFailed {
                             action,
                             message: error.to_string(),
-                        }))
+                        })
                         .await
                         .is_err()
                     {
@@ -141,6 +131,7 @@ impl PowerService {
 mod tests {
     use super::*;
     use crate::error::BackendError;
+    use crate::event::Event;
     use crate::power::backend::PowerBackend;
     use crate::power::model::{PowerAction, PowerModel};
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -234,10 +225,7 @@ mod tests {
         let backend_ref: crate::power::backend::PowerBackendRef = backend.clone();
         tokio::spawn(PowerService::with_backend(backend_ref).run(command_rx, event_tx));
 
-        commands
-            .send(Command::PowerAction(PowerAction::Suspend))
-            .await
-            .unwrap();
+        commands.send(PowerAction::Suspend).await.unwrap();
 
         loop {
             if let PowerEvent::ActionCompleted(action) = next_power(&mut event_rx).await {
@@ -259,10 +247,7 @@ mod tests {
         let (event_tx, mut event_rx) = async_channel::unbounded();
         tokio::spawn(PowerService::with_backend(backend).run(command_rx, event_tx));
 
-        commands
-            .send(Command::PowerAction(PowerAction::Reboot))
-            .await
-            .unwrap();
+        commands.send(PowerAction::Reboot).await.unwrap();
 
         loop {
             if let PowerEvent::ActionFailed { message, .. } = next_power(&mut event_rx).await {
@@ -278,10 +263,7 @@ mod tests {
         let (event_tx, mut event_rx) = async_channel::unbounded();
         tokio::spawn(PowerService::with_backend(FakeBackend::broken()).run(command_rx, event_tx));
 
-        commands
-            .send(Command::PowerAction(PowerAction::Shutdown))
-            .await
-            .unwrap();
+        commands.send(PowerAction::Shutdown).await.unwrap();
         loop {
             if let PowerEvent::ActionFailed { message, .. } = next_power(&mut event_rx).await {
                 assert!(message.contains("unavailable"));

@@ -6,11 +6,12 @@
 
 use std::sync::Arc;
 
-use async_channel::{Receiver, Sender};
+use async_channel::Receiver;
 
-use crate::event::{Event, SessionLockEvent};
+use crate::event::Emitter;
 use crate::session_lock::backend::SessionLockBackendRef;
 use crate::session_lock::logind::LogindSessionLockBackend;
+use crate::session_lock::SessionLockEvent;
 
 pub struct SessionLockService {
     backend: SessionLockBackendRef,
@@ -28,7 +29,8 @@ impl SessionLockService {
     }
 
     /// Runs until the event receiver closes or logind disconnects.
-    pub async fn run(self, events: Sender<Event>) {
+    pub async fn run(self, events: impl Into<Emitter<SessionLockEvent>>) {
+        let events = events.into();
         let available = match self.backend.probe().await {
             Ok(()) => true,
             Err(error) => {
@@ -42,11 +44,7 @@ impl SessionLockService {
         };
 
         if !available {
-            if events
-                .send(Event::SessionLock(SessionLockEvent::Unavailable))
-                .await
-                .is_err()
-            {
+            if events.send(SessionLockEvent::Unavailable).await.is_err() {
                 return;
             }
             return;
@@ -72,14 +70,14 @@ impl SessionLockService {
     }
 }
 
-async fn forward(events: Receiver<SessionLockEvent>, public: Sender<Event>) {
+async fn forward(events: Receiver<SessionLockEvent>, public: Emitter<SessionLockEvent>) {
     loop {
         tokio::select! {
             event = events.recv() => {
                 let Ok(event) = event else {
                     return;
                 };
-                if public.send(Event::SessionLock(event)).await.is_err() {
+                if public.send(event).await.is_err() {
                     return;
                 }
             }
@@ -92,7 +90,9 @@ async fn forward(events: Receiver<SessionLockEvent>, public: Sender<Event>) {
 mod tests {
     use super::*;
     use crate::error::BackendError;
+    use crate::event::Event;
     use crate::session_lock::backend::SessionLockBackend;
+    use async_channel::Sender;
     use std::sync::Mutex;
 
     struct FakeBackend {

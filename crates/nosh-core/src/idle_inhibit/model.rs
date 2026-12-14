@@ -14,3 +14,24 @@ impl IdleInhibitState {
         Self { available, active }
     }
 }
+
+/// A command for the idle inhibitor service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdleInhibitCommand {
+    Set(bool),
+    Toggle,
+}
+
+/// The idle inhibitor state.
+///
+/// This feature prevents the compositor from going idle. It is not an idle
+/// notifier and has no idle or resumed events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdleInhibitEvent {
+    /// Fresh state after startup, a reconnect, or the protocol appearing.
+    Snapshot { available: bool, active: bool },
+    /// The compositor accepted a new inhibitor state.
+    Changed { active: bool },
+    /// The protocol is missing or the connection is down. The state is inactive.
+    Unavailable,
+}

@@ -14,6 +14,8 @@ pub use backend::{
     resolve_monitor, MonitorBackend, MonitorBackendEvent, MonitorBackendRef, MonitorCandidate,
     ResolvedMonitor,
 };
+pub use model::MonitorCommand;
+pub use model::MonitorEvent;
 pub use model::{MonitorCapabilities, MonitorId, MonitorLayout, MonitorModel, Transform};
 pub use placement::{score, select_monitor, Corner, MonitorPolicy};
 pub use preset::{extend, mirror, panning, preset_layout, resolve_target, single, LayoutPreset};

@@ -360,6 +360,61 @@ where
     T::try_from(value).ok()
 }
 
+/// A command for the tray service.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrayCommand {
+    Activate {
+        item_id: String,
+        x: i32,
+        y: i32,
+    },
+    SecondaryActivate {
+        item_id: String,
+        x: i32,
+        y: i32,
+    },
+    Scroll {
+        item_id: String,
+        delta: i32,
+        horizontal: bool,
+    },
+    MenuAboutToShow {
+        item_id: String,
+    },
+    MenuEvent {
+        item_id: String,
+        menu_id: i32,
+        event: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub enum TrayEvent {
+    /// The complete item list after startup or a reconnect.
+    Snapshot(Vec<TrayItemModel>),
+    /// A new item was read. Its menu is already fetched or was unavailable.
+    ItemAdded {
+        item: TrayItemModel,
+        menu: Option<TrayMenu>,
+    },
+    /// An existing item changed one of its properties.
+    ItemUpdated {
+        item: TrayItemModel,
+    },
+    ItemRemoved {
+        item_id: String,
+    },
+    /// The DBusMenu tree changed. `None` means the item has no usable menu.
+    MenuUpdated {
+        item_id: String,
+        menu: Option<TrayMenu>,
+    },
+    BackendChanged {
+        backend: &'static str,
+    },
+    Unavailable,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -14,6 +14,8 @@ pub use backend::{
     NOTIFICATION_PATH, NOTIFICATION_SERVICE,
 };
 pub use image::{cache_image_value, normalize_image_hints, MAX_DIMENSION, MAX_RAW_BYTES};
+pub use model::NotificationCommand;
+pub use model::NotificationEvent;
 pub use model::{
     hint_bool, hint_i32, hint_string, hint_u8, parse_actions, sanitize_body, sanitize_label,
     ClosedReason, Notification, NotificationAction, NotificationModel, NotificationSettings,

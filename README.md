@@ -15,7 +15,7 @@
 </p>
 
 > [!NOTE]
-> nosh is at 0.2.5. I use it every day, but parts of it still need work. If something breaks, open an issue with your compositor, monitor layout, and the steps that led to it.
+> nosh is at 0.2.6. I use it every day, but parts of it still need work. If something breaks, open an issue with your compositor, monitor layout, and the steps that led to it.
 
 ## Why I built it
 

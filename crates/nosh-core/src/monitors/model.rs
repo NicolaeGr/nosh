@@ -1,3 +1,4 @@
+use crate::monitors::preset::LayoutPreset;
 use bitflags::bitflags;
 
 bitflags! {
@@ -218,6 +219,44 @@ impl MonitorLayout {
         }
         self.primary = primary;
     }
+}
+
+/// A command for the monitor service.
+///
+/// [`MonitorLayout`] holds `f64` geometry, so this is `PartialEq` but not `Eq`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MonitorCommand {
+    Apply(MonitorLayout),
+    Cycle {
+        target: String,
+        mode: Option<LayoutPreset>,
+    },
+    Mode {
+        target: String,
+        mode: LayoutPreset,
+    },
+    SetPrimary(String),
+    SetEnabled {
+        connector: String,
+        enabled: bool,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub enum MonitorEvent {
+    /// Fresh state after a resync or reconnect.
+    Snapshot {
+        layout: MonitorLayout,
+        backend: &'static str,
+    },
+    /// The compositor reported a monitor change. The layout is complete.
+    LayoutChanged(MonitorLayout),
+    /// A write was rejected or could not be delivered.
+    ApplyFailed(String),
+    BackendChanged {
+        backend: &'static str,
+    },
+    Unavailable,
 }
 
 #[cfg(test)]

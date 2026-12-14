@@ -7,6 +7,8 @@ pub mod service;
 pub mod state;
 
 pub use backend::{WorkspaceBackend, WorkspaceBackendEvent, WorkspaceBackendRef};
+pub use model::WorkspaceCommand;
+pub use model::WorkspaceEvent;
 pub use model::{
     normalize_address, sort_workspaces, WorkspaceCapabilities, WorkspaceModel, WorkspaceMonitor,
     WorkspaceSnapshot,

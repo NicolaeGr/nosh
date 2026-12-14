@@ -2,7 +2,8 @@ use std::rc::Rc;
 
 use gtk::prelude::*;
 use gtk4 as gtk;
-use nosh_core::{Command, Core, IdleInhibitState};
+use nosh_core::IdleInhibitCommand;
+use nosh_core::{Core, IdleInhibitState};
 
 const ACTIVE_ICON: &str = "my-caffeine-on-symbolic";
 const INACTIVE_ICON: &str = "my-caffeine-off-symbolic";
@@ -27,7 +28,7 @@ impl IdleInhibitor {
 
         let core = Rc::clone(&core);
         widget.button.connect_clicked(move |_| {
-            core.send(Command::IdleInhibitToggle);
+            core.send(IdleInhibitCommand::Toggle);
         });
 
         widget

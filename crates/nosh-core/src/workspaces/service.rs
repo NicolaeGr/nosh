@@ -5,15 +5,16 @@ use async_channel::{Receiver, Sender};
 use async_trait::async_trait;
 
 use crate::backoff::{Backoff, RetryPolicy};
-use crate::command::Command;
 use crate::error::BackendError;
-use crate::event::{Event, WorkspaceEvent};
+use crate::event::Emitter;
 use crate::hyprland::{Hyprland, HyprlandWorkspaceBackend};
 use crate::service::{seed, wait_or_closed};
 use crate::workspaces::backend::{WorkspaceBackend, WorkspaceBackendEvent, WorkspaceBackendRef};
 use crate::workspaces::model::WorkspaceCapabilities;
 use crate::workspaces::resolver::{resolve_workspace, ResolvedWorkspace, WorkspaceCandidate};
 use crate::workspaces::state::WorkspaceState;
+use crate::workspaces::WorkspaceCommand;
+use crate::workspaces::WorkspaceEvent;
 
 /// A backend that reports no workspaces. It keeps the shell running on a
 /// compositor without a workspace adapter.
@@ -123,7 +124,12 @@ impl WorkspaceService {
     }
 
     /// Runs until the command receiver closes or the event receiver is dropped.
-    pub async fn run(self, commands: Receiver<Command>, events: Sender<Event>) {
+    pub async fn run(
+        self,
+        commands: Receiver<WorkspaceCommand>,
+        events: impl Into<Emitter<WorkspaceEvent>>,
+    ) {
+        let events = events.into();
         let mut backoff = Backoff::new(self.config.retry, seed());
         let mut last_backend: Option<&'static str> = None;
 
@@ -152,9 +158,9 @@ impl WorkspaceService {
             if last_backend != Some(resolved.name) {
                 last_backend = Some(resolved.name);
                 if events
-                    .send(Event::Workspaces(WorkspaceEvent::BackendChanged {
+                    .send(WorkspaceEvent::BackendChanged {
                         backend: resolved.name,
-                    }))
+                    })
                     .await
                     .is_err()
                 {
@@ -181,10 +187,10 @@ impl WorkspaceService {
             };
 
             if events
-                .send(Event::Workspaces(WorkspaceEvent::Snapshot {
+                .send(WorkspaceEvent::Snapshot {
                     state: initial.snapshot(),
                     backend: resolved.name,
-                }))
+                })
                 .await
                 .is_err()
             {
@@ -313,32 +319,31 @@ impl WorkspaceService {
 
 async fn handle_command(
     backend: &WorkspaceBackendRef,
-    command: Command,
+    command: WorkspaceCommand,
 ) -> Result<(), BackendError> {
     match command {
-        Command::WorkspaceActivate(workspace) => backend.activate(&workspace).await,
-        Command::WorkspaceMoveToMonitor { workspace, monitor } => {
+        WorkspaceCommand::Activate(workspace) => backend.activate(&workspace).await,
+        WorkspaceCommand::MoveToMonitor { workspace, monitor } => {
             backend.move_to_monitor(&workspace, &monitor).await
         }
-        _ => Ok(()),
     }
 }
 
 async fn forward_event(
-    events: &Sender<Event>,
+    events: &Emitter<WorkspaceEvent>,
     event: WorkspaceBackendEvent,
     backend: &'static str,
 ) -> bool {
     let event = match event {
-        WorkspaceBackendEvent::Snapshot(state) => Event::Workspaces(WorkspaceEvent::Snapshot {
+        WorkspaceBackendEvent::Snapshot(state) => WorkspaceEvent::Snapshot {
             state: state.snapshot(),
             backend,
-        }),
+        },
         WorkspaceBackendEvent::FocusedChanged(workspace) => {
-            Event::Workspaces(WorkspaceEvent::FocusedChanged { workspace })
+            WorkspaceEvent::FocusedChanged { workspace }
         }
         WorkspaceBackendEvent::UrgentChanged { workspace, urgent } => {
-            Event::Workspaces(WorkspaceEvent::UrgentChanged { workspace, urgent })
+            WorkspaceEvent::UrgentChanged { workspace, urgent }
         }
     };
 
@@ -431,9 +436,9 @@ async fn stable_backend(
     }
 }
 
-async fn emit_unavailable(events: &Sender<Event>) -> Result<(), ()> {
+async fn emit_unavailable(events: &Emitter<WorkspaceEvent>) -> Result<(), ()> {
     events
-        .send(Event::Workspaces(WorkspaceEvent::Unavailable))
+        .send(WorkspaceEvent::Unavailable)
         .await
         .map(|_| ())
         .map_err(|_| ())
@@ -445,6 +450,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+    use crate::event::Event;
     use crate::workspaces::backend::test_support::FakeWorkspaceBackend;
 
     fn candidate(name: &'static str, backend: Arc<FakeWorkspaceBackend>) -> WorkspaceCandidate {
@@ -574,7 +580,7 @@ mod tests {
         .unwrap();
 
         command_tx
-            .send(Command::WorkspaceActivate("3".to_string()))
+            .send(WorkspaceCommand::Activate("3".to_string()))
             .await
             .unwrap();
 

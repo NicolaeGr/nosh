@@ -24,9 +24,10 @@ use crate::brightness::model::{
 };
 use crate::brightness::snapshot;
 use crate::brightness::sysfs::SysfsLogindBackend;
-use crate::command::Command;
+use crate::brightness::BrightnessCommand;
+use crate::brightness::BrightnessEvent;
 use crate::error::BrightnessError;
-use crate::event::{BrightnessEvent, Event};
+use crate::event::Emitter;
 use crate::origin::ChangeOrigin;
 use crate::paths::NoshPaths;
 
@@ -130,7 +131,12 @@ impl BrightnessService {
     }
 
     /// Runs until the command receiver closes or the event receiver is dropped.
-    pub async fn run(self, commands: Receiver<Command>, events: Sender<Event>) {
+    pub async fn run(
+        self,
+        commands: Receiver<BrightnessCommand>,
+        events: impl Into<Emitter<BrightnessEvent>>,
+    ) {
+        let events = events.into();
         let (discovery_tx, discovery_rx) = async_channel::unbounded();
         let mut state = BrightnessState::default();
 
@@ -256,15 +262,15 @@ impl BrightnessService {
 
     async fn handle_command(
         &self,
-        command: Command,
+        command: BrightnessCommand,
         state: &mut BrightnessState,
         pending: &mut BTreeMap<BrightnessDeviceId, f64>,
         deadline: &mut Option<tokio::time::Instant>,
-        events: &Sender<Event>,
+        events: &Emitter<BrightnessEvent>,
         discovery_tx: &Sender<Vec<BoundDevice>>,
     ) -> Result<(), ()> {
         match command {
-            Command::BrightnessSet(percent) => {
+            BrightnessCommand::Set(percent) => {
                 let targets = state
                     .devices
                     .iter()
@@ -281,7 +287,7 @@ impl BrightnessService {
                 )
                 .await
             }
-            Command::BrightnessStep(delta) => {
+            BrightnessCommand::Step(delta) => {
                 // A step becomes an absolute target before it enters the queue.
                 // A queued value is the base so two rapid steps move twice.
                 let targets = state
@@ -306,7 +312,7 @@ impl BrightnessService {
                 )
                 .await
             }
-            Command::BrightnessSetTarget { device, percent } => {
+            BrightnessCommand::SetTarget { device, percent } => {
                 if state.index(&device).is_none() {
                     tracing::warn!(device = %device, "unknown brightness target");
                     return Ok(());
@@ -329,7 +335,7 @@ impl BrightnessService {
                 }
 
                 match other {
-                    Command::BrightnessSnapshot => {
+                    BrightnessCommand::Snapshot => {
                         // A snapshot taken while dimmed would replace the saved
                         // levels with the dimmed ones, so the restore would
                         // leave the screen dim.
@@ -342,13 +348,13 @@ impl BrightnessService {
                             Ok(())
                         }
                     }
-                    Command::BrightnessDim { value, reason } => {
+                    BrightnessCommand::Dim { value, reason } => {
                         dim(state, &self.config, reason, value, events).await
                     }
-                    Command::BrightnessRestore { reason } => {
+                    BrightnessCommand::Restore { reason } => {
                         restore(state, &self.config, reason, events).await
                     }
-                    Command::BrightnessRescan => {
+                    BrightnessCommand::Rescan => {
                         self.discover_local(state).await;
                         self.spawn_external_discovery(discovery_tx);
                         emit_snapshot(events, state).await
@@ -363,7 +369,7 @@ impl BrightnessService {
     async fn poll(
         &self,
         state: &mut BrightnessState,
-        events: &Sender<Event>,
+        events: &Emitter<BrightnessEvent>,
         rediscover: bool,
     ) -> Result<(), ()> {
         let mut changed = false;
@@ -387,12 +393,12 @@ impl BrightnessService {
                         device.device.max_raw = reading.max_raw;
                         changed = true;
                         if events
-                            .send(Event::Brightness(BrightnessEvent::DeviceChanged {
+                            .send(BrightnessEvent::DeviceChanged {
                                 device: device.device.id.clone(),
                                 percent: new_percent,
                                 old,
                                 origin: ChangeOrigin::External,
-                            }))
+                            })
                             .await
                             .is_err()
                         {
@@ -626,7 +632,7 @@ async fn schedule(
     deadline: &mut Option<tokio::time::Instant>,
     debounce: Duration,
     targets: Vec<(BrightnessDeviceId, f64)>,
-    events: &Sender<Event>,
+    events: &Emitter<BrightnessEvent>,
 ) -> Result<(), ()> {
     let mut any = false;
 
@@ -636,10 +642,7 @@ async fn schedule(
         }
         pending.insert(id.clone(), target);
         if events
-            .send(Event::Brightness(BrightnessEvent::Pending {
-                device: id,
-                target,
-            }))
+            .send(BrightnessEvent::Pending { device: id, target })
             .await
             .is_err()
         {
@@ -660,7 +663,7 @@ async fn schedule(
 async fn flush_pending(
     state: &mut BrightnessState,
     pending: &mut BTreeMap<BrightnessDeviceId, f64>,
-    events: &Sender<Event>,
+    events: &Emitter<BrightnessEvent>,
 ) -> Result<(), ()> {
     let writes: Vec<(BrightnessDeviceId, f64)> = pending
         .iter()
@@ -681,7 +684,7 @@ async fn apply_target(
     id: &BrightnessDeviceId,
     target: f64,
     origin: ChangeOrigin,
-    events: &Sender<Event>,
+    events: &Emitter<BrightnessEvent>,
 ) -> Result<bool, ()> {
     let Some(index) = state.index(id) else {
         return Ok(false);
@@ -703,12 +706,12 @@ async fn apply_target(
             });
 
             events
-                .send(Event::Brightness(BrightnessEvent::DeviceChanged {
+                .send(BrightnessEvent::DeviceChanged {
                     device: id.clone(),
                     percent: target,
                     old,
                     origin,
-                }))
+                })
                 .await
                 .map_err(|_| ())?;
 
@@ -747,7 +750,7 @@ async fn apply_target(
             if state.all_unavailable() {
                 tracing::warn!("every brightness device is unavailable");
                 events
-                    .send(Event::Brightness(BrightnessEvent::Unavailable))
+                    .send(BrightnessEvent::Unavailable)
                     .await
                     .map_err(|_| ())?;
             }
@@ -828,7 +831,7 @@ async fn write_with_fallback(
 async fn capture_snapshot(
     state: &mut BrightnessState,
     config: &BrightnessServiceConfig,
-    events: &Sender<Event>,
+    events: &Emitter<BrightnessEvent>,
 ) -> Result<(), ()> {
     refresh_readings(state).await;
 
@@ -877,7 +880,7 @@ async fn dim(
     config: &BrightnessServiceConfig,
     reason: DimReason,
     value: f64,
-    events: &Sender<Event>,
+    events: &Emitter<BrightnessEvent>,
 ) -> Result<(), ()> {
     if state.dim.is_empty() {
         let existing = match &config.snapshot_path {
@@ -909,7 +912,7 @@ async fn restore(
     state: &mut BrightnessState,
     config: &BrightnessServiceConfig,
     reason: DimReason,
-    events: &Sender<Event>,
+    events: &Emitter<BrightnessEvent>,
 ) -> Result<(), ()> {
     state.dim.remove(&reason);
 
@@ -974,7 +977,7 @@ async fn restore(
     }
 
     events
-        .send(Event::Brightness(BrightnessEvent::Restored))
+        .send(BrightnessEvent::Restored)
         .await
         .map_err(|_| ())?;
     emit_snapshot(events, state).await
@@ -1004,9 +1007,12 @@ fn find_entry(
         .position(|device| entry.bus.is_some() && entry.bus == device.device.ddc_bus)
 }
 
-async fn emit_snapshot(events: &Sender<Event>, state: &BrightnessState) -> Result<(), ()> {
+async fn emit_snapshot(
+    events: &Emitter<BrightnessEvent>,
+    state: &BrightnessState,
+) -> Result<(), ()> {
     events
-        .send(Event::Brightness(BrightnessEvent::Snapshot(state.models())))
+        .send(BrightnessEvent::Snapshot(state.models()))
         .await
         .map_err(|_| ())
 }
@@ -1018,6 +1024,7 @@ mod tests {
     use super::*;
     use crate::brightness::backend::test_support::{fake_candidate, FakeBrightnessBackend};
     use crate::brightness::model::BrightnessSnapshotEntry;
+    use crate::event::Event;
 
     fn info(name: &str) -> BrightnessDeviceInfo {
         BrightnessDeviceInfo::internal(name)
@@ -1106,7 +1113,7 @@ mod tests {
         .await;
 
         for value in [30.0, 40.0, 55.0] {
-            commands.send(Command::BrightnessSet(value)).await.unwrap();
+            commands.send(BrightnessCommand::Set(value)).await.unwrap();
         }
 
         wait_for(&event_rx, |event| {
@@ -1148,8 +1155,8 @@ mod tests {
         })
         .await;
 
-        commands.send(Command::BrightnessStep(5.0)).await.unwrap();
-        commands.send(Command::BrightnessStep(5.0)).await.unwrap();
+        commands.send(BrightnessCommand::Step(5.0)).await.unwrap();
+        commands.send(BrightnessCommand::Step(5.0)).await.unwrap();
 
         wait_for(&event_rx, |event| {
             matches!(
@@ -1183,7 +1190,7 @@ mod tests {
         })
         .await;
 
-        commands.send(Command::BrightnessSet(-5.0)).await.unwrap();
+        commands.send(BrightnessCommand::Set(-5.0)).await.unwrap();
         wait_for(&event_rx, |event| {
             matches!(
                 event,
@@ -1192,7 +1199,7 @@ mod tests {
         })
         .await;
 
-        commands.send(Command::BrightnessSet(500.0)).await.unwrap();
+        commands.send(BrightnessCommand::Set(500.0)).await.unwrap();
         wait_for(&event_rx, |event| {
             matches!(
                 event,
@@ -1233,7 +1240,7 @@ mod tests {
         })
         .await;
 
-        commands.send(Command::BrightnessSet(20.0)).await.unwrap();
+        commands.send(BrightnessCommand::Set(20.0)).await.unwrap();
 
         wait_for(&event_rx, |event| {
             matches!(
@@ -1293,7 +1300,7 @@ mod tests {
         })
         .await;
 
-        commands.send(Command::BrightnessSet(20.0)).await.unwrap();
+        commands.send(BrightnessCommand::Set(20.0)).await.unwrap();
 
         wait_for(&event_rx, |event| match event {
             Event::Brightness(BrightnessEvent::Snapshot(devices)) => devices
@@ -1340,7 +1347,7 @@ mod tests {
         .await;
 
         commands
-            .send(Command::BrightnessDim {
+            .send(BrightnessCommand::Dim {
                 value: 10.0,
                 reason: DimReason::Idle,
             })
@@ -1401,7 +1408,7 @@ mod tests {
         .await;
 
         commands
-            .send(Command::BrightnessDim {
+            .send(BrightnessCommand::Dim {
                 value: 20.0,
                 reason: DimReason::Lock,
             })
@@ -1421,7 +1428,7 @@ mod tests {
 
         // A second source dims further. The snapshot was captured once.
         commands
-            .send(Command::BrightnessDim {
+            .send(BrightnessCommand::Dim {
                 value: 10.0,
                 reason: DimReason::Idle,
             })
@@ -1442,7 +1449,7 @@ mod tests {
         // The idle source resumes while the lock is still up: the screen stays
         // dimmed at the dimmest remaining request.
         commands
-            .send(Command::BrightnessRestore {
+            .send(BrightnessCommand::Restore {
                 reason: DimReason::Idle,
             })
             .await
@@ -1466,7 +1473,7 @@ mod tests {
             .any(|(_, value)| *value == 70.0));
 
         commands
-            .send(Command::BrightnessRestore {
+            .send(BrightnessCommand::Restore {
                 reason: DimReason::Lock,
             })
             .await
@@ -1528,7 +1535,7 @@ mod tests {
         .await;
 
         commands
-            .send(Command::BrightnessRestore {
+            .send(BrightnessCommand::Restore {
                 reason: DimReason::Idle,
             })
             .await
@@ -1599,7 +1606,7 @@ mod tests {
         .await;
 
         commands
-            .send(Command::BrightnessRestore {
+            .send(BrightnessCommand::Restore {
                 reason: DimReason::Idle,
             })
             .await
@@ -1694,7 +1701,8 @@ mod tests {
             Vec::new(),
             config(),
         );
-        let (event_tx, event_rx) = async_channel::unbounded();
+        let (event_tx, event_rx) = async_channel::unbounded::<Event>();
+        let event_tx = Emitter::from(event_tx);
         let mut state = BrightnessState::default();
 
         service.discover_local(&mut state).await;

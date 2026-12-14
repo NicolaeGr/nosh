@@ -26,6 +26,7 @@ use crate::notifications::{NotificationHistory, NotificationsWindow};
 use crate::polkit_prompt::PolkitPromptWindow;
 use crate::power_menu::PowerMenuWindow;
 use crate::quick_settings::QuickSettingsWindow;
+use nosh_core::{AudioCommand, BrightnessCommand, MenuCommand, MonitorCommand, PolkitCommand};
 
 #[cfg(all(feature = "dev", feature = "stable"))]
 compile_error!("features `dev` and `stable` are mutually exclusive");
@@ -699,7 +700,7 @@ impl Ui {
                 // A menu requested just before the lock must not map a new
                 // surface under it.
                 if self.lock_screen.is_locked() {
-                    self.core.send(Command::MenuClose(id));
+                    self.core.send(MenuCommand::Close(id));
                     return;
                 }
                 refresh_user_style();
@@ -717,8 +718,8 @@ impl Ui {
                 self.menus.borrow_mut().close(&id);
             }
             MenuEvent::ActionDone { id, after } => match after {
-                nosh_core::After::Close => self.core.send(Command::MenuClose(id)),
-                nosh_core::After::Reload => self.core.send(Command::MenuReload(id)),
+                nosh_core::After::Close => self.core.send(MenuCommand::Close(id)),
+                nosh_core::After::Reload => self.core.send(MenuCommand::Reload(id)),
                 nosh_core::After::None => {}
             },
         }
@@ -729,7 +730,7 @@ impl Ui {
         if self.lock_screen.is_locked() {
             return;
         }
-        self.core.send(Command::MenuOpen(id.to_string()));
+        self.core.send(MenuCommand::Open(id.to_string()));
     }
 
     fn open_power_menu(&self) {
@@ -756,7 +757,7 @@ impl Ui {
         self.center_panel.close_now();
         let menus = self.menus.borrow_mut().close_all();
         for id in menus {
-            self.core.send(Command::MenuClose(id));
+            self.core.send(MenuCommand::Close(id));
         }
         // A prompt opened before the lock must not wait behind the lock screen.
         self.polkit_prompt.cancel();
@@ -794,7 +795,7 @@ impl Ui {
                     cookie = %prompt.cookie,
                     "cancelling a polkit prompt while the session is locked"
                 );
-                self.core.send(Command::PolkitCancel {
+                self.core.send(PolkitCommand::Cancel {
                     cookie: prompt.cookie.clone(),
                 });
             }
@@ -894,6 +895,12 @@ enum StartupAction {
     QuickSettings,
     Lock,
     Command(Command),
+}
+
+impl StartupAction {
+    fn command(command: impl Into<Command>) -> Self {
+        Self::Command(command.into())
+    }
 }
 
 pub fn run(arguments: Vec<std::ffi::OsString>) -> Result<u8, Box<dyn Error>> {
@@ -1060,32 +1067,32 @@ fn startup_action(arguments: &[std::ffi::OsString]) -> Option<StartupAction> {
             "quick-settings" => return Some(StartupAction::QuickSettings),
             "lock" => return Some(StartupAction::Lock),
             "volume-up" => {
-                return Some(StartupAction::Command(Command::AudioStepVolume(
+                return Some(StartupAction::command(AudioCommand::StepVolume(
                     VOLUME_STEP,
                 )))
             }
             "volume-down" => {
-                return Some(StartupAction::Command(Command::AudioStepVolume(
+                return Some(StartupAction::command(AudioCommand::StepVolume(
                     -VOLUME_STEP,
                 )))
             }
             "volume-mute" => {
-                return Some(StartupAction::Command(Command::AudioToggleMute(
+                return Some(StartupAction::command(AudioCommand::ToggleMute(
                     EndpointKind::Sink,
                 )))
             }
             "mic-mute" => {
-                return Some(StartupAction::Command(Command::AudioToggleMute(
+                return Some(StartupAction::command(AudioCommand::ToggleMute(
                     EndpointKind::Source,
                 )))
             }
             "brightness-up" => {
-                return Some(StartupAction::Command(Command::BrightnessStep(
+                return Some(StartupAction::command(BrightnessCommand::Step(
                     BRIGHTNESS_STEP,
                 )))
             }
             "brightness-down" => {
-                return Some(StartupAction::Command(Command::BrightnessStep(
+                return Some(StartupAction::command(BrightnessCommand::Step(
                     -BRIGHTNESS_STEP,
                 )))
             }
@@ -1100,7 +1107,7 @@ fn startup_action(arguments: &[std::ffi::OsString]) -> Option<StartupAction> {
                         }
                     },
                 };
-                return Some(StartupAction::Command(Command::BrightnessDim {
+                return Some(StartupAction::command(BrightnessCommand::Dim {
                     value: DIM_PERCENT,
                     reason,
                 }));
@@ -1116,7 +1123,7 @@ fn startup_action(arguments: &[std::ffi::OsString]) -> Option<StartupAction> {
                         }
                     },
                 };
-                return Some(StartupAction::Command(Command::BrightnessRestore {
+                return Some(StartupAction::command(BrightnessCommand::Restore {
                     reason,
                 }));
             }
@@ -1128,7 +1135,7 @@ fn startup_action(arguments: &[std::ffi::OsString]) -> Option<StartupAction> {
                 let mode = words
                     .get(index + 1)
                     .and_then(|word| LayoutPreset::parse(word));
-                return Some(StartupAction::Command(Command::MonitorCycle {
+                return Some(StartupAction::command(MonitorCommand::Cycle {
                     target,
                     mode,
                 }));
@@ -1317,57 +1324,57 @@ mod tests {
     fn the_command_line_maps_each_command() {
         assert_eq!(
             startup_action(&arguments(&["volume-up"])),
-            Some(StartupAction::Command(Command::AudioStepVolume(
+            Some(StartupAction::command(AudioCommand::StepVolume(
                 VOLUME_STEP
             )))
         );
         assert_eq!(
             startup_action(&arguments(&["volume-down"])),
-            Some(StartupAction::Command(Command::AudioStepVolume(
+            Some(StartupAction::command(AudioCommand::StepVolume(
                 -VOLUME_STEP
             )))
         );
         assert_eq!(
             startup_action(&arguments(&["volume-mute"])),
-            Some(StartupAction::Command(Command::AudioToggleMute(
+            Some(StartupAction::command(AudioCommand::ToggleMute(
                 EndpointKind::Sink
             )))
         );
         assert_eq!(
             startup_action(&arguments(&["mic-mute"])),
-            Some(StartupAction::Command(Command::AudioToggleMute(
+            Some(StartupAction::command(AudioCommand::ToggleMute(
                 EndpointKind::Source
             )))
         );
         assert_eq!(
             startup_action(&arguments(&["brightness-up"])),
-            Some(StartupAction::Command(Command::BrightnessStep(
+            Some(StartupAction::command(BrightnessCommand::Step(
                 BRIGHTNESS_STEP
             )))
         );
         assert_eq!(
             startup_action(&arguments(&["brightness-down"])),
-            Some(StartupAction::Command(Command::BrightnessStep(
+            Some(StartupAction::command(BrightnessCommand::Step(
                 -BRIGHTNESS_STEP
             )))
         );
         assert_eq!(
             startup_action(&arguments(&["brightness-dim"])),
-            Some(StartupAction::Command(Command::BrightnessDim {
+            Some(StartupAction::command(BrightnessCommand::Dim {
                 value: DIM_PERCENT,
                 reason: DimReason::Idle
             }))
         );
         assert_eq!(
             startup_action(&arguments(&["brightness-dim", "lock"])),
-            Some(StartupAction::Command(Command::BrightnessDim {
+            Some(StartupAction::command(BrightnessCommand::Dim {
                 value: DIM_PERCENT,
                 reason: DimReason::Lock
             }))
         );
         assert_eq!(
             startup_action(&arguments(&["brightness-restore"])),
-            Some(StartupAction::Command(Command::BrightnessRestore {
+            Some(StartupAction::command(BrightnessCommand::Restore {
                 reason: DimReason::Idle
             }))
         );
@@ -1377,7 +1384,7 @@ mod tests {
     fn the_command_line_maps_monitor_cycle_targets_and_modes() {
         assert_eq!(
             startup_action(&arguments(&["monitor-cycle", "DP-2", "mirror"])),
-            Some(StartupAction::Command(Command::MonitorCycle {
+            Some(StartupAction::command(MonitorCommand::Cycle {
                 target: "DP-2".to_string(),
                 mode: Some(LayoutPreset::Mirror),
             }))

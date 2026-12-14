@@ -24,3 +24,5 @@ pub use service::{AudioService, AudioServiceConfig, StaticAudioBackend};
 pub use wpctl::{WpctlBackend, WpctlConfig};
 
 pub use crate::origin::ChangeOrigin;
+pub use model::AudioCommand;
+pub use model::AudioEvent;

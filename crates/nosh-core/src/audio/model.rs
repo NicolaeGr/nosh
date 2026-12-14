@@ -1,5 +1,7 @@
 //! Audio endpoints and volume rules.
 
+use crate::origin::ChangeOrigin;
+
 /// The maximum output volume, including amplification.
 pub const MAX_VOLUME: f64 = 1.5;
 /// The maximum input volume. Microphones are not amplified.
@@ -141,6 +143,58 @@ pub fn bar_step_volume(current: f64, delta: f64) -> Option<f64> {
 
 pub fn round_volume(volume: f64) -> f64 {
     (volume * 1000.0).round() / 1000.0
+}
+
+/// A command for the audio service.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AudioCommand {
+    SetVolume(f64),
+    StepVolume(f64),
+    SetSourceVolume(f64),
+    SetEndpointVolume {
+        kind: EndpointKind,
+        id: u32,
+        volume: f64,
+    },
+    SetEndpointMuted {
+        kind: EndpointKind,
+        id: u32,
+        muted: bool,
+    },
+    SetMuted(bool),
+    ToggleMute(EndpointKind),
+    SetDefault(u32),
+}
+
+#[derive(Debug, Clone)]
+pub enum AudioEvent {
+    /// Fresh state after startup or a backend reconnect.
+    Snapshot(AudioModel),
+    VolumeChanged {
+        kind: EndpointKind,
+        id: u32,
+        volume: f64,
+        old: f64,
+        origin: ChangeOrigin,
+    },
+    MuteChanged {
+        kind: EndpointKind,
+        id: u32,
+        muted: bool,
+        origin: ChangeOrigin,
+    },
+    DefaultChanged {
+        kind: EndpointKind,
+        endpoint: AudioEndpoint,
+    },
+    /// A write was rejected or could not be delivered.
+    WriteFailed(String),
+    /// A read failed after a change notification.
+    ReadFailed(String),
+    BackendChanged {
+        backend: &'static str,
+    },
+    Unavailable,
 }
 
 #[cfg(test)]

@@ -8,13 +8,14 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use async_channel::{Receiver, Sender};
+use async_channel::Receiver;
 
 use crate::backoff::{Backoff, RetryPolicy};
-use crate::command::{Command, IdleInhibitCommand};
-use crate::event::{Event, IdleInhibitEvent};
+use crate::event::Emitter;
 use crate::idle_inhibit::backend::{IdleInhibitBackend, InhibitBackendEvent};
 use crate::idle_inhibit::wayland::WaylandBackend;
+use crate::idle_inhibit::IdleInhibitCommand;
+use crate::idle_inhibit::IdleInhibitEvent;
 use crate::service::seed;
 
 #[derive(Debug, Clone)]
@@ -55,7 +56,12 @@ impl IdleInhibitService {
     }
 
     /// Runs until the command receiver closes or the event receiver is dropped.
-    pub async fn run(self, commands: Receiver<Command>, events: Sender<Event>) {
+    pub async fn run(
+        self,
+        commands: Receiver<IdleInhibitCommand>,
+        events: impl Into<Emitter<IdleInhibitEvent>>,
+    ) {
+        let events = events.into();
         let backend = self.backend;
         let mut backoff = Backoff::new(self.config.retry, seed());
         let mut desired_active = false;
@@ -95,9 +101,6 @@ impl IdleInhibitService {
                         let Ok(command) = result else {
                             return;
                         };
-                        let Some(command) = command.idle_inhibit() else {
-                            continue;
-                        };
                         let requested = match command {
                             IdleInhibitCommand::Set(value) => value,
                             IdleInhibitCommand::Toggle => !active,
@@ -107,7 +110,7 @@ impl IdleInhibitService {
                             desired_active = false;
                             tracing::warn!("the idle inhibitor is unavailable");
                             if events
-                                .send(Event::IdleInhibit(IdleInhibitEvent::Unavailable))
+                                .send(IdleInhibitEvent::Unavailable)
                                 .await
                                 .is_err()
                             {
@@ -157,9 +160,9 @@ impl IdleInhibitService {
                                 active = value;
                                 desired_active = value;
                                 if events
-                                    .send(Event::IdleInhibit(IdleInhibitEvent::Changed {
+                                    .send(IdleInhibitEvent::Changed {
                                         active,
-                                    }))
+                                    })
                                     .await
                                     .is_err()
                                 {
@@ -193,27 +196,27 @@ impl IdleInhibitService {
     }
 }
 
-async fn emit_available(events: &Sender<Event>, active: bool) -> Result<(), ()> {
+async fn emit_available(events: &Emitter<IdleInhibitEvent>, active: bool) -> Result<(), ()> {
     events
-        .send(Event::IdleInhibit(IdleInhibitEvent::Snapshot {
+        .send(IdleInhibitEvent::Snapshot {
             available: true,
             active,
-        }))
+        })
         .await
         .map_err(|_| ())
 }
 
-async fn report_unavailable(events: &Sender<Event>) -> Result<(), ()> {
+async fn report_unavailable(events: &Emitter<IdleInhibitEvent>) -> Result<(), ()> {
     events
-        .send(Event::IdleInhibit(IdleInhibitEvent::Unavailable))
+        .send(IdleInhibitEvent::Unavailable)
         .await
         .map_err(|_| ())
 }
 
 /// Drops commands while disconnected and reports the inhibitor as unavailable.
 async fn wait_or_closed(
-    commands: &Receiver<Command>,
-    events: &Sender<Event>,
+    commands: &Receiver<IdleInhibitCommand>,
+    events: &Emitter<IdleInhibitEvent>,
     duration: Duration,
 ) -> bool {
     let deadline = tokio::time::Instant::now() + duration;
@@ -223,16 +226,14 @@ async fn wait_or_closed(
             result = commands.recv() => {
                 match result {
                     Err(_) => return true,
-                    Ok(command) => {
-                        if command.idle_inhibit().is_some() {
-                            tracing::warn!("the idle inhibitor is unavailable");
-                            if events
-                                .send(Event::IdleInhibit(IdleInhibitEvent::Unavailable))
-                                .await
-                                .is_err()
-                            {
-                                return true;
-                            }
+                    Ok(_) => {
+                        tracing::warn!("the idle inhibitor is unavailable");
+                        if events
+                            .send(IdleInhibitEvent::Unavailable)
+                            .await
+                            .is_err()
+                        {
+                            return true;
                         }
                     }
                 }
@@ -248,7 +249,9 @@ mod tests {
 
     use super::*;
     use crate::error::BackendError;
+    use crate::event::Event;
     use crate::idle_inhibit::backend::{InhibitBackendEvent, InhibitSession};
+    use async_channel::Sender;
 
     #[derive(Clone)]
     struct FakeSession {
@@ -364,7 +367,7 @@ mod tests {
         )
     }
 
-    fn start(backend: Arc<FakeBackend>) -> (Sender<Command>, Receiver<Event>) {
+    fn start(backend: Arc<FakeBackend>) -> (Sender<IdleInhibitCommand>, Receiver<Event>) {
         let (commands, command_rx) = async_channel::unbounded();
         let (events, event_rx) = async_channel::unbounded();
         tokio::spawn(service(backend).run(command_rx, events));
@@ -422,13 +425,13 @@ mod tests {
         let (commands, events) = start(backend.clone());
         consume_startup(&events, true).await;
 
-        commands.send(Command::IdleInhibitToggle).await.unwrap();
+        commands.send(IdleInhibitCommand::Toggle).await.unwrap();
         assert_eq!(
             next_idle_event(&events).await,
             IdleInhibitEvent::Changed { active: true }
         );
 
-        commands.send(Command::IdleInhibitToggle).await.unwrap();
+        commands.send(IdleInhibitCommand::Toggle).await.unwrap();
         assert_eq!(
             next_idle_event(&events).await,
             IdleInhibitEvent::Changed { active: false }
@@ -447,7 +450,7 @@ mod tests {
             IdleInhibitEvent::Unavailable
         );
 
-        commands.send(Command::IdleInhibitSet(true)).await.unwrap();
+        commands.send(IdleInhibitCommand::Set(true)).await.unwrap();
         assert_eq!(
             next_idle_event(&events).await,
             IdleInhibitEvent::Unavailable
@@ -461,7 +464,7 @@ mod tests {
         let (commands, events) = start(backend.clone());
         consume_startup(&events, true).await;
 
-        commands.send(Command::IdleInhibitSet(true)).await.unwrap();
+        commands.send(IdleInhibitCommand::Set(true)).await.unwrap();
         assert_eq!(
             next_idle_event(&events).await,
             IdleInhibitEvent::Changed { active: true }
@@ -506,7 +509,7 @@ mod tests {
             }
         );
 
-        commands.send(Command::IdleInhibitToggle).await.unwrap();
+        commands.send(IdleInhibitCommand::Toggle).await.unwrap();
         assert_eq!(
             next_idle_event(&events).await,
             IdleInhibitEvent::Changed { active: true }

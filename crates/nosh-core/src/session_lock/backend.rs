@@ -7,7 +7,7 @@ use std::sync::Arc;
 use async_channel::Sender;
 
 use crate::error::BackendError;
-use crate::event::SessionLockEvent;
+use crate::session_lock::SessionLockEvent;
 
 /// A source of logind lock requests.
 #[async_trait::async_trait]

@@ -11,10 +11,11 @@ pub mod registration;
 pub mod service;
 pub mod watcher;
 
-pub use crate::event::TrayEvent;
 pub use focus::{pick_window, HyprlandFocus, WindowFocus, WindowFocusRef, WindowHint};
 pub use icon::{decode_argb32, find_icon_file, largest_pixmap, IconCache, MAX_PIXMAP_SIZE};
 pub use menu::{DbusMenuClient, MAX_MENU_DEPTH, MAX_MENU_ITEMS, MENU_TIMEOUT, WANTED_PROPERTIES};
+pub use model::TrayCommand;
+pub use model::TrayEvent;
 pub use model::{
     IconPixmap, TrayCategory, TrayIcon, TrayItemModel, TrayMenu, TrayMenuItem, TrayMenuItemKind,
     TrayStatus, TrayToggleState, TrayToggleType,

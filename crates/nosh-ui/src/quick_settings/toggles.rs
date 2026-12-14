@@ -9,10 +9,11 @@ use std::rc::Rc;
 
 use gtk::prelude::*;
 use gtk4 as gtk;
-use nosh_core::{Command, Core, IdleInhibitState, NetworkModel, PowerProfile, PowerProfilesModel};
+use nosh_core::{Core, IdleInhibitState, NetworkModel, PowerProfile, PowerProfilesModel};
 
 use super::dropdown::Dropdown;
 use super::network::{NetworkPanel, VpnPanel};
+use nosh_core::{IdleInhibitCommand, NetworkCommand, NotificationCommand, PowerProfileCommand};
 
 pub struct Toggles {
     root: gtk::Box,
@@ -100,7 +101,7 @@ impl Toggles {
             let airplane_model = Rc::clone(&network_model);
             airplane.button().connect_clicked(move |_| {
                 let enabled = airplane_model.borrow().airplane.enabled;
-                core.send(Command::AirplaneModeSet(!enabled));
+                core.send(NetworkCommand::AirplaneModeSet(!enabled));
             });
         }
 
@@ -150,20 +151,20 @@ impl Toggles {
             let core = Rc::clone(&core);
             let active = Rc::clone(&dnd_active);
             dnd.button().connect_clicked(move |_| {
-                core.send(Command::NotificationSetDnd(!active.get()));
+                core.send(NotificationCommand::SetDnd(!active.get()));
             });
         }
         {
             let core = Rc::clone(&core);
             let active = Rc::clone(&caffeine_active);
             caffeine.button().connect_clicked(move |_| {
-                core.send(Command::IdleInhibitSet(!active.get()));
+                core.send(IdleInhibitCommand::Set(!active.get()));
             });
         }
         {
             let core = Rc::clone(&core);
             power.button().connect_clicked(move |_| {
-                core.send(Command::PowerProfileCycle);
+                core.send(PowerProfileCommand::Cycle);
             });
         }
         if let Some(disclosure) = power.disclosure() {
@@ -427,7 +428,7 @@ impl Toggles {
                 let dropdown = self.power_dropdown.clone();
                 let profile = profile.clone();
                 button.connect_clicked(move |_| {
-                    core.send(Command::PowerProfileSet(profile.clone()));
+                    core.send(PowerProfileCommand::Set(profile.clone()));
                     dropdown.set_open(false);
                 });
             }

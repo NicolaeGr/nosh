@@ -8,14 +8,15 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use async_channel::{Receiver, Sender};
+use async_channel::Receiver;
 
 use crate::backoff::{Backoff, RetryPolicy};
-use crate::command::Command;
-use crate::event::{Event, PowerProfilesEvent};
+use crate::event::Emitter;
 use crate::power_profiles::backend::{PowerProfilesBackendEvent, PowerProfilesBackendRef};
 use crate::power_profiles::dbus::DbusPowerProfilesBackend;
 use crate::power_profiles::model::{next_profile, PowerProfilesModel};
+use crate::power_profiles::PowerProfileCommand;
+use crate::power_profiles::PowerProfilesEvent;
 use crate::service::{seed, wait_or_closed};
 
 #[derive(Debug, Clone)]
@@ -56,7 +57,12 @@ impl PowerProfilesService {
     }
 
     /// Runs until the command receiver closes or the event receiver is dropped.
-    pub async fn run(self, commands: Receiver<Command>, events: Sender<Event>) {
+    pub async fn run(
+        self,
+        commands: Receiver<PowerProfileCommand>,
+        events: impl Into<Emitter<PowerProfilesEvent>>,
+    ) {
+        let events = events.into();
         let mut backoff = Backoff::new(self.config.retry, seed());
 
         loop {
@@ -126,9 +132,9 @@ impl PowerProfilesService {
                                         if model != state {
                                             state = model;
                                             if events
-                                                .send(Event::PowerProfiles(PowerProfilesEvent::Changed(
+                                                .send(PowerProfilesEvent::Changed(
                                                     state.clone(),
-                                                )))
+                                                ))
                                                 .await
                                                 .is_err()
                                             {
@@ -213,10 +219,10 @@ impl PowerProfilesService {
         }
     }
 
-    async fn handle_command(&self, command: Command) {
+    async fn handle_command(&self, command: PowerProfileCommand) {
         let profile = match command {
-            Command::PowerProfileSet(profile) => Some(profile),
-            Command::PowerProfileCycle => match self.backend.read().await {
+            PowerProfileCommand::Set(profile) => Some(profile),
+            PowerProfileCommand::Cycle => match self.backend.read().await {
                 Ok(model) => {
                     let next = next_profile(&model.active, &model.profiles);
                     if next.is_none() {
@@ -233,7 +239,6 @@ impl PowerProfilesService {
                     return;
                 }
             },
-            _ => return,
         };
 
         let Some(profile) = profile else {
@@ -250,18 +255,19 @@ impl PowerProfilesService {
     }
 }
 
-async fn emit_snapshot(events: &Sender<Event>, model: &PowerProfilesModel) -> Result<(), ()> {
+async fn emit_snapshot(
+    events: &Emitter<PowerProfilesEvent>,
+    model: &PowerProfilesModel,
+) -> Result<(), ()> {
     events
-        .send(Event::PowerProfiles(PowerProfilesEvent::Snapshot(
-            model.clone(),
-        )))
+        .send(PowerProfilesEvent::Snapshot(model.clone()))
         .await
         .map_err(|_| ())
 }
 
-async fn report_unavailable(events: &Sender<Event>) -> Result<(), ()> {
+async fn report_unavailable(events: &Emitter<PowerProfilesEvent>) -> Result<(), ()> {
     events
-        .send(Event::PowerProfiles(PowerProfilesEvent::Unavailable))
+        .send(PowerProfilesEvent::Unavailable)
         .await
         .map_err(|_| ())
 }
@@ -275,8 +281,10 @@ mod tests {
 
     use super::*;
     use crate::error::BackendError;
+    use crate::event::Event;
     use crate::power_profiles::backend::PowerProfilesBackend;
     use crate::power_profiles::model::{default_profiles, PowerProfile};
+    use async_channel::Sender;
 
     struct FakeBackend {
         probe_result: Result<(), BackendError>,
@@ -386,7 +394,7 @@ mod tests {
     fn start(
         service: PowerProfilesService,
     ) -> (
-        async_channel::Sender<Command>,
+        async_channel::Sender<PowerProfileCommand>,
         async_channel::Receiver<Event>,
     ) {
         let (commands, command_rx) = async_channel::unbounded();
@@ -451,7 +459,7 @@ mod tests {
         backend.wait_until_watching().await;
 
         commands
-            .send(Command::PowerProfileSet(PowerProfile::Performance))
+            .send(PowerProfileCommand::Set(PowerProfile::Performance))
             .await
             .unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -467,7 +475,7 @@ mod tests {
         let _ = next_power_event(&events).await;
         backend.wait_until_watching().await;
 
-        commands.send(Command::PowerProfileCycle).await.unwrap();
+        commands.send(PowerProfileCommand::Cycle).await.unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
 
         assert_eq!(backend.sets().await, vec![PowerProfile::Balanced]);

@@ -56,24 +56,34 @@ pub use brightness::{
     CommandBackend, CommandDeviceConfig, DdcBackend, DdcDisplay, DdcutilBackend, DimReason,
     SysfsLogindBackend, BRIGHTNESS_STEP, DIM_PERCENT, GAMMA,
 };
-pub use command::{Command, IdleInhibitCommand, Service};
+pub use command::Command;
+// Each service's commands, which convert into [`Command`].
+pub use audio::AudioCommand;
+pub use auth::AuthCommand;
+pub use brightness::BrightnessCommand;
 pub use error::{
     BackendError, BrightnessError, CoreError, EventParseError, MonitorError, NotificationError,
     PathError, StatsError,
 };
-pub use event::{
-    AudioEvent, AuthEvent, BatteryEvent, BrightnessEvent, Event, IdleInhibitEvent, MediaEvent,
-    MonitorEvent, NetworkEvent, NotificationEvent, PowerEvent, PowerProfilesEvent,
-    SessionLockEvent, SystemStatsEvent, TrayEvent, WorkspaceEvent,
-};
+pub use event::{Emitter, Event, EventsClosed};
+// Each service's events, which convert into [`Event`].
+pub use audio::AudioEvent;
+pub use auth::AuthEvent;
+pub use battery::BatteryEvent;
+pub use brightness::BrightnessEvent;
+pub use idle_inhibit::IdleInhibitCommand;
+pub use idle_inhibit::IdleInhibitEvent;
 pub use idle_inhibit::{
     IdleInhibitBackend, IdleInhibitService, IdleInhibitServiceConfig, IdleInhibitState,
     InhibitBackendEvent, InhibitCommand, InhibitSession, WaylandBackend,
 };
+pub use media::MediaCommand;
+pub use media::MediaEvent;
 pub use media::{
     MediaBackend, MediaBackendEvent, MediaBackendRef, MediaModel, MediaService, MediaServiceConfig,
     MprisBackend, PlaybackStatus,
 };
+pub use menu::MenuCommand;
 pub use menu::{
     default_menus, expand_argv, load_menu_config, load_menus, menu_source, parse_menus,
     spawn_action, spawn_detached, ActionDef, After, ItemLayout, ItemState, LaunchMode, MenuConfig,
@@ -81,11 +91,15 @@ pub use menu::{
     MenuServiceConfig, MenuSource, MenuValue, SearchMode, SourceDef, SourceEnv, SourceError,
     SourceKind, Template, TerminalDef, ViewDef, ViewKind, WindowDef,
 };
+pub use monitors::MonitorCommand;
+pub use monitors::MonitorEvent;
 pub use monitors::{
     extend, mirror, panning, preset_layout, resolve_target, score, select_monitor, single, Corner,
     LayoutPreset, MonitorBackend, MonitorBackendEvent, MonitorCapabilities, MonitorId,
     MonitorLayout, MonitorModel, MonitorPolicy, MonitorService, MonitorServiceConfig, Transform,
 };
+pub use network::NetworkCommand;
+pub use network::NetworkEvent;
 pub use network::{
     group_access_points, read_rfkill_devices, rfkill_available, security_from_flags, signal_icon,
     sort_networks, ssid_to_utf8, wifi_icon, AccessPointModel, AirplaneModeModel, Connectivity,
@@ -93,6 +107,8 @@ pub use network::{
     NetworkModel, NetworkService, NetworkServiceConfig, RfkillDevice, RfkillKind, SecurityType,
     VpnKind, VpnModel, VpnProfileModel, WifiMode, WifiModel, WiredDeviceModel, RFKILL_ROOT,
 };
+pub use notifications::NotificationCommand;
+pub use notifications::NotificationEvent;
 pub use notifications::{
     parse_actions, restore as restore_notifications, ClosedReason, DaemonRole, Notification,
     NotificationAction, NotificationBackend, NotificationBackendRef, NotificationCandidate,
@@ -100,37 +116,46 @@ pub use notifications::{
     NotificationState, NotificationStore, OwnDaemonBackend, Urgency, DEFAULT_CAPABILITIES,
 };
 pub use origin::ChangeOrigin;
+pub use panel_feed::PanelFeedCommand;
 pub use panel_feed::{
     load_panel_feed_config, FeedCard, FeedPoint, FeedSnapshot, PanelFeedConfig, PanelFeedEvent,
     PanelFeedService,
 };
 pub use paths::{HyprlandPaths, NoshPaths};
+pub use polkit::PolkitCommand;
 pub use polkit::{
     AgentRequest, HelperMessage, HelperSession, Identity, PolkitAgentBackend, PolkitBackend,
     PolkitBackendRef, PolkitEvent, PolkitPrompt, PolkitService, HELPER_SOCKET,
     POLKIT_AGENT_INTERFACE, POLKIT_AGENT_PATH, POLKIT_AUTHORITY_INTERFACE, POLKIT_AUTHORITY_PATH,
     POLKIT_SERVICE,
 };
+pub use power::PowerEvent;
 pub use power::{
     LogindBackend, PowerAction, PowerBackend, PowerBackendRef, PowerModel, PowerService,
     PowerServiceConfig, LOGIND_MANAGER, LOGIND_PATH, LOGIND_SERVICE, LOGIND_SESSION_INTERFACE,
     LOGIND_SESSION_PATH,
 };
+pub use power_profiles::PowerProfileCommand;
+pub use power_profiles::PowerProfilesEvent;
 pub use power_profiles::{
     default_profiles, next_profile, DbusPowerProfilesBackend, PowerProfile, PowerProfilesBackend,
     PowerProfilesBackendEvent, PowerProfilesBackendRef, PowerProfilesModel, PowerProfilesService,
     PowerProfilesServiceConfig, POWER_PROFILES_INTERFACE, POWER_PROFILES_PATH,
     POWER_PROFILES_SERVICE,
 };
+pub use session_lock::SessionLockEvent;
 pub use session_lock::{
     LockMarker, LogindSessionLockBackend, SessionLockBackend, SessionLockBackendRef,
     SessionLockService, LOCK_MARKER_FILE,
 };
+pub use stats::SystemStatsEvent;
 pub use stats::{
     cpu_percent, parse_cpu_stat, parse_meminfo, CpuTimes, MemoryInfo, ProcStatsSource, StatsSource,
     StatsSourceRef, SystemStats, SystemStatsService, SystemStatsServiceConfig, DEFAULT_INTERVAL,
     MEMINFO_PATH, STAT_PATH,
 };
+pub use tray::TrayCommand;
+pub use tray::TrayEvent;
 pub use tray::{
     decode_argb32, default_candidates, find_icon_file, largest_pixmap, pick_window, DbusMenuClient,
     HyprlandFocus, IconCache, IconPixmap, NoTrayBackend, OwnWatcherBackend, ProxyWatcherBackend,
@@ -139,6 +164,8 @@ pub use tray::{
     WatcherBackend, WatcherBackendRef, WatcherChange, WatcherSession, WindowFocus, WindowFocusRef,
     WindowHint, MAX_MENU_DEPTH, MAX_MENU_ITEMS, MAX_PIXMAP_SIZE, MENU_TIMEOUT, WANTED_PROPERTIES,
 };
+pub use workspaces::WorkspaceCommand;
+pub use workspaces::WorkspaceEvent;
 pub use workspaces::{
     normalize_address, resolve_workspace, sort_workspaces, ResolvedWorkspace,
     StaticWorkspaceBackend, WorkspaceBackend, WorkspaceBackendEvent, WorkspaceBackendRef,

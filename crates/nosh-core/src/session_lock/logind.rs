@@ -12,11 +12,11 @@ use tokio::sync::OnceCell;
 use zbus::OwnedObjectPath;
 
 use crate::error::BackendError;
-use crate::event::SessionLockEvent;
 use crate::power::logind::{
     display_session, LOGIND_MANAGER, LOGIND_PATH, LOGIND_SERVICE, LOGIND_SESSION_INTERFACE,
 };
 use crate::session_lock::backend::SessionLockBackend;
+use crate::session_lock::SessionLockEvent;
 
 pub struct LogindSessionLockBackend {
     connection: OnceCell<zbus::Connection>,

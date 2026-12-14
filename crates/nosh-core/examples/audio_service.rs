@@ -16,8 +16,8 @@ mod enabled {
     use std::sync::Arc;
 
     use nosh_core::{
-        AudioBackendRef, AudioCandidate, AudioService, AudioServiceConfig, ChangeOrigin, Command,
-        Event, PulseBackend,
+        AudioBackendRef, AudioCandidate, AudioCommand, AudioService, AudioServiceConfig,
+        ChangeOrigin, Event, PulseBackend,
     };
 
     pub async fn run() {
@@ -61,7 +61,7 @@ mod enabled {
                     if !wrote {
                         wrote = true;
                         command_tx
-                            .send(Command::AudioStepVolume(0.0))
+                            .send(AudioCommand::StepVolume(0.0))
                             .await
                             .unwrap();
                     }

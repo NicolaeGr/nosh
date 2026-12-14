@@ -234,6 +234,22 @@ pub fn resolve_program(program: &str, working_dir: Option<&Path>, home: Option<&
     }
 }
 
+/// A command for the panel feed. Forwarded to the script as `open` and
+/// `close`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PanelFeedCommand {
+    Opened,
+    Closed,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum PanelFeedEvent {
+    /// The script's latest output.
+    Snapshot(FeedSnapshot),
+    /// The script is not running. Sent only when a feed is configured.
+    Unavailable,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

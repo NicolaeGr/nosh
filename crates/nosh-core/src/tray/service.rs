@@ -17,9 +17,8 @@ use zbus::proxy::SignalStream;
 use zbus::{Connection, OwnedObjectPath, OwnedVariant, Proxy};
 
 use crate::backoff::{Backoff, RetryPolicy};
-use crate::command::Command;
 use crate::error::BackendError;
-use crate::event::{Event, TrayEvent};
+use crate::event::Emitter;
 use crate::service::{seed, stop_task, wait_or_closed};
 use crate::tray::focus::{HyprlandFocus, WindowFocus, WindowFocusRef, WindowHint};
 use crate::tray::icon::{largest_pixmap, IconCache};
@@ -29,6 +28,8 @@ use crate::tray::registration::Registration;
 use crate::tray::watcher::{
     default_candidates, TrayCandidate, WatcherBackendRef, WatcherChange, WatcherSession,
 };
+use crate::tray::TrayCommand;
+use crate::tray::TrayEvent;
 
 pub const ITEM_INTERFACE: &str = "org.kde.StatusNotifierItem";
 pub const PROPERTIES_INTERFACE: &str = "org.freedesktop.DBus.Properties";
@@ -100,7 +101,8 @@ impl TrayService {
     }
 
     /// Runs until the command receiver closes or the event receiver is dropped.
-    pub async fn run(self, commands: Receiver<Command>, events: Sender<Event>) {
+    pub async fn run(self, commands: Receiver<TrayCommand>, events: impl Into<Emitter<TrayEvent>>) {
+        let events = events.into();
         let mut backoff = Backoff::new(self.config.retry, seed());
         let focus = self.focus.clone();
 
@@ -181,8 +183,8 @@ impl TrayService {
 
 async fn run_session(
     session: WatcherSession,
-    commands: &Receiver<Command>,
-    events: &Sender<Event>,
+    commands: &Receiver<TrayCommand>,
+    events: &Emitter<TrayEvent>,
     config: &TrayServiceConfig,
     focus: Option<WindowFocusRef>,
 ) -> Result<(), ()> {
@@ -319,7 +321,7 @@ async fn apply_item_event(
     items: &mut BTreeMap<String, ItemRuntime>,
     models: &mut Vec<TrayItemModel>,
     menus: &mut HashMap<String, TrayMenu>,
-    events: &Sender<Event>,
+    events: &Emitter<TrayEvent>,
 ) -> Result<(), ()> {
     match event {
         TrayItemEvent::Added { item, menu } => {
@@ -334,7 +336,7 @@ async fn apply_item_event(
                 }
             }
             if events
-                .send(Event::Tray(TrayEvent::ItemAdded { item, menu }))
+                .send(TrayEvent::ItemAdded { item, menu })
                 .await
                 .is_err()
             {
@@ -343,11 +345,7 @@ async fn apply_item_event(
         }
         TrayItemEvent::Updated(item) => {
             upsert_model(models, item.clone());
-            if events
-                .send(Event::Tray(TrayEvent::ItemUpdated { item }))
-                .await
-                .is_err()
-            {
+            if events.send(TrayEvent::ItemUpdated { item }).await.is_err() {
                 return Err(());
             }
         }
@@ -361,7 +359,7 @@ async fn apply_item_event(
                 }
             }
             if events
-                .send(Event::Tray(TrayEvent::MenuUpdated { item_id, menu }))
+                .send(TrayEvent::MenuUpdated { item_id, menu })
                 .await
                 .is_err()
             {
@@ -384,9 +382,9 @@ async fn apply_item_event(
                 models.retain(|model| model.item_id != item_id);
                 menus.remove(&item_id);
                 if events
-                    .send(Event::Tray(TrayEvent::ItemRemoved {
+                    .send(TrayEvent::ItemRemoved {
                         item_id: item_id.clone(),
-                    }))
+                    })
                     .await
                     .is_err()
                 {
@@ -404,7 +402,7 @@ async fn remove_item(
     items: &mut BTreeMap<String, ItemRuntime>,
     models: &mut Vec<TrayItemModel>,
     menus: &mut HashMap<String, TrayMenu>,
-    events: &Sender<Event>,
+    events: &Emitter<TrayEvent>,
 ) -> Result<(), ()> {
     if let Some(mut runtime) = items.remove(item_id) {
         stop_task(&mut runtime.task).await;
@@ -416,9 +414,9 @@ async fn remove_item(
 
     if was_visible
         && events
-            .send(Event::Tray(TrayEvent::ItemRemoved {
+            .send(TrayEvent::ItemRemoved {
                 item_id: item_id.to_string(),
-            }))
+            })
             .await
             .is_err()
     {
@@ -428,24 +426,23 @@ async fn remove_item(
     Ok(())
 }
 
-fn route_command(command: Command, items: &BTreeMap<String, ItemRuntime>) {
+fn route_command(command: TrayCommand, items: &BTreeMap<String, ItemRuntime>) {
     let (item_id, item_command) = match command {
-        Command::TrayActivate { item_id, x, y } => (item_id, TrayItemCommand::Activate { x, y }),
-        Command::TraySecondaryActivate { item_id, x, y } => {
+        TrayCommand::Activate { item_id, x, y } => (item_id, TrayItemCommand::Activate { x, y }),
+        TrayCommand::SecondaryActivate { item_id, x, y } => {
             (item_id, TrayItemCommand::SecondaryActivate { x, y })
         }
-        Command::TrayScroll {
+        TrayCommand::Scroll {
             item_id,
             delta,
             horizontal,
         } => (item_id, TrayItemCommand::Scroll { delta, horizontal }),
-        Command::TrayMenuAboutToShow { item_id } => (item_id, TrayItemCommand::MenuAboutToShow),
-        Command::TrayMenuEvent {
+        TrayCommand::MenuAboutToShow { item_id } => (item_id, TrayItemCommand::MenuAboutToShow),
+        TrayCommand::MenuEvent {
             item_id,
             menu_id,
             event,
         } => (item_id, TrayItemCommand::MenuEvent { menu_id, event }),
-        _ => return,
     };
 
     let Some(runtime) = items.get(&item_id) else {
@@ -468,9 +465,9 @@ fn upsert_model(models: &mut Vec<TrayItemModel>, item: TrayItemModel) {
     }
 }
 
-async fn announce_session(events: &Sender<Event>, backend: &'static str) -> Result<(), ()> {
+async fn announce_session(events: &Emitter<TrayEvent>, backend: &'static str) -> Result<(), ()> {
     if events
-        .send(Event::Tray(TrayEvent::BackendChanged { backend }))
+        .send(TrayEvent::BackendChanged { backend })
         .await
         .is_err()
     {
@@ -479,18 +476,15 @@ async fn announce_session(events: &Sender<Event>, backend: &'static str) -> Resu
     emit_snapshot(events, &[]).await
 }
 
-async fn emit_snapshot(events: &Sender<Event>, models: &[TrayItemModel]) -> Result<(), ()> {
+async fn emit_snapshot(events: &Emitter<TrayEvent>, models: &[TrayItemModel]) -> Result<(), ()> {
     events
-        .send(Event::Tray(TrayEvent::Snapshot(models.to_vec())))
+        .send(TrayEvent::Snapshot(models.to_vec()))
         .await
         .map_err(|_| ())
 }
 
-async fn report_unavailable(events: &Sender<Event>) -> Result<(), ()> {
-    events
-        .send(Event::Tray(TrayEvent::Unavailable))
-        .await
-        .map_err(|_| ())
+async fn report_unavailable(events: &Emitter<TrayEvent>) -> Result<(), ()> {
+    events.send(TrayEvent::Unavailable).await.map_err(|_| ())
 }
 
 struct ItemRuntime {

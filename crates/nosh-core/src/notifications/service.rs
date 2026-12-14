@@ -11,8 +11,7 @@ use async_channel::{Receiver, Sender};
 use zbus::Connection;
 
 use crate::backoff::{Backoff, RetryPolicy};
-use crate::command::Command;
-use crate::event::{Event, NotificationEvent};
+use crate::event::Emitter;
 use crate::notifications::backend::{
     default_candidates, DaemonRole, IncomingRequest, NotificationBackendRef, NotificationCandidate,
     NotificationSession, NotifyRequest, NOTIFICATION_INTERFACE, NOTIFICATION_PATH,
@@ -25,6 +24,8 @@ use crate::notifications::model::{
 };
 use crate::notifications::persistence;
 use crate::notifications::store::NotificationStore;
+use crate::notifications::NotificationCommand;
+use crate::notifications::NotificationEvent;
 use crate::paths::NoshPaths;
 use crate::service::{seed, wait_or_closed};
 
@@ -81,7 +82,12 @@ impl NotificationService {
     }
 
     /// Runs until the command receiver closes or the event receiver is dropped.
-    pub async fn run(self, commands: Receiver<Command>, events: Sender<Event>) {
+    pub async fn run(
+        self,
+        commands: Receiver<NotificationCommand>,
+        events: impl Into<Emitter<NotificationEvent>>,
+    ) {
+        let events = events.into();
         let mut store = self.load_store();
         let mut settings = self.config.settings.clone();
         let mut backoff = Backoff::new(self.config.retry, seed());
@@ -196,7 +202,7 @@ struct SessionOutcome {
 struct SessionRunner {
     connection: Option<Connection>,
     role: DaemonRole,
-    events: Sender<Event>,
+    events: Emitter<NotificationEvent>,
     settings: NotificationSettings,
     store: NotificationStore,
     cache_dir: Option<PathBuf>,
@@ -226,12 +232,12 @@ impl SessionRunner {
         }
     }
 
-    async fn handle_command(&mut self, command: Command) {
+    async fn handle_command(&mut self, command: NotificationCommand) {
         match command {
-            Command::NotificationDismiss(id) => self.close(id, ClosedReason::DismissedByUser).await,
-            Command::NotificationExpire(id) => self.close(id, ClosedReason::Expired).await,
-            Command::NotificationInvoke { id, action } => self.invoke(id, action).await,
-            Command::NotificationSetDnd(enabled) if self.settings.dont_disturb != enabled => {
+            NotificationCommand::Dismiss(id) => self.close(id, ClosedReason::DismissedByUser).await,
+            NotificationCommand::Expire(id) => self.close(id, ClosedReason::Expired).await,
+            NotificationCommand::Invoke { id, action } => self.invoke(id, action).await,
+            NotificationCommand::SetDnd(enabled) if self.settings.dont_disturb != enabled => {
                 self.settings.dont_disturb = enabled;
                 self.emit(NotificationEvent::DndChanged { enabled }).await;
             }
@@ -369,7 +375,7 @@ impl SessionRunner {
     }
 
     async fn emit(&mut self, event: NotificationEvent) {
-        if self.events.send(Event::Notifications(event)).await.is_err() {
+        if self.events.send(event).await.is_err() {
             self.closed = true;
         }
     }
@@ -446,8 +452,8 @@ async fn run_session(
     session: NotificationSession,
     store: NotificationStore,
     settings: NotificationSettings,
-    commands: &Receiver<Command>,
-    events: &Sender<Event>,
+    commands: &Receiver<NotificationCommand>,
+    events: &Emitter<NotificationEvent>,
     paths: Option<&NoshPaths>,
     flush_delay: Duration,
 ) -> SessionOutcome {
@@ -530,7 +536,7 @@ async fn run_session(
 }
 
 async fn announce(
-    events: &Sender<Event>,
+    events: &Emitter<NotificationEvent>,
     store: &NotificationStore,
     settings: &NotificationSettings,
 ) -> Result<(), ()> {
@@ -539,14 +545,14 @@ async fn announce(
         settings: settings.clone(),
     };
     events
-        .send(Event::Notifications(NotificationEvent::Snapshot(model)))
+        .send(NotificationEvent::Snapshot(model))
         .await
         .map_err(|_| ())
 }
 
-async fn report_unavailable(events: &Sender<Event>) -> Result<(), ()> {
+async fn report_unavailable(events: &Emitter<NotificationEvent>) -> Result<(), ()> {
     events
-        .send(Event::Notifications(NotificationEvent::Unavailable))
+        .send(NotificationEvent::Unavailable)
         .await
         .map_err(|_| ())
 }
@@ -561,6 +567,7 @@ fn now() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::event::Event;
     use async_trait::async_trait;
     use std::sync::Arc;
     use tokio::sync::oneshot;
@@ -572,7 +579,7 @@ mod tests {
 
     struct Harness {
         requests: Sender<IncomingRequest>,
-        commands: Sender<Command>,
+        commands: Sender<NotificationCommand>,
         events: Receiver<Event>,
         _temp: tempfile::TempDir,
         handle: tokio::task::JoinHandle<()>,
@@ -755,7 +762,7 @@ mod tests {
 
         harness
             .commands
-            .send(Command::NotificationSetDnd(true))
+            .send(NotificationCommand::SetDnd(true))
             .await
             .unwrap();
         assert_eq!(
@@ -775,7 +782,7 @@ mod tests {
 
         harness
             .commands
-            .send(Command::NotificationDismiss(id))
+            .send(NotificationCommand::Dismiss(id))
             .await
             .unwrap();
 
@@ -834,7 +841,7 @@ mod tests {
 
         harness
             .commands
-            .send(Command::NotificationInvoke {
+            .send(NotificationCommand::Invoke {
                 id,
                 action: "default".to_string(),
             })
@@ -894,7 +901,7 @@ mod tests {
 
         harness
             .commands
-            .send(Command::NotificationInvoke {
+            .send(NotificationCommand::Invoke {
                 id,
                 action: "default".to_string(),
             })

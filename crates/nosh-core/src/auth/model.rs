@@ -72,6 +72,23 @@ impl AuthResult {
     }
 }
 
+/// A command for the authentication service.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthCommand {
+    /// Check a password. The reply is an [`AuthEvent`].
+    Authenticate {
+        request_id: u64,
+        username: String,
+        password: Secret,
+    },
+}
+
+/// The result of one password check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthEvent {
+    Finished(AuthResult),
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

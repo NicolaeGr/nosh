@@ -13,8 +13,9 @@ pub mod nm;
 pub mod rfkill;
 pub mod service;
 
-pub use crate::event::NetworkEvent;
 pub use backend::{NetworkBackend, NetworkBackendEvent, NetworkBackendRef};
+pub use model::NetworkCommand;
+pub use model::NetworkEvent;
 pub use model::{
     group_access_points, security_from_flags, signal_icon, sort_networks, ssid_to_utf8, wifi_icon,
     AccessPointModel, AirplaneModeModel, Connectivity, DeviceState, NetworkModel, SecurityType,

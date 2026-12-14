@@ -98,6 +98,34 @@ impl MediaModel {
     }
 }
 
+/// A command for the media service.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MediaCommand {
+    PlayPause,
+    Next,
+    Previous,
+    /// Seek the current track to an absolute position in milliseconds.
+    Seek(u64),
+    SetVolume(f64),
+    /// Whether the media view is on screen. The service polls the playback
+    /// position only while it is. When hidden, the D-Bus watch still reports
+    /// metadata changes and the bar keeps the title current.
+    SetVisible(bool),
+}
+
+/// The now-playing player.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MediaEvent {
+    /// Fresh state after startup or a backend reconnect.
+    Snapshot(MediaModel),
+    /// The track, playback state, position, or controls changed.
+    Changed(MediaModel),
+    /// A transport command failed.
+    WriteFailed(String),
+    /// The session bus is missing or left.
+    Unavailable,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

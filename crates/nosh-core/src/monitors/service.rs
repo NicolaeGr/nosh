@@ -6,9 +6,8 @@ use async_channel::{Receiver, Sender};
 use async_trait::async_trait;
 
 use crate::backoff::{Backoff, RetryPolicy};
-use crate::command::Command;
 use crate::error::{BackendError, MonitorError};
-use crate::event::{Event, MonitorEvent};
+use crate::event::Emitter;
 use crate::hyprland::{Hyprland, HyprlandMonitorBackend};
 use crate::monitors::backend::{
     resolve_monitor, MonitorBackend, MonitorBackendEvent, MonitorBackendRef, MonitorCandidate,
@@ -16,6 +15,8 @@ use crate::monitors::backend::{
 };
 use crate::monitors::model::{MonitorCapabilities, MonitorLayout};
 use crate::monitors::preset::{preset_layout, resolve_target, LayoutPreset};
+use crate::monitors::MonitorCommand;
+use crate::monitors::MonitorEvent;
 use crate::service::{seed, wait_or_closed};
 
 /// A backend that reports no monitors. It keeps the shell running on a
@@ -141,7 +142,12 @@ impl MonitorService {
     }
 
     /// Runs until the command receiver closes or the event receiver is dropped.
-    pub async fn run(self, commands: Receiver<Command>, events: Sender<Event>) {
+    pub async fn run(
+        self,
+        commands: Receiver<MonitorCommand>,
+        events: impl Into<Emitter<MonitorEvent>>,
+    ) {
+        let events = events.into();
         let mut backoff = Backoff::new(self.config.retry, seed());
         let mut last_backend: Option<&'static str> = None;
         let mut state = MonitorState::default();
@@ -185,9 +191,9 @@ impl MonitorService {
             if last_backend != Some(resolved.name) {
                 last_backend = Some(resolved.name);
                 if events
-                    .send(Event::Monitors(MonitorEvent::BackendChanged {
+                    .send(MonitorEvent::BackendChanged {
                         backend: resolved.name,
-                    }))
+                    })
                     .await
                     .is_err()
                 {
@@ -221,10 +227,10 @@ impl MonitorService {
 
             let layout = state.adopt(initial);
             if events
-                .send(Event::Monitors(MonitorEvent::Snapshot {
+                .send(MonitorEvent::Snapshot {
                     layout,
                     backend: resolved.name,
-                }))
+                })
                 .await
                 .is_err()
             {
@@ -274,7 +280,7 @@ impl MonitorService {
                             Ok(MonitorBackendEvent::Layout(layout)) => {
                                 let layout = state.adopt(layout);
                                 if events
-                                    .send(Event::Monitors(MonitorEvent::LayoutChanged(layout)))
+                                    .send(MonitorEvent::LayoutChanged(layout))
                                     .await
                                     .is_err()
                                 {
@@ -393,25 +399,23 @@ impl MonitorState {
 }
 
 async fn handle_command(
-    command: Command,
+    command: MonitorCommand,
     write: Option<&ResolvedMonitor>,
     state: &mut MonitorState,
-    events: &Sender<Event>,
+    events: &Emitter<MonitorEvent>,
 ) {
     match command {
-        Command::MonitorSetPrimary(connector) => match state.set_primary(&connector) {
+        MonitorCommand::SetPrimary(connector) => match state.set_primary(&connector) {
             Ok(layout) => {
-                let _ = events
-                    .send(Event::Monitors(MonitorEvent::LayoutChanged(layout)))
-                    .await;
+                let _ = events.send(MonitorEvent::LayoutChanged(layout)).await;
             }
             Err(error) => fail(events, error).await,
         },
-        Command::MonitorApply(mut layout) => {
+        MonitorCommand::Apply(mut layout) => {
             let _ = layout.respect_primary(state.primary.as_deref());
             write_and_publish(write, layout, state, events).await;
         }
-        Command::MonitorSetEnabled { connector, enabled } => {
+        MonitorCommand::SetEnabled { connector, enabled } => {
             let result = set_enabled(state, &connector, enabled);
             match result {
                 Ok(layout) => {
@@ -420,10 +424,10 @@ async fn handle_command(
                 Err(error) => fail(events, error).await,
             }
         }
-        Command::MonitorMode { target, mode } => {
+        MonitorCommand::Mode { target, mode } => {
             apply_mode(write, state, events, &target, mode).await;
         }
-        Command::MonitorCycle { target, mode } => {
+        MonitorCommand::Cycle { target, mode } => {
             let preset = match mode {
                 Some(mode) => Some(mode),
                 None => match state.current() {
@@ -455,14 +459,13 @@ async fn handle_command(
                 apply_mode(write, state, events, &target, preset).await;
             }
         }
-        _ => {}
     }
 }
 
 async fn apply_mode(
     write: Option<&ResolvedMonitor>,
     state: &mut MonitorState,
-    events: &Sender<Event>,
+    events: &Emitter<MonitorEvent>,
     target: &str,
     preset: LayoutPreset,
 ) {
@@ -522,7 +525,7 @@ async fn write_and_publish(
     write: Option<&ResolvedMonitor>,
     layout: MonitorLayout,
     state: &mut MonitorState,
-    events: &Sender<Event>,
+    events: &Emitter<MonitorEvent>,
 ) -> bool {
     let Some(write) = write else {
         fail(events, MonitorError::ReadOnly).await;
@@ -534,7 +537,7 @@ async fn write_and_publish(
             state.primary = layout.primary.clone();
             state.layout = Some(layout.clone());
             events
-                .send(Event::Monitors(MonitorEvent::LayoutChanged(layout)))
+                .send(MonitorEvent::LayoutChanged(layout))
                 .await
                 .is_ok()
         }
@@ -545,12 +548,10 @@ async fn write_and_publish(
     }
 }
 
-async fn fail(events: &Sender<Event>, error: MonitorError) {
+async fn fail(events: &Emitter<MonitorEvent>, error: MonitorError) {
     tracing::warn!(%error, "monitor command failed");
     let _ = events
-        .send(Event::Monitors(MonitorEvent::ApplyFailed(
-            error.to_string(),
-        )))
+        .send(MonitorEvent::ApplyFailed(error.to_string()))
         .await;
 }
 
@@ -640,9 +641,9 @@ async fn stable_backend(
     }
 }
 
-async fn emit_unavailable(events: &Sender<Event>) -> Result<(), ()> {
+async fn emit_unavailable(events: &Emitter<MonitorEvent>) -> Result<(), ()> {
     events
-        .send(Event::Monitors(MonitorEvent::Unavailable))
+        .send(MonitorEvent::Unavailable)
         .await
         .map(|_| ())
         .map_err(|_| ())
@@ -654,6 +655,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+    use crate::event::Event;
     use crate::monitors::backend::test_support::FakeMonitorBackend;
     use crate::monitors::model::{MonitorId, MonitorModel, Transform};
 
@@ -834,7 +836,7 @@ mod tests {
 
         wait_for_snapshot(&event_rx).await;
         command_tx
-            .send(Command::MonitorSetEnabled {
+            .send(MonitorCommand::SetEnabled {
                 connector: "DP-1".to_string(),
                 enabled: false,
             })
@@ -872,7 +874,7 @@ mod tests {
 
         wait_for_snapshot(&event_rx).await;
         command_tx
-            .send(Command::MonitorSetPrimary("MISSING".to_string()))
+            .send(MonitorCommand::SetPrimary("MISSING".to_string()))
             .await
             .unwrap();
 
@@ -887,7 +889,7 @@ mod tests {
         ));
 
         command_tx
-            .send(Command::MonitorSetPrimary("DP-2".to_string()))
+            .send(MonitorCommand::SetPrimary("DP-2".to_string()))
             .await
             .unwrap();
         let event = tokio::time::timeout(Duration::from_secs(1), event_rx.recv())
@@ -925,7 +927,7 @@ mod tests {
         assert_eq!(initial.primary.as_deref(), Some("DP-1"));
 
         command_tx
-            .send(Command::MonitorSetPrimary("DP-2".to_string()))
+            .send(MonitorCommand::SetPrimary("DP-2".to_string()))
             .await
             .unwrap();
         let event = tokio::time::timeout(Duration::from_secs(1), event_rx.recv())
@@ -980,7 +982,7 @@ mod tests {
         assert_eq!(initial.primary.as_deref(), Some("DP-2"));
 
         command_tx
-            .send(Command::MonitorSetPrimary("DP-2".to_string()))
+            .send(MonitorCommand::SetPrimary("DP-2".to_string()))
             .await
             .unwrap();
         let _ = tokio::time::timeout(Duration::from_secs(1), event_rx.recv())
@@ -1033,7 +1035,7 @@ mod tests {
 
         wait_for_snapshot(&event_rx).await;
         command_tx
-            .send(Command::MonitorMode {
+            .send(MonitorCommand::Mode {
                 target: "2".to_string(),
                 mode: LayoutPreset::Mirror,
             })

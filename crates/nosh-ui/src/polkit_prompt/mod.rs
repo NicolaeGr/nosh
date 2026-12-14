@@ -13,9 +13,10 @@ use gtk::glib;
 use gtk::prelude::*;
 use gtk4 as gtk;
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
-use nosh_core::{Command, Core, PolkitEvent, PolkitPrompt};
+use nosh_core::{Core, PolkitEvent, PolkitPrompt};
 
 use crate::auth_request::secret_from_text;
+use nosh_core::PolkitCommand;
 
 pub struct PolkitPromptWindow {
     window: gtk::ApplicationWindow,
@@ -266,7 +267,7 @@ fn send_password(inner: &Rc<Inner>) {
     inner.busy.set(true);
     inner.confirm.set_sensitive(false);
     inner.password.set_text("");
-    inner.core.send(Command::PolkitRespond {
+    inner.core.send(PolkitCommand::Respond {
         cookie,
         password: secret_from_text(&password),
     });
@@ -274,7 +275,7 @@ fn send_password(inner: &Rc<Inner>) {
 
 fn cancel_prompt(inner: &Rc<Inner>) {
     if let Some(cookie) = inner.cookie.borrow_mut().take() {
-        inner.core.send(Command::PolkitCancel { cookie });
+        inner.core.send(PolkitCommand::Cancel { cookie });
     }
     dismiss(inner);
 }

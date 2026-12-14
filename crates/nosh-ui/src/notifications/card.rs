@@ -11,7 +11,8 @@ use std::time::Duration;
 use gtk::glib;
 use gtk::prelude::*;
 use gtk4 as gtk;
-use nosh_core::{Command, Core, Notification, Urgency};
+use nosh_core::NotificationCommand;
+use nosh_core::{Core, Notification, Urgency};
 
 const DISMISS: Duration = Duration::from_millis(250);
 const FALLBACK_ICONS: [&str; 3] = [
@@ -144,7 +145,7 @@ impl NotificationCard {
             let id = notification.id;
             let action_id = action.id.clone();
             button.connect_clicked(move |_| {
-                core.send(Command::NotificationInvoke {
+                core.send(NotificationCommand::Invoke {
                     id,
                     action: action_id.clone(),
                 });
@@ -228,14 +229,14 @@ impl NotificationCard {
 
     /// Sends the dismiss command, then plays the exit animation.
     pub fn close(&self) {
-        self.core.send(Command::NotificationDismiss(self.id));
+        self.core.send(NotificationCommand::Dismiss(self.id));
         self.dismiss();
     }
 
     /// Sends the expire command, then plays the exit animation. Used when the
     /// display timer runs out instead of a user action.
     pub fn expire(&self) {
-        self.core.send(Command::NotificationExpire(self.id));
+        self.core.send(NotificationCommand::Expire(self.id));
         self.dismiss();
     }
 

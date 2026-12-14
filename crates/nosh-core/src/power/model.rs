@@ -96,6 +96,24 @@ impl PowerModel {
     }
 }
 
+/// The power menu actions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PowerEvent {
+    /// Which actions logind accepts on this machine.
+    Snapshot(PowerModel),
+    /// An authenticated action was sent to logind.
+    ActionStarted(PowerAction),
+    /// logind accepted the action. The session may end before the UI sees it.
+    ActionCompleted(PowerAction),
+    /// logind rejected the action or the call failed.
+    ActionFailed {
+        action: PowerAction,
+        message: String,
+    },
+    /// logind is missing or the system bus is down.
+    Unavailable,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

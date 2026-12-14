@@ -5,9 +5,8 @@ use std::rc::Rc;
 
 use gtk::prelude::*;
 use gtk4 as gtk;
-use nosh_core::{
-    volume_icon, AudioEndpoint, AudioModel, BrightnessDevice, Command, Core, EndpointKind,
-};
+use nosh_core::{volume_icon, AudioEndpoint, AudioModel, BrightnessDevice, Core, EndpointKind};
+use nosh_core::{AudioCommand, BrightnessCommand};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Dropdown {
@@ -149,7 +148,7 @@ impl BrightnessRow {
                 if updating.get() {
                     return;
                 }
-                core.send(Command::BrightnessSet(scale.value()));
+                core.send(BrightnessCommand::Set(scale.value()));
             });
         }
 
@@ -259,7 +258,7 @@ impl SliderBlock {
         let updating = Rc::new(Cell::new(false));
         {
             let core = Rc::clone(&core);
-            mute.connect_clicked(move |_| core.send(Command::AudioToggleMute(kind)));
+            mute.connect_clicked(move |_| core.send(AudioCommand::ToggleMute(kind)));
         }
         {
             let updating = Rc::clone(&updating);
@@ -270,8 +269,8 @@ impl SliderBlock {
                 }
                 let volume = scale.value() / 100.0;
                 let command = match kind {
-                    EndpointKind::Sink => Command::AudioSetVolume(volume),
-                    EndpointKind::Source => Command::AudioSetSourceVolume(volume),
+                    EndpointKind::Sink => AudioCommand::SetVolume(volume),
+                    EndpointKind::Source => AudioCommand::SetSourceVolume(volume),
                 };
                 core.send(command);
             });
@@ -441,7 +440,7 @@ impl EndpointRow {
                 if updating.get() {
                     return;
                 }
-                core.send(Command::AudioSetEndpointVolume {
+                core.send(AudioCommand::SetEndpointVolume {
                     kind,
                     id,
                     volume: scale.value() / 100.0,
@@ -452,7 +451,7 @@ impl EndpointRow {
             let id = endpoint.id;
             let core = Rc::clone(&core);
             default.connect_clicked(move |_| {
-                core.send(Command::AudioSetDefault(id));
+                core.send(AudioCommand::SetDefault(id));
             });
         }
 
@@ -462,7 +461,7 @@ impl EndpointRow {
             let core = Rc::clone(&core);
             let id = endpoint.id;
             mute.connect_clicked(move |_| {
-                core.send(Command::AudioSetEndpointMuted {
+                core.send(AudioCommand::SetEndpointMuted {
                     kind,
                     id,
                     muted: !muted.get(),

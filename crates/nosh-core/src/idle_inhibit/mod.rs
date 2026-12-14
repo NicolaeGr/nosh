@@ -10,6 +10,8 @@ pub mod service;
 pub mod wayland;
 
 pub use backend::{IdleInhibitBackend, InhibitBackendEvent, InhibitCommand, InhibitSession};
+pub use model::IdleInhibitCommand;
+pub use model::IdleInhibitEvent;
 pub use model::IdleInhibitState;
 pub use service::{IdleInhibitService, IdleInhibitServiceConfig};
 pub use wayland::WaylandBackend;

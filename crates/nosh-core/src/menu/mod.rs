@@ -18,6 +18,7 @@ pub use config::{
     default_menus, load_menu_config, load_menus, parse_menus, MenuConfig, MenuConfigError,
 };
 pub use keys::{MenuKey, TERMINAL_ACTION};
+pub use model::MenuCommand;
 pub use model::{
     dedupe_ids, ActionDef, After, Anchor, IconKind, IconRef, ItemError, ItemLayout, ItemState,
     ItemViewDef, Keyboard, LaunchMode, Layer, MenuBind, MenuDef, MenuIcon, MenuItem, MenuPreview,

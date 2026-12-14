@@ -3,7 +3,8 @@ use std::rc::Rc;
 
 use gtk::prelude::*;
 use gtk4 as gtk;
-use nosh_core::{bar_step_volume, AudioModel, Command, Core, VOLUME_STEP};
+use nosh_core::AudioCommand;
+use nosh_core::{bar_step_volume, AudioModel, Core, VOLUME_STEP};
 
 struct State {
     volume: Cell<f64>,
@@ -46,7 +47,7 @@ impl Volume {
             };
 
             if bar_step_volume(scroll_state.volume.get(), delta).is_some() {
-                core.send(Command::AudioStepVolume(delta));
+                core.send(AudioCommand::StepVolume(delta));
             }
 
             gtk::glib::Propagation::Stop

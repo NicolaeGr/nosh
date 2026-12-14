@@ -8,14 +8,15 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use async_channel::{Receiver, Sender};
+use async_channel::Receiver;
 
-use crate::command::Command;
-use crate::event::{Event, SystemStatsEvent};
+use crate::event::Emitter;
 use crate::service::wait_or_closed;
 use crate::stats::backend::StatsSourceRef;
 use crate::stats::model::{cpu_percent, CpuTimes, SystemStats};
 use crate::stats::proc::ProcStatsSource;
+use crate::stats::SystemStatsEvent;
+use std::convert::Infallible;
 
 /// The sampling interval used by the Vala widget.
 pub const DEFAULT_INTERVAL: Duration = Duration::from_millis(3000);
@@ -52,7 +53,12 @@ impl SystemStatsService {
     }
 
     /// Runs until the command receiver closes or the event receiver is dropped.
-    pub async fn run(self, commands: Receiver<Command>, events: Sender<Event>) {
+    pub async fn run(
+        self,
+        commands: Receiver<Infallible>,
+        events: impl Into<Emitter<SystemStatsEvent>>,
+    ) {
+        let events = events.into();
         let mut sampler = Sampler::new(self.source);
 
         loop {
@@ -61,11 +67,7 @@ impl SystemStatsService {
             if fresh {
                 let stats = stats.unwrap_or_default();
 
-                if events
-                    .send(Event::SystemStats(SystemStatsEvent::Changed(stats)))
-                    .await
-                    .is_err()
-                {
+                if events.send(SystemStatsEvent::Changed(stats)).await.is_err() {
                     return;
                 }
             }
@@ -158,6 +160,7 @@ mod tests {
 
     use super::*;
     use crate::error::StatsError;
+    use crate::event::Event;
     use crate::stats::backend::StatsSource;
     use crate::stats::model::MemoryInfo;
 
@@ -254,7 +257,7 @@ mod tests {
     fn start(
         service: SystemStatsService,
     ) -> (
-        async_channel::Sender<Command>,
+        async_channel::Sender<Infallible>,
         async_channel::Receiver<Event>,
     ) {
         let (commands, command_rx) = async_channel::unbounded();

@@ -6,7 +6,7 @@
 
 use std::time::{Duration, Instant};
 
-use async_channel::{Receiver, Sender};
+use async_channel::Receiver;
 
 use crate::backoff::{Backoff, RetryPolicy};
 use crate::battery::backend::{
@@ -14,9 +14,10 @@ use crate::battery::backend::{
 };
 use crate::battery::model::BatteryModel;
 use crate::battery::upower::UpowerBackend;
-use crate::command::Command;
-use crate::event::{BatteryEvent, Event};
+use crate::battery::BatteryEvent;
+use crate::event::Emitter;
 use crate::service::{seed, wait_or_closed};
+use std::convert::Infallible;
 
 #[derive(Debug, Clone)]
 pub struct BatteryServiceConfig {
@@ -59,7 +60,12 @@ impl BatteryService {
     }
 
     /// Runs until the command receiver closes or the event receiver is dropped.
-    pub async fn run(self, commands: Receiver<Command>, events: Sender<Event>) {
+    pub async fn run(
+        self,
+        commands: Receiver<Infallible>,
+        events: impl Into<Emitter<BatteryEvent>>,
+    ) {
+        let events = events.into();
         let mut backoff = Backoff::new(self.config.retry, seed());
 
         loop {
@@ -130,7 +136,7 @@ impl BatteryService {
                                         if model != state {
                                             state = model;
                                             if events
-                                                .send(Event::Battery(BatteryEvent::Changed(state.clone())))
+                                                .send(BatteryEvent::Changed(state.clone()))
                                                 .await
                                                 .is_err()
                                             {
@@ -205,18 +211,15 @@ impl BatteryService {
     }
 }
 
-async fn emit_snapshot(events: &Sender<Event>, model: &BatteryModel) -> Result<(), ()> {
+async fn emit_snapshot(events: &Emitter<BatteryEvent>, model: &BatteryModel) -> Result<(), ()> {
     events
-        .send(Event::Battery(BatteryEvent::Snapshot(model.clone())))
+        .send(BatteryEvent::Snapshot(model.clone()))
         .await
         .map_err(|_| ())
 }
 
-async fn report_unavailable(events: &Sender<Event>) -> Result<(), ()> {
-    events
-        .send(Event::Battery(BatteryEvent::Unavailable))
-        .await
-        .map_err(|_| ())
+async fn report_unavailable(events: &Emitter<BatteryEvent>) -> Result<(), ()> {
+    events.send(BatteryEvent::Unavailable).await.map_err(|_| ())
 }
 
 #[cfg(test)]
@@ -231,6 +234,8 @@ mod tests {
     use crate::battery::backend::BatteryBackend;
     use crate::battery::model::{BatteryProperties, TYPE_BATTERY};
     use crate::error::BackendError;
+    use crate::event::Event;
+    use async_channel::Sender;
 
     struct FakeBatteryBackend {
         probe_result: Result<(), BackendError>,
@@ -345,7 +350,7 @@ mod tests {
     fn start(
         service: BatteryService,
     ) -> (
-        async_channel::Sender<Command>,
+        async_channel::Sender<Infallible>,
         async_channel::Receiver<Event>,
     ) {
         let (commands, command_rx) = async_channel::unbounded();

@@ -58,6 +58,12 @@ pub fn cpu_percent(previous: Option<CpuTimes>, current: CpuTimes) -> Option<u8> 
     Some((busy * 100.0).round().clamp(0.0, 100.0) as u8)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SystemStatsEvent {
+    /// A fresh CPU and memory sample.
+    Changed(SystemStats),
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

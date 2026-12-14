@@ -718,6 +718,24 @@ impl MenuDef {
     }
 }
 
+/// A command for the menu service.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MenuCommand {
+    Open(String),
+    Query {
+        id: String,
+        query: String,
+    },
+    Activate {
+        id: String,
+        index: usize,
+        /// A named alternate action, or `None` for the default action.
+        action: Option<String>,
+    },
+    Reload(String),
+    Close(String),
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

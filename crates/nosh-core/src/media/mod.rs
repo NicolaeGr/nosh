@@ -6,6 +6,8 @@ pub mod mpris;
 pub mod service;
 
 pub use backend::{MediaBackend, MediaBackendEvent, MediaBackendRef};
+pub use model::MediaCommand;
+pub use model::MediaEvent;
 pub use model::{MediaModel, PlaybackStatus};
 pub use mpris::{
     MprisBackend, MPRIS_PATH, MPRIS_PREFIX, PLAYER_INTERFACE, PROPERTIES_INTERFACE, ROOT_INTERFACE,

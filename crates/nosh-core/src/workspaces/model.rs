@@ -80,6 +80,33 @@ pub fn sort_workspaces(workspaces: &mut [WorkspaceModel]) {
     );
 }
 
+/// A command for the workspace service.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkspaceCommand {
+    Activate(String),
+    MoveToMonitor { workspace: String, monitor: String },
+}
+
+#[derive(Debug, Clone)]
+pub enum WorkspaceEvent {
+    /// Fresh state after a resync or reconnect.
+    Snapshot {
+        state: WorkspaceSnapshot,
+        backend: &'static str,
+    },
+    FocusedChanged {
+        workspace: Option<String>,
+    },
+    UrgentChanged {
+        workspace: String,
+        urgent: bool,
+    },
+    BackendChanged {
+        backend: &'static str,
+    },
+    Unavailable,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

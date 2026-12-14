@@ -15,7 +15,6 @@ pub mod service;
 pub mod snapshot;
 pub mod sysfs;
 
-pub use crate::event::BrightnessEvent;
 pub use backend::{
     discover_first, resolve_device, BrightnessBackend, BrightnessBackendRef, BrightnessCandidate,
     BrightnessCapabilities, DiscoveredBrightness, ResolvedBrightness,
@@ -26,6 +25,8 @@ pub use ddc::{
     parse_detect, parse_getvcp, DdcBackend, DdcBackendBridge, DdcDisplay, DdcValue, DdcutilBackend,
     DEFAULT_DDC_TIMEOUT, VCP_BRIGHTNESS,
 };
+pub use model::BrightnessCommand;
+pub use model::BrightnessEvent;
 pub use model::{
     clamp_percent, linear_percent_from_raw, linear_raw_from_percent, percent_from_raw,
     raw_from_percent, round_percent, BrightnessDevice, BrightnessDeviceId, BrightnessDeviceInfo,

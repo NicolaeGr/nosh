@@ -9,11 +9,11 @@ use std::sync::Arc;
 use async_channel::{Receiver, Sender};
 
 use crate::auth::model::Secret;
-use crate::command::Command;
-use crate::event::Event;
+use crate::event::Emitter;
 use crate::polkit::agent::{PolkitAgentBackend, POLKIT_AGENT_PATH};
 use crate::polkit::backend::PolkitBackendRef;
 use crate::polkit::model::{AgentRequest, PolkitEvent};
+use crate::polkit::PolkitCommand;
 
 pub struct PolkitService {
     backend: PolkitBackendRef,
@@ -32,7 +32,12 @@ impl PolkitService {
 
     /// Runs until the command receiver closes or the agent request channel
     /// closes.
-    pub async fn run(self, commands: Receiver<Command>, events: Sender<Event>) {
+    pub async fn run(
+        self,
+        commands: Receiver<PolkitCommand>,
+        events: impl Into<Emitter<PolkitEvent>>,
+    ) {
+        let events = events.into();
         let (requests_tx, requests) = async_channel::unbounded();
         if let Err(error) = self
             .backend
@@ -44,7 +49,7 @@ impl PolkitService {
                 %error,
                 "the polkit authentication agent is unavailable"
             );
-            let _ = events.send(Event::Polkit(PolkitEvent::Unavailable)).await;
+            let _ = events.send(PolkitEvent::Unavailable).await;
             return;
         }
 
@@ -62,7 +67,7 @@ impl PolkitService {
                             for cookie in stale {
                                 pending.remove(&cookie);
                                 if events
-                                    .send(Event::Polkit(PolkitEvent::Cancelled { cookie }))
+                                    .send(PolkitEvent::Cancelled { cookie })
                                     .await
                                     .is_err()
                                 {
@@ -71,7 +76,7 @@ impl PolkitService {
                             }
                             pending.insert(prompt.cookie.clone(), responses);
                             if events
-                                .send(Event::Polkit(PolkitEvent::Prompt(prompt)))
+                                .send(PolkitEvent::Prompt(prompt))
                                 .await
                                 .is_err()
                             {
@@ -92,7 +97,7 @@ impl PolkitService {
                                     }),
                                 }
                             };
-                            if events.send(Event::Polkit(event)).await.is_err() {
+                            if events.send(event).await.is_err() {
                                 break 'service;
                             }
                         }
@@ -100,7 +105,7 @@ impl PolkitService {
                             // Dropping the sender makes the helper session stop.
                             pending.remove(&cookie);
                             if events
-                                .send(Event::Polkit(PolkitEvent::Cancelled { cookie }))
+                                .send(PolkitEvent::Cancelled { cookie })
                                 .await
                                 .is_err()
                             {
@@ -112,24 +117,23 @@ impl PolkitService {
                 }
                 command = commands.recv() => {
                     match command {
-                        Ok(Command::PolkitRespond { cookie, password }) => {
+                        Ok(PolkitCommand::Respond { cookie, password }) => {
                             if let Some(responses) = pending.get(&cookie) {
                                 if responses.send(password).await.is_err() {
                                     pending.remove(&cookie);
                                 }
                             }
                         }
-                        Ok(Command::PolkitCancel { cookie }) => {
+                        Ok(PolkitCommand::Cancel { cookie }) => {
                             pending.remove(&cookie);
                             if events
-                                .send(Event::Polkit(PolkitEvent::Cancelled { cookie }))
+                                .send(PolkitEvent::Cancelled { cookie })
                                 .await
                                 .is_err()
                             {
                                 break 'service;
                             }
                         }
-                        Ok(_) => {}
                         Err(_) => break 'service,
                     }
                 }
@@ -152,6 +156,7 @@ fn locale() -> String {
 mod tests {
     use super::*;
     use crate::error::BackendError;
+    use crate::event::Event;
     use crate::polkit::model::{Identity, PolkitPrompt};
     use std::sync::Mutex;
     use std::time::Duration;
@@ -233,7 +238,7 @@ mod tests {
         }
     }
 
-    async fn started() -> (Arc<FakeBackend>, Receiver<Event>, Sender<Command>) {
+    async fn started() -> (Arc<FakeBackend>, Receiver<Event>, Sender<PolkitCommand>) {
         let backend = FakeBackend::new();
         let (commands, command_rx) = async_channel::unbounded();
         let (event_tx, event_rx) = async_channel::unbounded();
@@ -297,7 +302,7 @@ mod tests {
         let _ = next_polkit(&mut events).await;
 
         commands
-            .send(Command::PolkitRespond {
+            .send(PolkitCommand::Respond {
                 cookie: "cookie".to_string(),
                 password: Secret::new("correct"),
             })
@@ -365,7 +370,7 @@ mod tests {
         let _ = next_polkit(&mut events).await;
 
         commands
-            .send(Command::PolkitCancel {
+            .send(PolkitCommand::Cancel {
                 cookie: "cookie".to_string(),
             })
             .await

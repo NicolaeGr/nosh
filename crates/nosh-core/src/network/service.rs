@@ -16,14 +16,15 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use async_channel::{Receiver, Sender};
+use async_channel::Receiver;
 
 use crate::backoff::{Backoff, RetryPolicy};
-use crate::command::Command;
-use crate::event::{Event, NetworkEvent};
+use crate::event::Emitter;
 use crate::network::backend::{NetworkBackendEvent, NetworkBackendRef};
 use crate::network::model::NetworkModel;
 use crate::network::nm::NetworkManagerBackend;
+use crate::network::NetworkCommand;
+use crate::network::NetworkEvent;
 use crate::service::{seed, stop_task, wait_or_closed};
 
 #[derive(Debug, Clone)]
@@ -68,7 +69,12 @@ impl NetworkService {
     }
 
     /// Runs until the command receiver closes or the event receiver is dropped.
-    pub async fn run(self, commands: Receiver<Command>, events: Sender<Event>) {
+    pub async fn run(
+        self,
+        commands: Receiver<NetworkCommand>,
+        events: impl Into<Emitter<NetworkEvent>>,
+    ) {
+        let events = events.into();
         let mut backoff = Backoff::new(self.config.retry, seed());
         let (scan_done, scan_results) = async_channel::unbounded::<u64>();
         let mut generation = 0u64;
@@ -140,7 +146,7 @@ impl NetworkService {
                         };
 
                         match command {
-                            Command::WifiSetDetails(value) => {
+                            NetworkCommand::WifiSetDetails(value) => {
                                 if value == details {
                                     continue;
                                 }
@@ -160,7 +166,7 @@ impl NetworkService {
                                     }
                                 }
                             }
-                            Command::WifiSetEnabled(enabled) => {
+                            NetworkCommand::WifiSetEnabled(enabled) => {
                                 if let Err(error) = self.backend.set_wifi_enabled(enabled).await {
                                     tracing::warn!(%error, "setting Wi-Fi power failed");
                                     if send_failure(&events, error.to_string()).await.is_err() {
@@ -169,7 +175,7 @@ impl NetworkService {
                                     }
                                 }
                             }
-                            Command::WifiScan => {
+                            NetworkCommand::WifiScan => {
                                 details = true;
                                 generation = generation.wrapping_add(1);
                                 let scan = generation;
@@ -177,7 +183,7 @@ impl NetworkService {
                                     Ok(()) => {
                                         scanning = true;
                                         state.wifi.scanning = true;
-                                        if events.send(Event::Network(NetworkEvent::ScanStarted)).await.is_err() {
+                                        if events.send(NetworkEvent::ScanStarted).await.is_err() {
                                             stop_task(&mut watch).await;
                                             return;
                                         }
@@ -203,7 +209,7 @@ impl NetworkService {
                                     }
                                 }
                             }
-                            Command::WifiActivate { ssid, password } => {
+                            NetworkCommand::WifiActivate { ssid, password } => {
                                 match self
                                     .backend
                                     .activate_wifi(&ssid, password.as_deref(), None)
@@ -221,7 +227,7 @@ impl NetworkService {
                                     }
                                 }
                             }
-                            Command::WifiDeactivate => {
+                            NetworkCommand::WifiDeactivate => {
                                 if let Err(error) = self.backend.deactivate_wifi().await {
                                     tracing::warn!(%error, "disconnecting Wi-Fi failed");
                                     if send_failure(&events, error.to_string()).await.is_err() {
@@ -230,7 +236,7 @@ impl NetworkService {
                                     }
                                 }
                             }
-                            Command::WiredSetEnabled { interface, enabled } => {
+                            NetworkCommand::WiredSetEnabled { interface, enabled } => {
                                 if let Err(error) = self
                                     .backend
                                     .set_wired_enabled(&interface, enabled)
@@ -252,7 +258,7 @@ impl NetworkService {
                                     }
                                 }
                             }
-                            Command::VpnActivate(uuid) => {
+                            NetworkCommand::VpnActivate(uuid) => {
                                 if let Err(error) = self.backend.activate_vpn(&uuid).await {
                                     tracing::warn!(%error, %uuid, "activating a VPN failed");
                                     if send_failure(&events, error.to_string()).await.is_err() {
@@ -261,7 +267,7 @@ impl NetworkService {
                                     }
                                 }
                             }
-                            Command::VpnDeactivate(uuid) => {
+                            NetworkCommand::VpnDeactivate(uuid) => {
                                 if let Err(error) = self.backend.deactivate_vpn(&uuid).await {
                                     tracing::warn!(%error, %uuid, "deactivating a VPN failed");
                                     if send_failure(&events, error.to_string()).await.is_err() {
@@ -270,7 +276,7 @@ impl NetworkService {
                                     }
                                 }
                             }
-                            Command::AirplaneModeSet(enabled) => {
+                            NetworkCommand::AirplaneModeSet(enabled) => {
                                 if let Err(error) = self.backend.set_airplane_mode(enabled).await {
                                     tracing::warn!(%error, "setting airplane mode failed");
                                     if send_failure(&events, error.to_string()).await.is_err() {
@@ -292,7 +298,6 @@ impl NetworkService {
                                     }
                                 }
                             }
-                            _ => {}
                         }
                     }
                     event = watch_rx.recv() => {
@@ -350,7 +355,7 @@ impl NetworkService {
                             Ok(mut model) => {
                                 model.wifi.scanning = false;
                                 state = model;
-                                if events.send(Event::Network(NetworkEvent::ScanFinished)).await.is_err() {
+                                if events.send(NetworkEvent::ScanFinished).await.is_err() {
                                     stop_task(&mut watch).await;
                                     return;
                                 }
@@ -417,37 +422,35 @@ fn log_watch_end(
     }
 }
 
-async fn emit_snapshot(events: &Sender<Event>, model: &NetworkModel) -> Result<(), ()> {
+async fn emit_snapshot(events: &Emitter<NetworkEvent>, model: &NetworkModel) -> Result<(), ()> {
     events
-        .send(Event::Network(NetworkEvent::Snapshot(model.clone())))
+        .send(NetworkEvent::Snapshot(model.clone()))
         .await
         .map_err(|_| ())
 }
 
-async fn emit_changed(events: &Sender<Event>, model: &NetworkModel) -> Result<(), ()> {
+async fn emit_changed(events: &Emitter<NetworkEvent>, model: &NetworkModel) -> Result<(), ()> {
     events
-        .send(Event::Network(NetworkEvent::Changed(model.clone())))
+        .send(NetworkEvent::Changed(model.clone()))
         .await
         .map_err(|_| ())
 }
 
-async fn send_failure(events: &Sender<Event>, message: String) -> Result<(), ()> {
+async fn send_failure(events: &Emitter<NetworkEvent>, message: String) -> Result<(), ()> {
     events
-        .send(Event::Network(NetworkEvent::OperationFailed(message)))
+        .send(NetworkEvent::OperationFailed(message))
         .await
         .map_err(|_| ())
 }
 
-async fn report_unavailable(events: &Sender<Event>) -> Result<(), ()> {
-    events
-        .send(Event::Network(NetworkEvent::Unavailable))
-        .await
-        .map_err(|_| ())
+async fn report_unavailable(events: &Emitter<NetworkEvent>) -> Result<(), ()> {
+    events.send(NetworkEvent::Unavailable).await.map_err(|_| ())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::event::Event;
     use crate::network::backend::NetworkBackend;
     use crate::network::model::WifiModel;
     use async_channel::Sender;
@@ -582,7 +585,7 @@ mod tests {
     fn start(
         service: NetworkService,
     ) -> (
-        Sender<Command>,
+        Sender<NetworkCommand>,
         Receiver<Event>,
         tokio::task::JoinHandle<()>,
     ) {
@@ -628,7 +631,7 @@ mod tests {
         let (commands, events, handle) = start(service(Arc::clone(&backend)));
         let _ = next_network(&events).await;
 
-        commands.send(Command::WifiScan).await.unwrap();
+        commands.send(NetworkCommand::WifiScan).await.unwrap();
 
         assert!(matches!(
             next_network(&events).await,
@@ -653,11 +656,14 @@ mod tests {
         let (commands, events, handle) = start(service(Arc::clone(&backend)));
         let _ = next_network(&events).await;
 
-        commands.send(Command::WifiScan).await.unwrap();
+        commands.send(NetworkCommand::WifiScan).await.unwrap();
         let _ = next_network(&events).await;
         let _ = next_network(&events).await;
 
-        commands.send(Command::WifiSetDetails(false)).await.unwrap();
+        commands
+            .send(NetworkCommand::WifiSetDetails(false))
+            .await
+            .unwrap();
         match next_network(&events).await {
             NetworkEvent::Changed(model) => {
                 assert!(model.wifi.access_points.is_empty());
@@ -678,14 +684,17 @@ mod tests {
         let (commands, events, handle) = start(service(Arc::clone(&backend)));
         let _ = next_network(&events).await;
 
-        commands.send(Command::AirplaneModeSet(true)).await.unwrap();
+        commands
+            .send(NetworkCommand::AirplaneModeSet(true))
+            .await
+            .unwrap();
         match next_network(&events).await {
             NetworkEvent::Changed(model) => assert!(model.airplane.enabled),
             other => panic!("unexpected event: {other:?}"),
         }
 
         commands
-            .send(Command::WiredSetEnabled {
+            .send(NetworkCommand::WiredSetEnabled {
                 interface: "eth0".to_string(),
                 enabled: false,
             })

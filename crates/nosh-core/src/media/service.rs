@@ -8,14 +8,15 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use async_channel::{Receiver, Sender};
+use async_channel::Receiver;
 
 use crate::backoff::{Backoff, RetryPolicy};
-use crate::command::Command;
-use crate::event::{Event, MediaEvent};
+use crate::event::Emitter;
 use crate::media::backend::MediaBackendRef;
 use crate::media::model::MediaModel;
 use crate::media::mpris::MprisBackend;
+use crate::media::MediaCommand;
+use crate::media::MediaEvent;
 use crate::service::{seed, wait_or_closed};
 
 /// Fast polls after a change, before the interval backs off.
@@ -65,7 +66,12 @@ impl MediaService {
     }
 
     /// Runs until the command receiver closes or the event receiver is dropped.
-    pub async fn run(self, commands: Receiver<Command>, events: Sender<Event>) {
+    pub async fn run(
+        self,
+        commands: Receiver<MediaCommand>,
+        events: impl Into<Emitter<MediaEvent>>,
+    ) {
+        let events = events.into();
         let mut backoff = Backoff::new(self.config.retry, seed());
 
         loop {
@@ -134,7 +140,7 @@ impl MediaService {
                             return;
                         };
                         let command = match command {
-                            Command::MediaSetVisible(shown) => {
+                            MediaCommand::SetVisible(shown) => {
                                 if shown != visible {
                                     visible = shown;
                                     settle = SETTLE_POLLS;
@@ -212,11 +218,7 @@ impl MediaService {
             }
 
             watch.abort();
-            if events
-                .send(Event::Media(MediaEvent::Unavailable))
-                .await
-                .is_err()
-            {
+            if events.send(MediaEvent::Unavailable).await.is_err() {
                 return;
             }
 
@@ -234,19 +236,19 @@ impl MediaService {
 
 async fn handle_command(
     backend: &MediaBackendRef,
-    command: Command,
+    command: MediaCommand,
     state: &MediaModel,
-    events: &Sender<Event>,
+    events: &Emitter<MediaEvent>,
 ) -> Result<(), ()> {
     let Some(player) = state.player.as_deref() else {
         return Ok(());
     };
     let result = match command {
-        Command::MediaPlayPause => backend.play_pause(player).await,
-        Command::MediaNext => backend.next(player).await,
-        Command::MediaPrevious => backend.previous(player).await,
-        Command::MediaSeek(millis) => backend.seek(player, Duration::from_millis(millis)).await,
-        Command::MediaSetVolume(volume) => backend.set_volume(player, volume).await,
+        MediaCommand::PlayPause => backend.play_pause(player).await,
+        MediaCommand::Next => backend.next(player).await,
+        MediaCommand::Previous => backend.previous(player).await,
+        MediaCommand::Seek(millis) => backend.seek(player, Duration::from_millis(millis)).await,
+        MediaCommand::SetVolume(volume) => backend.set_volume(player, volume).await,
         _ => return Ok(()),
     };
 
@@ -259,7 +261,7 @@ async fn handle_command(
                 "a media command failed"
             );
             events
-                .send(Event::Media(MediaEvent::WriteFailed(error.to_string())))
+                .send(MediaEvent::WriteFailed(error.to_string()))
                 .await
                 .map_err(|_| ())
         }
@@ -269,7 +271,7 @@ async fn handle_command(
 async fn refresh(
     backend: &MediaBackendRef,
     state: &mut MediaModel,
-    events: &Sender<Event>,
+    events: &Emitter<MediaEvent>,
 ) -> Result<(), ()> {
     let next = match backend.read().await {
         Ok(model) => model,
@@ -287,24 +289,18 @@ async fn refresh(
         return Ok(());
     }
     *state = next.clone();
+    events.send(MediaEvent::Changed(next)).await.map_err(|_| ())
+}
+
+async fn emit_snapshot(events: &Emitter<MediaEvent>, state: &MediaModel) -> Result<(), ()> {
     events
-        .send(Event::Media(MediaEvent::Changed(next)))
+        .send(MediaEvent::Snapshot(state.clone()))
         .await
         .map_err(|_| ())
 }
 
-async fn emit_snapshot(events: &Sender<Event>, state: &MediaModel) -> Result<(), ()> {
-    events
-        .send(Event::Media(MediaEvent::Snapshot(state.clone())))
-        .await
-        .map_err(|_| ())
-}
-
-async fn report_unavailable(events: &Sender<Event>) -> Result<(), ()> {
-    events
-        .send(Event::Media(MediaEvent::Unavailable))
-        .await
-        .map_err(|_| ())
+async fn report_unavailable(events: &Emitter<MediaEvent>) -> Result<(), ()> {
+    events.send(MediaEvent::Unavailable).await.map_err(|_| ())
 }
 
 /// How often to re-read the player without a signal, or `None` to not poll.
@@ -343,9 +339,11 @@ mod tests {
 
     use super::*;
     use crate::error::BackendError;
-    use crate::event::MediaEvent;
+    use crate::event::Event;
     use crate::media::backend::test_support::{FakeMediaBackend, FakeWrite};
     use crate::media::model::{MediaModel, PlaybackStatus};
+    use crate::media::MediaEvent;
+    use async_channel::Sender;
 
     fn track(title: &str) -> MediaModel {
         MediaModel {
@@ -375,7 +373,7 @@ mod tests {
         )
     }
 
-    fn start(service: MediaService) -> (Sender<Command>, async_channel::Receiver<Event>) {
+    fn start(service: MediaService) -> (Sender<MediaCommand>, async_channel::Receiver<Event>) {
         let (commands, command_receiver) = async_channel::unbounded();
         let (events, event_receiver) = async_channel::unbounded();
         tokio::spawn(service.run(command_receiver, events));
@@ -427,11 +425,11 @@ mod tests {
         let (commands, events) = start(service(&backend));
         backend.wait_until_watching().await;
 
-        commands.send(Command::MediaNext).await.unwrap();
-        commands.send(Command::MediaPrevious).await.unwrap();
-        commands.send(Command::MediaSeek(90_000)).await.unwrap();
-        commands.send(Command::MediaSetVolume(0.3)).await.unwrap();
-        commands.send(Command::MediaPlayPause).await.unwrap();
+        commands.send(MediaCommand::Next).await.unwrap();
+        commands.send(MediaCommand::Previous).await.unwrap();
+        commands.send(MediaCommand::Seek(90_000)).await.unwrap();
+        commands.send(MediaCommand::SetVolume(0.3)).await.unwrap();
+        commands.send(MediaCommand::PlayPause).await.unwrap();
 
         let expected = vec![
             FakeWrite::Next,
@@ -469,7 +467,7 @@ mod tests {
         );
         let (commands, events) = start(service);
         backend.wait_until_watching().await;
-        commands.send(Command::MediaSetVisible(true)).await.unwrap();
+        commands.send(MediaCommand::SetVisible(true)).await.unwrap();
 
         // A player may add a field such as the cover art URL without sending
         // another change signal. The poll still has to pick it up.

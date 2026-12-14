@@ -15,9 +15,9 @@ use gtk::glib;
 use gtk::glib::variant::ToVariant;
 use gtk::prelude::*;
 use gtk4 as gtk;
+use nosh_core::TrayCommand;
 use nosh_core::{
-    Command, Core, TrayIcon, TrayItemModel, TrayMenu, TrayMenuItem, TrayMenuItemKind,
-    TrayToggleState,
+    Core, TrayIcon, TrayItemModel, TrayMenu, TrayMenuItem, TrayMenuItemKind, TrayToggleState,
 };
 
 pub struct Tray {
@@ -242,7 +242,7 @@ fn install_input(
                 if popover.is_visible() {
                     popover.popdown();
                 } else {
-                    core.send(Command::TrayActivate {
+                    core.send(TrayCommand::Activate {
                         item_id: item_id.clone(),
                         x: 0,
                         y: 0,
@@ -262,11 +262,11 @@ fn install_input(
                     );
                     popover.set_pointing_to(Some(&rect));
                     popover.popup();
-                    core.send(Command::TrayMenuAboutToShow {
+                    core.send(TrayCommand::MenuAboutToShow {
                         item_id: item_id.clone(),
                     });
                 } else {
-                    core.send(Command::TraySecondaryActivate {
+                    core.send(TrayCommand::SecondaryActivate {
                         item_id: item_id.clone(),
                         x: 0,
                         y: 0,
@@ -274,7 +274,7 @@ fn install_input(
                 }
             }
             gdk::BUTTON_MIDDLE => {
-                core.send(Command::TraySecondaryActivate {
+                core.send(TrayCommand::SecondaryActivate {
                     item_id: item_id.clone(),
                     x: 0,
                     y: 0,
@@ -305,7 +305,7 @@ fn install_scroll(button: &gtk::Button, core: &Rc<Core>, item_id: &str) {
             return glib::Propagation::Proceed;
         };
 
-        core.send(Command::TrayScroll {
+        core.send(TrayCommand::Scroll {
             item_id: item_id.clone(),
             delta,
             horizontal,
@@ -379,7 +379,7 @@ fn append_menu_item(
             if let Some(value) = value {
                 action.set_state(value);
             }
-            action_core.send(Command::TrayMenuEvent {
+            action_core.send(TrayCommand::MenuEvent {
                 item_id: action_item.clone(),
                 menu_id,
                 event: "clicked".to_string(),
@@ -393,7 +393,7 @@ fn append_menu_item(
         let action_item = item_id.to_string();
         let menu_id = item.id;
         action.connect_activate(move |_, _| {
-            action_core.send(Command::TrayMenuEvent {
+            action_core.send(TrayCommand::MenuEvent {
                 item_id: action_item.clone(),
                 menu_id,
                 event: "clicked".to_string(),

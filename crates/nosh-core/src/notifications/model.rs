@@ -345,6 +345,50 @@ pub fn hint_string(hints: &HashMap<String, OwnedVariant>, key: &str) -> Option<S
     String::try_from(value.clone()).ok()
 }
 
+/// A command for the notification service.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotificationCommand {
+    Dismiss(u32),
+    /// The popup timeout ran out. The notification expired without the user
+    /// acting on it.
+    Expire(u32),
+    Invoke {
+        id: u32,
+        action: String,
+    },
+    SetDnd(bool),
+}
+
+/// The notification daemon and store.
+#[derive(Debug, Clone, PartialEq)]
+pub enum NotificationEvent {
+    /// Fresh state after startup, a reconnect, or a backend change.
+    Snapshot(NotificationModel),
+    /// A notification was stored. `suppress_popup` is true under DND.
+    Received {
+        notification: Notification,
+        replaced: bool,
+        suppress_popup: bool,
+    },
+    /// A notification left the store.
+    Closed {
+        id: u32,
+        reason: ClosedReason,
+    },
+    /// An action was invoked from this shell.
+    Invoked {
+        id: u32,
+        action: String,
+    },
+    DndChanged {
+        enabled: bool,
+    },
+    BackendChanged {
+        backend: &'static str,
+    },
+    Unavailable,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

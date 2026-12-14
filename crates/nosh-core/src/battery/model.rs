@@ -229,6 +229,16 @@ pub fn format_duration(duration: Duration) -> String {
     }
 }
 
+#[derive(Debug, Clone)]
+pub enum BatteryEvent {
+    /// Fresh state after startup or a reconnect.
+    Snapshot(BatteryModel),
+    /// One or more display device properties changed. The model is complete.
+    Changed(BatteryModel),
+    /// UPower is missing or reports no battery.
+    Unavailable,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -102,6 +102,24 @@ pub fn next_profile(active: &PowerProfile, profiles: &[PowerProfile]) -> Option<
     Some(profiles[index].clone())
 }
 
+/// A command for the power profiles service.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PowerProfileCommand {
+    Set(PowerProfile),
+    Cycle,
+}
+
+/// The power profile state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PowerProfilesEvent {
+    /// Fresh state after startup or a daemon reconnect.
+    Snapshot(PowerProfilesModel),
+    /// The daemon accepted a new profile or reported a property change.
+    Changed(PowerProfilesModel),
+    /// The daemon is missing or the connection is down.
+    Unavailable,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

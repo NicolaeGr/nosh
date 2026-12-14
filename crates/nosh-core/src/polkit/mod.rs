@@ -12,5 +12,6 @@ pub use agent::{
 };
 pub use backend::{PolkitBackend, PolkitBackendRef};
 pub use helper::{HelperMessage, HelperSession, HELPER_SOCKET};
+pub use model::PolkitCommand;
 pub use model::{AgentRequest, Identity, PolkitEvent, PolkitPrompt};
 pub use service::PolkitService;

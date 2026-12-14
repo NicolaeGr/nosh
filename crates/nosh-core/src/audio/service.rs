@@ -12,10 +12,11 @@ use crate::audio::model::{AudioModel, EndpointKind, VOLUME_EPSILON};
 #[cfg(feature = "audio-pulse")]
 use crate::audio::pulse::PulseBackend;
 use crate::audio::wpctl::WpctlBackend;
+use crate::audio::AudioCommand;
+use crate::audio::AudioEvent;
 use crate::backoff::{Backoff, RetryPolicy};
-use crate::command::Command;
 use crate::error::BackendError;
-use crate::event::{AudioEvent, Event};
+use crate::event::Emitter;
 use crate::origin::ChangeOrigin;
 use crate::service::{seed, stop_task, wait_or_closed};
 
@@ -138,7 +139,12 @@ impl AudioService {
     }
 
     /// Runs until the command receiver closes or the event receiver is dropped.
-    pub async fn run(self, commands: Receiver<Command>, events: Sender<Event>) {
+    pub async fn run(
+        self,
+        commands: Receiver<AudioCommand>,
+        events: impl Into<Emitter<AudioEvent>>,
+    ) {
+        let events = events.into();
         let mut backoff = Backoff::new(self.config.retry, seed());
         let mut last_backend: Option<&'static str> = None;
 
@@ -162,9 +168,9 @@ impl AudioService {
             if last_backend != Some(resolved.name) {
                 last_backend = Some(resolved.name);
                 if events
-                    .send(Event::Audio(AudioEvent::BackendChanged {
+                    .send(AudioEvent::BackendChanged {
                         backend: resolved.name,
-                    }))
+                    })
                     .await
                     .is_err()
                 {
@@ -174,12 +180,7 @@ impl AudioService {
             // The static backend reports no devices and accepts no writes. The
             // shell still starts and hides its audio widgets.
             let unavailable = resolved.name == "static";
-            if unavailable
-                && events
-                    .send(Event::Audio(AudioEvent::Unavailable))
-                    .await
-                    .is_err()
-            {
+            if unavailable && events.send(AudioEvent::Unavailable).await.is_err() {
                 return;
             }
 
@@ -353,11 +354,7 @@ impl AudioService {
                 continue;
             }
 
-            if events
-                .send(Event::Audio(AudioEvent::Unavailable))
-                .await
-                .is_err()
-            {
+            if events.send(AudioEvent::Unavailable).await.is_err() {
                 return;
             }
 
@@ -393,9 +390,9 @@ enum UserTarget {
 
 /// Turns a volume command into a debounced write. Returns `None` for every
 /// other command.
-fn plan_volume(command: &Command, state: &AudioState) -> Option<PendingWrite> {
+fn plan_volume(command: &AudioCommand, state: &AudioState) -> Option<PendingWrite> {
     match command {
-        Command::AudioSetVolume(volume) => {
+        AudioCommand::SetVolume(volume) => {
             let endpoint = state.model.default_for(EndpointKind::Sink)?;
             Some(PendingWrite {
                 kind: EndpointKind::Sink,
@@ -403,7 +400,7 @@ fn plan_volume(command: &Command, state: &AudioState) -> Option<PendingWrite> {
                 volume: AudioModel::clamped_volume(EndpointKind::Sink, *volume),
             })
         }
-        Command::AudioStepVolume(delta) => {
+        AudioCommand::StepVolume(delta) => {
             let endpoint = state.model.default_for(EndpointKind::Sink)?;
             Some(PendingWrite {
                 kind: EndpointKind::Sink,
@@ -411,7 +408,7 @@ fn plan_volume(command: &Command, state: &AudioState) -> Option<PendingWrite> {
                 volume: AudioModel::clamped_volume(EndpointKind::Sink, endpoint.volume + *delta),
             })
         }
-        Command::AudioSetSourceVolume(volume) => {
+        AudioCommand::SetSourceVolume(volume) => {
             let endpoint = state.model.default_for(EndpointKind::Source)?;
             Some(PendingWrite {
                 kind: EndpointKind::Source,
@@ -419,7 +416,7 @@ fn plan_volume(command: &Command, state: &AudioState) -> Option<PendingWrite> {
                 volume: AudioModel::clamped_volume(EndpointKind::Source, *volume),
             })
         }
-        Command::AudioSetEndpointVolume { kind, id, volume } => Some(PendingWrite {
+        AudioCommand::SetEndpointVolume { kind, id, volume } => Some(PendingWrite {
             kind: *kind,
             id: *id,
             volume: AudioModel::clamped_volume(*kind, *volume),
@@ -432,12 +429,12 @@ fn plan_volume(command: &Command, state: &AudioState) -> Option<PendingWrite> {
 /// closed and the service should stop.
 async fn handle_command(
     backend: &AudioBackendRef,
-    command: Command,
+    command: AudioCommand,
     state: &mut AudioState,
-    events: &Sender<Event>,
+    events: &Emitter<AudioEvent>,
 ) -> Result<(), ()> {
     match command {
-        Command::AudioSetMuted(muted) => {
+        AudioCommand::SetMuted(muted) => {
             let Some(endpoint) = state.model.default_for(EndpointKind::Sink).cloned() else {
                 return fail(events, "no default sink is available").await;
             };
@@ -454,7 +451,7 @@ async fn handle_command(
             )
             .await
         }
-        Command::AudioToggleMute(kind) => {
+        AudioCommand::ToggleMute(kind) => {
             let Some(endpoint) = state.model.default_for(kind).cloned() else {
                 return fail(events, &format!("no default {} is available", kind.label())).await;
             };
@@ -471,7 +468,7 @@ async fn handle_command(
             )
             .await
         }
-        Command::AudioSetEndpointMuted { kind, id, muted } => {
+        AudioCommand::SetEndpointMuted { kind, id, muted } => {
             if state.model.endpoint(kind, id).is_none() {
                 return fail(events, &format!("audio endpoint {id} does not exist")).await;
             }
@@ -485,7 +482,7 @@ async fn handle_command(
             )
             .await
         }
-        Command::AudioSetDefault(id) => {
+        AudioCommand::SetDefault(id) => {
             let kind = if state.model.endpoint(EndpointKind::Sink, id).is_some() {
                 EndpointKind::Sink
             } else if state.model.endpoint(EndpointKind::Source, id).is_some() {
@@ -503,15 +500,14 @@ async fn handle_command(
             )
             .await
         }
-        Command::AudioSetVolume(_)
-        | Command::AudioStepVolume(_)
-        | Command::AudioSetSourceVolume(_)
-        | Command::AudioSetEndpointVolume { .. } => {
+        AudioCommand::SetVolume(_)
+        | AudioCommand::StepVolume(_)
+        | AudioCommand::SetSourceVolume(_)
+        | AudioCommand::SetEndpointVolume { .. } => {
             // These commands go through `plan_volume`. Report the missing
             // default endpoint instead of failing silently.
             fail(events, "no default audio endpoint is available").await
         }
-        _ => Ok(()),
     }
 }
 
@@ -519,7 +515,7 @@ async fn write_and_refresh(
     backend: &AudioBackendRef,
     write: impl std::future::Future<Output = Result<(), BackendError>>,
     state: &mut AudioState,
-    events: &Sender<Event>,
+    events: &Emitter<AudioEvent>,
     target: UserTarget,
 ) -> Result<(), ()> {
     match write.await {
@@ -536,7 +532,7 @@ async fn apply_pending(
     backend: &AudioBackendRef,
     write: PendingWrite,
     state: &mut AudioState,
-    events: &Sender<Event>,
+    events: &Emitter<AudioEvent>,
 ) {
     let target = UserTarget::Volume {
         kind: write.kind,
@@ -557,16 +553,14 @@ async fn apply_pending(
 async fn refresh(
     backend: &AudioBackendRef,
     state: &mut AudioState,
-    events: &Sender<Event>,
+    events: &Emitter<AudioEvent>,
     user: Option<UserTarget>,
 ) -> Result<(), ()> {
     let next = match backend.read().await {
         Ok(model) => model,
         Err(error) => {
             tracing::warn!(%error, "audio read failed");
-            let _ = events
-                .send(Event::Audio(AudioEvent::ReadFailed(error.to_string())))
-                .await;
+            let _ = events.send(AudioEvent::ReadFailed(error.to_string())).await;
             return Ok(());
         }
     };
@@ -576,9 +570,9 @@ async fn refresh(
     emit_changes(&previous, &next, user, events).await
 }
 
-async fn emit_snapshot(events: &Sender<Event>, model: &AudioModel) -> Result<(), ()> {
+async fn emit_snapshot(events: &Emitter<AudioEvent>, model: &AudioModel) -> Result<(), ()> {
     events
-        .send(Event::Audio(AudioEvent::Snapshot(model.clone())))
+        .send(AudioEvent::Snapshot(model.clone()))
         .await
         .map_err(|_| ())
 }
@@ -587,7 +581,7 @@ async fn emit_changes(
     previous: &AudioModel,
     next: &AudioModel,
     user: Option<UserTarget>,
-    events: &Sender<Event>,
+    events: &Emitter<AudioEvent>,
 ) -> Result<(), ()> {
     let mut reported_volume = false;
     let mut reported_mute = false;
@@ -604,13 +598,13 @@ async fn emit_changes(
                     reported_volume = true;
                 }
                 if events
-                    .send(Event::Audio(AudioEvent::VolumeChanged {
+                    .send(AudioEvent::VolumeChanged {
                         kind,
                         id: endpoint.id,
                         volume: endpoint.volume,
                         old: old.volume,
                         origin,
-                    }))
+                    })
                     .await
                     .is_err()
                 {
@@ -624,12 +618,12 @@ async fn emit_changes(
                     reported_mute = true;
                 }
                 if events
-                    .send(Event::Audio(AudioEvent::MuteChanged {
+                    .send(AudioEvent::MuteChanged {
                         kind,
                         id: endpoint.id,
                         muted: endpoint.muted,
                         origin,
-                    }))
+                    })
                     .await
                     .is_err()
                 {
@@ -650,13 +644,13 @@ async fn emit_changes(
                     .map(|endpoint| endpoint.volume)
                     .unwrap_or(endpoint.volume);
                 if events
-                    .send(Event::Audio(AudioEvent::VolumeChanged {
+                    .send(AudioEvent::VolumeChanged {
                         kind,
                         id,
                         volume: endpoint.volume,
                         old,
                         origin: ChangeOrigin::User,
-                    }))
+                    })
                     .await
                     .is_err()
                 {
@@ -669,12 +663,12 @@ async fn emit_changes(
         if !reported_mute {
             if let Some(endpoint) = next.endpoint(kind, id) {
                 if events
-                    .send(Event::Audio(AudioEvent::MuteChanged {
+                    .send(AudioEvent::MuteChanged {
                         kind,
                         id,
                         muted: endpoint.muted,
                         origin: ChangeOrigin::User,
-                    }))
+                    })
                     .await
                     .is_err()
                 {
@@ -690,10 +684,10 @@ async fn emit_changes(
         if old != new.map(|endpoint| endpoint.id) {
             if let Some(endpoint) = new {
                 if events
-                    .send(Event::Audio(AudioEvent::DefaultChanged {
+                    .send(AudioEvent::DefaultChanged {
                         kind,
                         endpoint: endpoint.clone(),
-                    }))
+                    })
                     .await
                     .is_err()
                 {
@@ -726,9 +720,9 @@ fn mute_origin(user: Option<UserTarget>, kind: EndpointKind, id: u32) -> ChangeO
     }
 }
 
-async fn fail(events: &Sender<Event>, message: &str) -> Result<(), ()> {
+async fn fail(events: &Emitter<AudioEvent>, message: &str) -> Result<(), ()> {
     events
-        .send(Event::Audio(AudioEvent::WriteFailed(message.to_string())))
+        .send(AudioEvent::WriteFailed(message.to_string()))
         .await
         .map_err(|_| ())
 }
@@ -815,6 +809,7 @@ mod tests {
     use super::*;
     use crate::audio::backend::test_support::{FakeAudioBackend, FakeWrite};
     use crate::audio::model::{AudioEndpoint, MAX_VOLUME, VOLUME_STEP};
+    use crate::event::Event;
 
     fn endpoint(id: u32, volume: f64) -> AudioEndpoint {
         AudioEndpoint {
@@ -916,7 +911,7 @@ mod tests {
         let task = tokio::spawn(service.run(command_rx, event_tx));
 
         backend.wait_until_watching().await;
-        command_tx.send(Command::AudioSetVolume(0.4)).await.unwrap();
+        command_tx.send(AudioCommand::SetVolume(0.4)).await.unwrap();
 
         let event = wait_for_audio(&event_rx, |event| {
             matches!(event, Event::Audio(AudioEvent::VolumeChanged { .. }))
@@ -953,7 +948,7 @@ mod tests {
 
         backend.wait_until_watching().await;
         command_tx
-            .send(Command::AudioToggleMute(EndpointKind::Sink))
+            .send(AudioCommand::ToggleMute(EndpointKind::Sink))
             .await
             .unwrap();
 
@@ -1029,7 +1024,7 @@ mod tests {
         backend.wait_until_watching().await;
         for volume in [0.35, 0.4, 0.45] {
             command_tx
-                .send(Command::AudioSetVolume(volume))
+                .send(AudioCommand::SetVolume(volume))
                 .await
                 .unwrap();
         }
@@ -1071,7 +1066,7 @@ mod tests {
 
         backend.wait_until_watching().await;
         command_tx
-            .send(Command::AudioSetEndpointVolume {
+            .send(AudioCommand::SetEndpointVolume {
                 kind: EndpointKind::Sink,
                 id: 3,
                 volume: 0.7,
@@ -1107,7 +1102,7 @@ mod tests {
 
         backend.wait_until_watching().await;
         command_tx
-            .send(Command::AudioSetEndpointMuted {
+            .send(AudioCommand::SetEndpointMuted {
                 kind: EndpointKind::Sink,
                 id: 3,
                 muted: true,
@@ -1145,7 +1140,7 @@ mod tests {
 
         backend.wait_until_watching().await;
         command_tx
-            .send(Command::AudioStepVolume(VOLUME_STEP))
+            .send(AudioCommand::StepVolume(VOLUME_STEP))
             .await
             .unwrap();
 

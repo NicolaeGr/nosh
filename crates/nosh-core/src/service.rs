@@ -4,8 +4,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_channel::Receiver;
 
-use crate::command::Command;
-
 /// A time-based seed for [`crate::backoff::Backoff`].
 pub(crate) fn seed() -> u64 {
     SystemTime::now()
@@ -18,7 +16,7 @@ pub(crate) fn seed() -> u64 {
 ///
 /// A service that is reconnecting cannot act on commands. Returns true when the
 /// command channel closed, which means the shell is shutting down.
-pub(crate) async fn wait_or_closed(commands: &Receiver<Command>, duration: Duration) -> bool {
+pub(crate) async fn wait_or_closed<C>(commands: &Receiver<C>, duration: Duration) -> bool {
     tokio::select! {
         _ = tokio::time::sleep(duration) => false,
         result = commands.recv() => {

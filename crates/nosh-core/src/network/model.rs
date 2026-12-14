@@ -706,6 +706,46 @@ pub fn ssid_to_utf8(bytes: &[u8]) -> String {
     out
 }
 
+/// A command for the network service.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NetworkCommand {
+    WifiSetEnabled(bool),
+    /// Ask NetworkManager for a scan. Sent when the network dropdown opens.
+    WifiScan,
+    /// Whether the model carries the access point list. False while the
+    /// dropdown is closed, so the bus and the radio stay quiet.
+    WifiSetDetails(bool),
+    WifiActivate {
+        ssid: String,
+        password: Option<String>,
+    },
+    WifiDeactivate,
+    WiredSetEnabled {
+        interface: String,
+        enabled: bool,
+    },
+    VpnActivate(String),
+    VpnDeactivate(String),
+    AirplaneModeSet(bool),
+}
+
+/// The network state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NetworkEvent {
+    /// Fresh state after startup or a NetworkManager reconnect.
+    Snapshot(NetworkModel),
+    /// The state changed. The model is complete for the requested detail level.
+    Changed(NetworkModel),
+    /// A scan started. The next changed event carries the new access points.
+    ScanStarted,
+    /// A scan finished or timed out.
+    ScanFinished,
+    /// A user action failed, for example a wrong password.
+    OperationFailed(String),
+    /// NetworkManager is missing or the connection is down.
+    Unavailable,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

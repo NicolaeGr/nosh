@@ -10,9 +10,10 @@ use std::rc::Rc;
 
 use gtk::prelude::*;
 use gtk4 as gtk;
-use nosh_core::{AccessPointModel, Command, Core, NetworkModel, VpnProfileModel, WiredDeviceModel};
+use nosh_core::{AccessPointModel, Core, NetworkModel, VpnProfileModel, WiredDeviceModel};
 
 use super::dropdown::Dropdown;
+use nosh_core::NetworkCommand;
 
 pub struct NetworkPanel {
     dropdown: Dropdown,
@@ -149,7 +150,9 @@ impl NetworkPanel {
                 if panel.updating.get() {
                     return;
                 }
-                panel.core.send(Command::WifiSetEnabled(switch.is_active()));
+                panel
+                    .core
+                    .send(NetworkCommand::WifiSetEnabled(switch.is_active()));
             });
         }
 
@@ -168,16 +171,16 @@ impl NetworkPanel {
         if !open {
             self.cancel_password();
             self.dropdown.set_open(false);
-            self.core.send(Command::WifiSetDetails(false));
+            self.core.send(NetworkCommand::WifiSetDetails(false));
             return;
         }
 
         self.message.set_visible(false);
         let model = self.model.borrow().clone();
         if model.wifi.available && model.wifi.enabled && !model.airplane.enabled {
-            self.core.send(Command::WifiScan);
+            self.core.send(NetworkCommand::WifiScan);
         } else {
-            self.core.send(Command::WifiSetDetails(true));
+            self.core.send(NetworkCommand::WifiSetDetails(true));
         }
         self.rebuild(&model);
         self.dropdown.set_open(true);
@@ -211,7 +214,7 @@ impl NetworkPanel {
     fn scan(&self) {
         let model = self.model.borrow();
         if model.wifi.available && model.wifi.enabled && !model.airplane.enabled {
-            self.core.send(Command::WifiScan);
+            self.core.send(NetworkCommand::WifiScan);
         }
     }
 
@@ -296,7 +299,7 @@ impl NetworkPanel {
             let core = Rc::clone(&self.core);
             let interface = device.interface.clone();
             toggle.connect_active_notify(move |switch| {
-                core.send(Command::WiredSetEnabled {
+                core.send(NetworkCommand::WiredSetEnabled {
                     interface: interface.clone(),
                     enabled: switch.is_active(),
                 });
@@ -350,7 +353,7 @@ impl NetworkPanel {
         let network = network.clone();
         button.connect_clicked(move |_| {
             if network.active {
-                panel.core.send(Command::WifiDeactivate);
+                panel.core.send(NetworkCommand::WifiDeactivate);
                 return;
             }
 
@@ -360,7 +363,7 @@ impl NetworkPanel {
             };
 
             if network.has_saved_profile || !network.requires_password {
-                panel.core.send(Command::WifiActivate {
+                panel.core.send(NetworkCommand::WifiActivate {
                     ssid,
                     password: None,
                 });
@@ -413,7 +416,7 @@ impl NetworkPanel {
             return;
         };
         self.clear_password();
-        self.core.send(Command::WifiActivate {
+        self.core.send(NetworkCommand::WifiActivate {
             ssid,
             password: Some(password),
         });
@@ -631,9 +634,9 @@ impl VpnPanel {
                 return;
             }
             core.send(if active {
-                Command::VpnDeactivate(uuid.clone())
+                NetworkCommand::VpnDeactivate(uuid.clone())
             } else {
-                Command::VpnActivate(uuid.clone())
+                NetworkCommand::VpnActivate(uuid.clone())
             });
         });
 
@@ -668,7 +671,7 @@ impl VpnPanel {
             return;
         };
         self.clear_confirm();
-        self.core.send(Command::VpnDeactivate(uuid));
+        self.core.send(NetworkCommand::VpnDeactivate(uuid));
         let model = self.model.borrow().clone();
         self.rebuild(&model);
     }

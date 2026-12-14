@@ -74,6 +74,15 @@ pub enum PolkitEvent {
     Unavailable,
 }
 
+/// A command for the polkit agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PolkitCommand {
+    /// Answer a polkit prompt with the user's password.
+    Respond { cookie: String, password: Secret },
+    /// Dismiss a polkit prompt without answering it.
+    Cancel { cookie: String },
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

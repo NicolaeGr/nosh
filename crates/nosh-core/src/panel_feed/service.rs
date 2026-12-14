@@ -16,15 +16,16 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
-use async_channel::{Receiver, Sender};
+use async_channel::Receiver;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin};
 use tokio::sync::watch;
 
 use crate::backoff::{Backoff, RetryPolicy};
-use crate::command::Command;
-use crate::event::{Event, PanelFeedEvent};
+use crate::event::Emitter;
 use crate::panel_feed::model::{parse_snapshot, resolve_program, FeedSnapshot, PanelFeedConfig};
+use crate::panel_feed::PanelFeedCommand;
+use crate::panel_feed::PanelFeedEvent;
 
 /// A longer line is dropped, so a runaway script cannot grow memory.
 const MAX_LINE_BYTES: usize = 1024 * 1024;
@@ -59,7 +60,7 @@ enum Published {
 }
 
 struct Relay<'a> {
-    events: &'a Sender<Event>,
+    events: &'a Emitter<PanelFeedEvent>,
     published: Published,
 }
 
@@ -75,7 +76,7 @@ impl Relay<'_> {
             Published::Snapshot(snapshot) => PanelFeedEvent::Snapshot(snapshot.clone()),
         };
         self.published = next;
-        self.events.send(Event::PanelFeed(event)).await.is_ok()
+        self.events.send(event).await.is_ok()
     }
 }
 
@@ -84,7 +85,12 @@ impl PanelFeedService {
         Self { config }
     }
 
-    pub async fn run(self, commands: Receiver<Command>, events: Sender<Event>) {
+    pub async fn run(
+        self,
+        commands: Receiver<PanelFeedCommand>,
+        events: impl Into<Emitter<PanelFeedEvent>>,
+    ) {
+        let events = events.into();
         let Some(argv) = self.config.command.filter(|argv| !argv.is_empty()) else {
             // Keep the channel open, so the router does not log every panel
             // open as a send to a closed service.
@@ -131,22 +137,21 @@ impl PanelFeedService {
     }
 }
 
-fn apply(command: Command, panel: &watch::Sender<bool>) {
+fn apply(command: PanelFeedCommand, panel: &watch::Sender<bool>) {
     match command {
-        Command::PanelFeedOpened => {
+        PanelFeedCommand::Opened => {
             panel.send_replace(true);
         }
-        Command::PanelFeedClosed => {
+        PanelFeedCommand::Closed => {
             panel.send_replace(false);
         }
-        other => tracing::debug!(?other, "the panel feed ignores this command"),
     }
 }
 
 async fn run_script(
     argv: &[String],
     working_dir: Option<&Path>,
-    commands: &Receiver<Command>,
+    commands: &Receiver<PanelFeedCommand>,
     panel: &watch::Sender<bool>,
     relay: &mut Relay<'_>,
     backoff: &mut Backoff,
@@ -357,6 +362,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use super::*;
+    use crate::event::Event;
 
     fn script(dir: &Path, body: &str) -> PanelFeedConfig {
         let path = dir.join("feed.sh");
@@ -405,12 +411,12 @@ mod tests {
             snapshot_title(next_feed(&event_rx).await).as_deref(),
             Some("close")
         );
-        command_tx.send(Command::PanelFeedOpened).await.unwrap();
+        command_tx.send(PanelFeedCommand::Opened).await.unwrap();
         assert_eq!(
             snapshot_title(next_feed(&event_rx).await).as_deref(),
             Some("open")
         );
-        command_tx.send(Command::PanelFeedClosed).await.unwrap();
+        command_tx.send(PanelFeedCommand::Closed).await.unwrap();
         assert_eq!(
             snapshot_title(next_feed(&event_rx).await).as_deref(),
             Some("close")
@@ -505,7 +511,7 @@ mod tests {
         let task = tokio::spawn(
             PanelFeedService::new(PanelFeedConfig::default()).run(command_rx, event_tx),
         );
-        command_tx.send(Command::PanelFeedOpened).await.unwrap();
+        command_tx.send(PanelFeedCommand::Opened).await.unwrap();
         command_tx.close();
         tokio::time::timeout(Duration::from_secs(5), task)
             .await

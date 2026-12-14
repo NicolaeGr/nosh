@@ -16,6 +16,7 @@ use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use nosh_core::{Command, Core, PowerAction, PowerModel};
 
 use crate::auth_request::{next_request_id, secret_from_text};
+use nosh_core::AuthCommand;
 
 const ACTIONS_PAGE: &str = "actions";
 const CONFIRM_PAGE: &str = "confirm";
@@ -481,7 +482,7 @@ fn submit(inner: &Rc<Inner>) {
         .action_label
         .set_text(&format!("{} · waiting", pending.action.label()));
 
-    inner.core.send(Command::AuthAuthenticate {
+    inner.core.send(AuthCommand::Authenticate {
         request_id,
         username: glib::user_name().to_string_lossy().into_owned(),
         password: secret_from_text(&password),
@@ -493,7 +494,7 @@ fn send_action(inner: &Rc<Inner>, action: PowerAction) {
         .action_label
         .set_text(&format!("{} · working", action.label()));
     inner.confirm.set_sensitive(false);
-    inner.core.send(Command::PowerAction(action));
+    inner.core.send(Command::Power(action));
 }
 
 fn show_actions(inner: &Rc<Inner>) {

@@ -8,14 +8,14 @@ use std::time::Duration;
 use async_channel::{Receiver, Sender};
 use tokio::task::JoinHandle;
 
-use crate::command::Command;
-use crate::event::Event;
+use crate::event::Emitter;
 use crate::menu::action::{expand_argv, spawn_action};
 use crate::menu::config::{default_menus, load_menu_config};
 use crate::menu::model::{dedupe_ids, After, ItemState, MenuDef, MenuItem, SearchMode};
 use crate::menu::query::filter_and_sort;
 use crate::menu::source::{menu_source, MenuSource, SourceEnv, SourceError};
 use crate::menu::usage::{self, Usage};
+use crate::menu::MenuCommand;
 use crate::paths::NoshPaths;
 
 /// Events the menu service publishes.
@@ -142,7 +142,12 @@ impl MenuService {
         }
     }
 
-    pub async fn run(mut self, commands: Receiver<Command>, events: Sender<Event>) {
+    pub async fn run(
+        mut self,
+        commands: Receiver<MenuCommand>,
+        events: impl Into<Emitter<MenuEvent>>,
+    ) {
+        let events = events.into();
         let (completions, completion_events) = async_channel::unbounded();
         let (activations, activation_events) = async_channel::unbounded::<Activation>();
 
@@ -172,24 +177,23 @@ impl MenuService {
 
     fn handle(
         &mut self,
-        command: Command,
-        events: &Sender<Event>,
+        command: MenuCommand,
+        events: &Emitter<MenuEvent>,
         completions: &Sender<Completion>,
         activations: &Sender<Activation>,
     ) {
         match command {
-            Command::MenuOpen(id) => self.open(id, events, completions),
-            Command::MenuQuery { id, query } => self.query(id, query, events, completions),
-            Command::MenuActivate { id, index, action } => {
+            MenuCommand::Open(id) => self.open(id, events, completions),
+            MenuCommand::Query { id, query } => self.query(id, query, events, completions),
+            MenuCommand::Activate { id, index, action } => {
                 self.activate(id, index, action, events, activations)
             }
-            Command::MenuReload(id) => self.reload(id, events, completions),
-            Command::MenuClose(id) => self.close(id, events),
-            _ => {}
+            MenuCommand::Reload(id) => self.reload(id, events, completions),
+            MenuCommand::Close(id) => self.close(id, events),
         }
     }
 
-    fn open(&mut self, id: String, events: &Sender<Event>, completions: &Sender<Completion>) {
+    fn open(&mut self, id: String, events: &Emitter<MenuEvent>, completions: &Sender<Completion>) {
         self.refresh_menus();
         self.remove_session(&id);
 
@@ -260,7 +264,7 @@ impl MenuService {
         &mut self,
         id: String,
         query: String,
-        events: &Sender<Event>,
+        events: &Emitter<MenuEvent>,
         completions: &Sender<Completion>,
     ) {
         let Some(session) = self.sessions.get_mut(&id) else {
@@ -309,7 +313,7 @@ impl MenuService {
         }
     }
 
-    fn complete(&mut self, completion: Completion, events: &Sender<Event>) {
+    fn complete(&mut self, completion: Completion, events: &Emitter<MenuEvent>) {
         let Some(session) = self.sessions.get_mut(&completion.id) else {
             return;
         };
@@ -371,7 +375,12 @@ impl MenuService {
         }
     }
 
-    fn reload(&mut self, id: String, _events: &Sender<Event>, completions: &Sender<Completion>) {
+    fn reload(
+        &mut self,
+        id: String,
+        _events: &Emitter<MenuEvent>,
+        completions: &Sender<Completion>,
+    ) {
         let Some(session) = self.sessions.get_mut(&id) else {
             return;
         };
@@ -402,7 +411,7 @@ impl MenuService {
         id: String,
         index: usize,
         action_name: Option<String>,
-        events: &Sender<Event>,
+        events: &Emitter<MenuEvent>,
         activations: &Sender<Activation>,
     ) {
         let Some(session) = self.sessions.get(&id) else {
@@ -468,7 +477,7 @@ impl MenuService {
         });
     }
 
-    fn finish_activation(&mut self, activation: Activation, events: &Sender<Event>) {
+    fn finish_activation(&mut self, activation: Activation, events: &Emitter<MenuEvent>) {
         let open = self.sessions.contains_key(&activation.id);
 
         match activation.result {
@@ -498,7 +507,7 @@ impl MenuService {
         }
     }
 
-    fn close(&mut self, id: String, events: &Sender<Event>) {
+    fn close(&mut self, id: String, events: &Emitter<MenuEvent>) {
         self.remove_session(&id);
         emit(events, MenuEvent::Closed { id });
     }
@@ -564,8 +573,8 @@ fn action_argv(
     Ok(wrapped)
 }
 
-fn emit(events: &Sender<Event>, event: MenuEvent) {
-    if events.try_send(Event::Menu(event)).is_err() {
+fn emit(events: &Emitter<MenuEvent>, event: MenuEvent) {
+    if events.try_send(event).is_err() {
         tracing::debug!("a menu event was not delivered");
     }
 }
@@ -573,6 +582,7 @@ fn emit(events: &Sender<Event>, event: MenuEvent) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::event::Event;
 
     fn static_menu() -> MenuDef {
         toml::from_str(
@@ -728,7 +738,7 @@ name = "static"
 
         tokio::spawn(service().run(command_receiver, event_sender));
         command_sender
-            .send(Command::MenuOpen("power".to_string()))
+            .send(MenuCommand::Open("power".to_string()))
             .await
             .unwrap();
 
@@ -752,14 +762,14 @@ name = "static"
 
         tokio::spawn(service().run(command_receiver, event_sender));
         command_sender
-            .send(Command::MenuOpen("power".to_string()))
+            .send(MenuCommand::Open("power".to_string()))
             .await
             .unwrap();
         let _ = event_receiver.recv().await.unwrap();
         let _ = event_receiver.recv().await.unwrap();
 
         command_sender
-            .send(Command::MenuQuery {
+            .send(MenuCommand::Query {
                 id: "power".to_string(),
                 query: "reb".to_string(),
             })
@@ -785,7 +795,7 @@ name = "static"
 
         tokio::spawn(service().run(command_receiver, event_sender));
         command_sender
-            .send(Command::MenuOpen("nope".to_string()))
+            .send(MenuCommand::Open("nope".to_string()))
             .await
             .unwrap();
 
@@ -794,7 +804,7 @@ name = "static"
             Event::Menu(MenuEvent::Failed { .. })
         ));
         command_sender
-            .send(Command::MenuClose("nope".to_string()))
+            .send(MenuCommand::Close("nope".to_string()))
             .await
             .unwrap();
         assert!(matches!(

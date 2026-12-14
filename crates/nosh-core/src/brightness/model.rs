@@ -9,6 +9,7 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 
 use crate::error::BrightnessError;
+use crate::origin::ChangeOrigin;
 
 /// The exponent used by `brightnessctl --exponent=2.0` and direct sysfs
 /// writes. The slider and the CLI must use the same value.
@@ -346,6 +347,45 @@ impl BrightnessSnapshotFile {
                 .collect(),
         }
     }
+}
+
+/// A command for the brightness service.
+#[derive(Debug, Clone, PartialEq)]
+pub enum BrightnessCommand {
+    Set(f64),
+    Step(f64),
+    SetTarget {
+        device: BrightnessDeviceId,
+        percent: f64,
+    },
+    Snapshot,
+    Dim {
+        value: f64,
+        reason: DimReason,
+    },
+    Restore {
+        reason: DimReason,
+    },
+    Rescan,
+}
+
+#[derive(Debug, Clone)]
+pub enum BrightnessEvent {
+    /// Complete device list after startup, a rescan, or a device change.
+    Snapshot(Vec<BrightnessDevice>),
+    DeviceChanged {
+        device: BrightnessDeviceId,
+        percent: f64,
+        old: f64,
+        origin: ChangeOrigin,
+    },
+    /// A value is queued but not written yet.
+    Pending {
+        device: BrightnessDeviceId,
+        target: f64,
+    },
+    Restored,
+    Unavailable,
 }
 
 #[cfg(test)]

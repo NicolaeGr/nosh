@@ -6,12 +6,13 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use async_channel::{Receiver, Sender};
+use async_channel::Receiver;
 
 use crate::auth::backend::{AuthBackendRef, PamBackend};
 use crate::auth::model::{AuthRequest, AuthResult};
-use crate::command::Command;
-use crate::event::{AuthEvent, Event};
+use crate::auth::AuthCommand;
+use crate::auth::AuthEvent;
+use crate::event::Emitter;
 
 #[derive(Debug, Clone)]
 pub struct AuthServiceConfig {
@@ -52,7 +53,8 @@ impl AuthService {
     }
 
     /// Runs until the command receiver closes or the event receiver is dropped.
-    pub async fn run(self, commands: Receiver<Command>, events: Sender<Event>) {
+    pub async fn run(self, commands: Receiver<AuthCommand>, events: impl Into<Emitter<AuthEvent>>) {
+        let events = events.into();
         let available = match self.backend.probe() {
             Ok(()) => true,
             Err(error) => {
@@ -68,14 +70,11 @@ impl AuthService {
         let mut attempts = Attempts::new(self.config.lockout_attempts, self.config.lockout);
 
         while let Ok(command) = commands.recv().await {
-            let Command::AuthAuthenticate {
+            let AuthCommand::Authenticate {
                 request_id,
                 username,
                 password,
-            } = command
-            else {
-                continue;
-            };
+            } = command;
 
             let result = if !available {
                 AuthResult::failed(request_id, "Password prompts are unavailable")
@@ -109,11 +108,7 @@ impl AuthService {
                 }
             };
 
-            if events
-                .send(Event::Auth(AuthEvent::Finished(result)))
-                .await
-                .is_err()
-            {
+            if events.send(AuthEvent::Finished(result)).await.is_err() {
                 return;
             }
         }
@@ -167,7 +162,8 @@ impl Attempts {
 mod tests {
     use super::*;
     use crate::auth::model::Secret;
-    use crate::event::AuthEvent;
+    use crate::auth::AuthEvent;
+    use crate::event::Event;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
 
@@ -214,8 +210,8 @@ mod tests {
         }
     }
 
-    fn request(id: u64, password: &str) -> Command {
-        Command::AuthAuthenticate {
+    fn request(id: u64, password: &str) -> AuthCommand {
+        AuthCommand::Authenticate {
             request_id: id,
             username: "user".to_string(),
             password: Secret::new(password),

@@ -9,11 +9,11 @@ pub mod model;
 pub mod service;
 pub mod upower;
 
-pub use crate::event::BatteryEvent;
 pub use backend::{
     resolve_battery, BatteryBackend, BatteryBackendEvent, BatteryBackendRef, BatteryCandidate,
     ResolvedBattery,
 };
+pub use model::BatteryEvent;
 pub use model::{
     icon_name, normalize_percentage, tooltip, BatteryModel, BatteryProperties, BatteryState,
     ICON_FULL_CHARGED, ICON_MISSING, TYPE_BATTERY, TYPE_LINE_POWER,

@@ -18,11 +18,10 @@ use gtk::glib;
 use gtk::prelude::*;
 use gtk4 as gtk;
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
-use nosh_core::{
-    Command, Core, FeedCard, FeedPoint, FeedSnapshot, MediaModel, Notification, Urgency,
-};
+use nosh_core::{Core, FeedCard, FeedPoint, FeedSnapshot, MediaModel, Notification, Urgency};
 
 use crate::notifications::{format_time, set_body_markup, NotificationHistory};
+use nosh_core::{MediaCommand, PanelFeedCommand};
 
 /// Panel size in logical pixels. The stylesheet uses a 12px root font. The
 /// calendar tab is wider than the media tab.
@@ -400,7 +399,7 @@ impl CenterPanelWindow {
         self.inner.media.add_css_class("is-open");
         self.inner.stack.set_visible_child_name(tab_name(tab));
         self.inner.calendar.render();
-        self.inner.core.send(Command::PanelFeedOpened);
+        self.inner.core.send(PanelFeedCommand::Opened);
         self.inner.notifications_view.refresh();
         *self.inner.restore.borrow_mut() = Some(Box::new(restore));
 
@@ -536,7 +535,7 @@ fn close_window(inner: &Rc<Inner>) {
 /// running animation. Returns the new animation generation.
 fn begin_close(inner: &Rc<Inner>) -> u64 {
     inner.state.set(State::Closing);
-    inner.core.send(Command::PanelFeedClosed);
+    inner.core.send(PanelFeedCommand::Closed);
     inner.content.set_can_target(false);
     inner.clock.set_can_target(false);
     inner.media.set_can_target(false);
@@ -1938,17 +1937,17 @@ impl MediaView {
         {
             let core = Rc::clone(&view.core);
             view.previous
-                .connect_clicked(move |_| core.send(Command::MediaPrevious));
+                .connect_clicked(move |_| core.send(MediaCommand::Previous));
         }
         {
             let core = Rc::clone(&view.core);
             view.play
-                .connect_clicked(move |_| core.send(Command::MediaPlayPause));
+                .connect_clicked(move |_| core.send(MediaCommand::PlayPause));
         }
         {
             let core = Rc::clone(&view.core);
             view.next
-                .connect_clicked(move |_| core.send(Command::MediaNext));
+                .connect_clicked(move |_| core.send(MediaCommand::Next));
         }
         {
             let weak = Rc::downgrade(&view);
@@ -1957,7 +1956,7 @@ impl MediaView {
                     let length = view.model.borrow().length;
                     if let Some(length) = length {
                         let millis = (length.as_secs_f64() * value * 1000.0).round() as u64;
-                        view.core.send(Command::MediaSeek(millis));
+                        view.core.send(MediaCommand::Seek(millis));
                     }
                 }
                 glib::Propagation::Proceed
@@ -1967,7 +1966,7 @@ impl MediaView {
             let weak = Rc::downgrade(&view);
             view.volume.connect_change_value(move |_, _, value| {
                 if let Some(view) = weak.upgrade() {
-                    view.core.send(Command::MediaSetVolume(value / 100.0));
+                    view.core.send(MediaCommand::SetVolume(value / 100.0));
                 }
                 glib::Propagation::Proceed
             });
@@ -1987,7 +1986,7 @@ impl MediaView {
             // Art written while the tab was hidden gets another round.
             self.art_retries.set(0);
         }
-        self.core.send(Command::MediaSetVisible(visible));
+        self.core.send(MediaCommand::SetVisible(visible));
     }
 
     /// Shows the player the core picked.

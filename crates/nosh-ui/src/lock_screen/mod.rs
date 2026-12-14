@@ -16,9 +16,10 @@ use gtk::glib;
 use gtk::prelude::*;
 use gtk4 as gtk;
 use gtk4_session_lock::Instance;
-use nosh_core::{AuthResult, Command, Core, LockMarker};
+use nosh_core::{AuthResult, Core, LockMarker};
 
 use crate::auth_request::{next_request_id, secret_from_text};
+use nosh_core::AuthCommand;
 
 /// A PAM stack can block on NSS or `pam_faillock`. The screen gives up after
 /// this, so the entry does not stay disabled forever.
@@ -288,7 +289,7 @@ impl State {
             surface.unlock.set_label("Unlocking…");
         }
 
-        self.core.send(Command::AuthAuthenticate {
+        self.core.send(AuthCommand::Authenticate {
             request_id,
             username: glib::user_name().to_string_lossy().into_owned(),
             password: secret_from_text(&password),

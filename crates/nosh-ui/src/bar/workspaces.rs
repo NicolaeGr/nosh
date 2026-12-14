@@ -4,7 +4,8 @@ use std::rc::Rc;
 
 use gtk::prelude::*;
 use gtk4 as gtk;
-use nosh_core::{sort_workspaces, Command, Core, WorkspaceModel, WorkspaceSnapshot};
+use nosh_core::WorkspaceCommand;
+use nosh_core::{sort_workspaces, Core, WorkspaceModel, WorkspaceSnapshot};
 
 const BUTTON_CLASSES: [&str; 9] = [
     "min-w-8",
@@ -80,7 +81,7 @@ impl Workspaces {
                     let core = Rc::clone(&self.core);
                     let id = workspace.id.clone();
                     button.connect_clicked(move |_| {
-                        core.send(Command::WorkspaceActivate(id.clone()));
+                        core.send(WorkspaceCommand::Activate(id.clone()));
                     });
 
                     self.root.append(&button);

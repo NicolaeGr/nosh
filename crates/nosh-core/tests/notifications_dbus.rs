@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 use futures_util::StreamExt;
 use nosh_core::notifications::{NOTIFICATION_INTERFACE, NOTIFICATION_PATH, NOTIFICATION_SERVICE};
 use nosh_core::{
-    Command, Event, NoshPaths, NotificationEvent, NotificationService, NotificationServiceConfig,
+    Event, NoshPaths, NotificationCommand, NotificationEvent, NotificationService,
+    NotificationServiceConfig,
 };
 use zbus::OwnedVariant;
 
@@ -109,7 +110,7 @@ async fn the_daemon_answers_the_freedesktop_interface() {
     }
 
     commands
-        .send(Command::NotificationDismiss(id))
+        .send(NotificationCommand::Dismiss(id))
         .await
         .unwrap();
 

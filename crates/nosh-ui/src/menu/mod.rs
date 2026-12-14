@@ -11,9 +11,8 @@ use gtk::prelude::*;
 use gtk4 as gtk;
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use nosh_core::menu::model::{Anchor, Keyboard, Layer as CoreLayer};
-use nosh_core::{
-    Command, Core, ItemLayout, MenuDef, MenuIcon, MenuItem, MenuKey, MenuPreview, ViewKind,
-};
+use nosh_core::MenuCommand;
+use nosh_core::{Core, ItemLayout, MenuDef, MenuIcon, MenuItem, MenuKey, MenuPreview, ViewKind};
 
 pub struct MenuManager {
     windows: HashMap<String, MenuWindow>,
@@ -161,7 +160,7 @@ impl MenuWindow {
             let core = Rc::clone(&core);
             let id = id.to_string();
             move |index: usize, action: Option<String>| {
-                core.send(Command::MenuActivate {
+                core.send(MenuCommand::Activate {
                     id: id.clone(),
                     index,
                     action,
@@ -232,7 +231,7 @@ impl MenuWindow {
             let core = Rc::clone(&core);
             let id = id.to_string();
             move |entry| {
-                core.send(Command::MenuQuery {
+                core.send(MenuCommand::Query {
                     id: id.clone(),
                     query: entry.text().to_string(),
                 });
@@ -262,7 +261,7 @@ impl MenuWindow {
             let core = Rc::clone(&core);
             let id = id.to_string();
             move |_| {
-                core.send(Command::MenuClose(id.clone()));
+                core.send(MenuCommand::Close(id.clone()));
                 glib::Propagation::Proceed
             }
         });
@@ -397,7 +396,7 @@ fn handle_key(
     bindings: &[KeyBinding],
 ) -> glib::Propagation {
     if key == gdk::Key::Escape {
-        core.send(Command::MenuClose(id.to_string()));
+        core.send(MenuCommand::Close(id.to_string()));
         return glib::Propagation::Stop;
     }
 

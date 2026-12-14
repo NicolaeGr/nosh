@@ -1983,6 +1983,10 @@ impl MediaView {
     /// the playback position only when it is. The bar's title arrives over the
     /// watch.
     fn set_visible(&self, visible: bool) {
+        if visible {
+            // Art written while the tab was hidden gets another round.
+            self.art_retries.set(0);
+        }
         self.core.send(Command::MediaSetVisible(visible));
     }
 
@@ -2059,15 +2063,15 @@ impl MediaView {
         if self.art_loaded.get() {
             return;
         }
+        // The once-a-second retries give a browser time to write the file,
+        // then stop: each one decodes on the UI thread. A track change or a
+        // metadata update still tries again.
         if retry {
             let attempts = self.art_retries.get();
-            if attempts == ART_RETRIES {
-                tracing::debug!(
-                    url = %self.art_url.borrow(),
-                    "cover art could not be loaded"
-                );
+            if attempts >= ART_RETRIES {
+                return;
             }
-            self.art_retries.set(attempts.saturating_add(1));
+            self.art_retries.set(attempts + 1);
         }
 
         let url = self.art_url.borrow().clone();
@@ -2085,12 +2089,18 @@ impl MediaView {
             }
         });
         let Some(pixbuf) = pixbuf else {
+            if retry && self.art_retries.get() == ART_RETRIES {
+                tracing::debug!(
+                    url = %self.art_url.borrow(),
+                    "cover art could not be loaded"
+                );
+            }
             self.show_placeholder();
             return;
         };
 
         let (width, height) = art_size(pixbuf.width(), pixbuf.height());
-        let scaled = pixbuf.scale_simple(width, height, gtk::gdk_pixbuf::InterpType::Hyper);
+        let scaled = pixbuf.scale_simple(width, height, gtk::gdk_pixbuf::InterpType::Bilinear);
         let texture = gdk::Texture::for_pixbuf(scaled.as_ref().unwrap_or(&pixbuf));
         self.art.set_size_request(width, height);
         self.art_image.set_paintable(Some(&texture));

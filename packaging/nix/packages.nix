@@ -25,6 +25,13 @@
           pkgs.libpulseaudio
           pkgs.wayland
         ];
+
+        # Every commit bumps the version; see .githooks/pre-commit.
+        shellHook = ''
+          if [ -z "$(git config --local core.hooksPath 2>/dev/null)" ] && [ -d .githooks ]; then
+            git config --local core.hooksPath .githooks
+          fi
+        '';
       };
     };
 }

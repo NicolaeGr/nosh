@@ -15,7 +15,7 @@
 </p>
 
 > [!NOTE]
-> nosh is at 0.2.1. I use it every day, but parts of it still need work. If something breaks, open an issue with your compositor, monitor layout, and the steps that led to it.
+> nosh is at 0.2.2. I use it every day, but parts of it still need work. If something breaks, open an issue with your compositor, monitor layout, and the steps that led to it.
 
 ## Why I built it
 
@@ -487,6 +487,8 @@ cargo build -p nosh-ui --no-default-features --features stable
 ```
 
 The default `nosh-ui` feature is `dev`. It uses the `com.nicolaegr.nosh.dev` application id and adds a warning border to the bar. Release builds use `--no-default-features --features stable`.
+
+Every commit bumps the patch version. `nix develop` turns this on by pointing `core.hooksPath` at `.githooks`; without Nix, run `git config core.hooksPath .githooks`. Set `NOSH_BUMP=minor` or `NOSH_BUMP=major` on the commit for a bigger step, or `NOSH_BUMP=none` to skip it. Minor resets patch to 0, and major resets minor and patch. Amends, merges, rebases, and commits that already change the version are left alone. `scripts/bump-version` does the same edit by hand.
 
 Core tests use fake backends for D-Bus, Hyprland, sysfs, and DDC. The UI is checked by hand, because layer-shell placement, exclusive zones, keyboard grabs, and the visual classes cannot be trusted from unit tests alone.
 

@@ -1,0 +1,123 @@
+#!/usr/bin/env bash
+# Bump nosh's version in every file that records it.
+#
+#   scripts/bump-version [patch|minor|major|X.Y.Z] [--staged]
+#
+# patch adds one to the last number, minor resets patch, and major resets both
+# minor and patch. Without --staged the working tree files change. With
+# --staged (what the pre-commit hook uses) the staged copies change too, and
+# only the version lines are staged, so unstaged edits in the same files stay
+# unstaged.
+set -euo pipefail
+
+cd "$(git rev-parse --show-toplevel)"
+
+kind=patch
+staged=false
+for arg in "$@"; do
+    case "$arg" in
+    --staged) staged=true ;;
+    patch | minor | major | [0-9]*.[0-9]*.[0-9]*) kind=$arg ;;
+    -h | --help)
+        sed -n '2,10s/^# \{0,1\}//p' "$0"
+        exit 0
+        ;;
+    *)
+        echo "bump-version: unknown argument '$arg'" >&2
+        exit 2
+        ;;
+    esac
+done
+
+files=(
+    crates/nosh-core/Cargo.toml
+    crates/nosh-ui/Cargo.toml
+    Cargo.lock
+    README.md
+    packaging/aur/PKGBUILD
+)
+
+read_version() {
+    sed -n 's/^version = "\([0-9]*\.[0-9]*\.[0-9]*\)"$/\1/p' | head -n 1
+}
+
+if $staged; then
+    old=$(git show :crates/nosh-ui/Cargo.toml | read_version)
+else
+    old=$(read_version <crates/nosh-ui/Cargo.toml)
+fi
+if [[ -z "$old" ]]; then
+    echo "bump-version: no version found in crates/nosh-ui/Cargo.toml" >&2
+    exit 1
+fi
+
+IFS=. read -r major minor patch <<<"$old"
+case "$kind" in
+patch) new="$major.$minor.$((patch + 1))" ;;
+minor) new="$major.$((minor + 1)).0" ;;
+major) new="$((major + 1)).0.0" ;;
+*) new=$kind ;;
+esac
+
+o=${old//./\\.}
+script_for() {
+    case "$1" in
+    */Cargo.toml) echo "0,/^version = \"$o\"\$/s//version = \"$new\"/" ;;
+    Cargo.lock) echo "/^name = \"nosh-\\(core\\|ui\\)\"\$/{n;s/^version = \"$o\"\$/version = \"$new\"/}" ;;
+    README.md) echo "s/nosh is at $o\\./nosh is at $new./" ;;
+    packaging/aur/PKGBUILD) echo "s/^pkgver=$o\$/pkgver=$new/;s/'$o\\.r%s/'$new.r%s/" ;;
+    esac
+}
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+# Rewrite every file before touching anything, so a file that no longer
+# matches leaves the tree as it was.
+for f in "${files[@]}"; do
+    out="$tmp/${f//\//_}"
+    if $staged; then
+        git show ":$f" >"$out.in"
+    else
+        cp "$f" "$out.in"
+    fi
+    sed "$(script_for "$f")" "$out.in" >"$out"
+    if cmp -s "$out.in" "$out"; then
+        echo "bump-version: $old not found in $f" >&2
+        exit 1
+    fi
+done
+
+# Rewrites the version line in the index copy of every file and stages it.
+stage_version() {
+    local f mode blob
+    for f in "${files[@]}"; do
+        mode=$(git ls-files -s -- "$f" | cut -d' ' -f1)
+        [[ -n "$mode" ]] || continue
+        blob=$(git show ":$f" | sed "$(script_for "$f")" | git hash-object -w --stdin)
+        git update-index --cacheinfo "$mode,$blob,$f"
+    done
+}
+
+if $staged; then
+    stage_version
+    # `git commit <paths>` commits a temporary index and then installs
+    # index.lock as the real index. Without the bump there too, the real
+    # index keeps the old version and the next commit reverts it.
+    lock="$(git rev-parse --absolute-git-dir)/index.lock"
+    if [[ -n "${GIT_INDEX_FILE:-}" && -f "$lock" ]] &&
+        [[ "$(realpath -- "$GIT_INDEX_FILE")" != "$(realpath -- "$lock")" ]]; then
+        GIT_INDEX_FILE=$lock stage_version
+    fi
+fi
+
+for f in "${files[@]}"; do
+    if $staged; then
+        # The working tree may hold unstaged edits: change only its version.
+        sed -i "$(script_for "$f")" "$f"
+    else
+        cat "$tmp/${f//\//_}" >"$f"
+    fi
+done
+
+echo "nosh $old -> $new"

@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# Bump the version on every commit. NOSH_BUMP picks the step:
+#
+#   git commit ...                    patch
+#   NOSH_BUMP=minor git commit ...    minor, patch back to 0
+#   NOSH_BUMP=major git commit ...    major, minor and patch back to 0
+#   NOSH_BUMP=none git commit ...     no bump
+#
+# A commit that already changes the version (for example after running
+# scripts/bump-version by hand) is left alone, and so are amends, merges,
+# rebases, cherry-picks and reverts.
+set -euo pipefail
+
+bump=${NOSH_BUMP:-patch}
+[[ "$bump" == none ]] && exit 0
+
+git rev-parse -q --verify HEAD >/dev/null || exit 0
+
+gitdir=$(git rev-parse --git-dir)
+for marker in MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD rebase-merge rebase-apply; do
+    [[ -e "$gitdir/$marker" ]] && exit 0
+done
+
+# git commit --amend: the commit being replaced already carries its bump.
+if [[ -r /proc/$PPID/cmdline ]] && tr '\0' '\n' </proc/$PPID/cmdline | grep -qx -- '--amend'; then
+    exit 0
+fi
+
+# Nothing staged: let git refuse the empty commit as usual.
+git diff --cached --quiet && exit 0
+
+version_at() {
+    git show "$1:crates/nosh-ui/Cargo.toml" 2>/dev/null |
+        sed -n 's/^version = "\(.*\)"$/\1/p' | head -n 1
+}
+[[ "$(version_at HEAD)" != "$(version_at "")" ]] && exit 0
+
+exec "$(git rev-parse --show-toplevel)/scripts/bump-version" "$bump" --staged

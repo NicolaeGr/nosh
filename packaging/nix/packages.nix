@@ -1,8 +1,11 @@
+{ inputs, ... }:
 {
   perSystem =
     { self', pkgs, ... }:
     {
-      packages.default = pkgs.callPackage ./package.nix { };
+      packages.default = pkgs.callPackage ./package.nix {
+        craneLib = inputs.crane.mkLib pkgs;
+      };
 
       devShells.default = pkgs.mkShell {
         inputsFrom = [ self'.packages.default ];

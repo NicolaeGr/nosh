@@ -29,7 +29,8 @@ impl NoshPaths {
         let data_dir = xdg_dir(&mut lookup, "XDG_DATA_HOME", &[".local", "share"])?.join("nosh");
         let cache_dir = xdg_dir(&mut lookup, "XDG_CACHE_HOME", &[".cache"])?.join("nosh");
         let state_dir = xdg_dir(&mut lookup, "XDG_STATE_HOME", &[".local", "state"])?.join("nosh");
-        let runtime_dir = lookup("XDG_RUNTIME_DIR").map(|value| PathBuf::from(value).join("nosh"));
+        let runtime_dir =
+            absolute_var(&mut lookup, "XDG_RUNTIME_DIR").map(|path| path.join("nosh"));
 
         Ok(Self {
             config_dir,
@@ -89,15 +90,29 @@ fn home<F>(lookup: &mut F) -> Result<PathBuf, PathError>
 where
     F: FnMut(&str) -> Option<OsString>,
 {
-    lookup("HOME").map(PathBuf::from).ok_or(PathError::NoHome)
+    lookup("HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .ok_or(PathError::NoHome)
+}
+
+/// Reads an XDG base directory variable. The spec says a value that is empty
+/// or not an absolute path is invalid and must be ignored.
+fn absolute_var<F>(lookup: &mut F, key: &str) -> Option<PathBuf>
+where
+    F: FnMut(&str) -> Option<OsString>,
+{
+    lookup(key)
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
 }
 
 fn xdg_dir<F>(lookup: &mut F, key: &str, fallback: &[&str]) -> Result<PathBuf, PathError>
 where
     F: FnMut(&str) -> Option<OsString>,
 {
-    match lookup(key) {
-        Some(value) => Ok(PathBuf::from(value)),
+    match absolute_var(lookup, key) {
+        Some(path) => Ok(path),
         None => {
             let mut path = home(lookup)?;
             for part in fallback {
@@ -134,8 +149,9 @@ impl HyprlandPaths {
                 name: "HYPRLAND_INSTANCE_SIGNATURE",
                 value,
             })?;
-        let runtime = lookup("XDG_RUNTIME_DIR").ok_or(PathError::NoRuntimeDir)?;
-        let directory = PathBuf::from(runtime).join("hypr").join(signature);
+        let runtime =
+            absolute_var(&mut lookup, "XDG_RUNTIME_DIR").ok_or(PathError::NoRuntimeDir)?;
+        let directory = runtime.join("hypr").join(signature);
 
         Ok(Some(Self {
             command_socket: directory.join(".socket.sock"),
@@ -198,6 +214,40 @@ mod tests {
             PathBuf::from("/home/nicolae/.local/state/nosh")
         );
         assert_eq!(paths.runtime_dir, None);
+    }
+
+    #[test]
+    fn empty_or_relative_xdg_variables_are_ignored() {
+        let paths = NoshPaths::from_lookup(lookup(&[
+            ("HOME", "/home/nicolae"),
+            ("XDG_CONFIG_HOME", ""),
+            ("XDG_DATA_HOME", "relative/data"),
+            ("XDG_CACHE_HOME", "./cache"),
+            ("XDG_STATE_HOME", ""),
+            ("XDG_RUNTIME_DIR", "run"),
+        ]))
+        .unwrap();
+
+        assert_eq!(
+            paths.config_dir,
+            PathBuf::from("/home/nicolae/.config/nosh")
+        );
+        assert_eq!(
+            paths.data_dir,
+            PathBuf::from("/home/nicolae/.local/share/nosh")
+        );
+        assert_eq!(paths.cache_dir, PathBuf::from("/home/nicolae/.cache/nosh"));
+        assert_eq!(
+            paths.state_dir,
+            PathBuf::from("/home/nicolae/.local/state/nosh")
+        );
+        assert_eq!(paths.runtime_dir, None);
+    }
+
+    #[test]
+    fn empty_home_is_an_error() {
+        let error = NoshPaths::from_lookup(lookup(&[("HOME", "")])).unwrap_err();
+        assert!(matches!(error, PathError::NoHome));
     }
 
     #[test]
@@ -272,6 +322,16 @@ mod tests {
         let error =
             HyprlandPaths::from_lookup(lookup(&[("HYPRLAND_INSTANCE_SIGNATURE", "abc123")]))
                 .unwrap_err();
+        assert!(matches!(error, PathError::NoRuntimeDir));
+    }
+
+    #[test]
+    fn relative_runtime_dir_is_ignored_for_hyprland() {
+        let error = HyprlandPaths::from_lookup(lookup(&[
+            ("HYPRLAND_INSTANCE_SIGNATURE", "abc123"),
+            ("XDG_RUNTIME_DIR", "run/user/1000"),
+        ]))
+        .unwrap_err();
         assert!(matches!(error, PathError::NoRuntimeDir));
     }
 }

@@ -21,111 +21,54 @@ impl StartupAction {
     }
 }
 
+/// Maps a command line to what the running shell should do. `None` means
+/// there is nothing to do beyond starting (or raising) the shell.
+///
+/// The process that typed the command already rejected a bad command line
+/// (see `validate_arguments` in `main.rs`), so a mistake seen here came from
+/// another nosh version; it is logged and ignored.
 pub(super) fn startup_action(arguments: &[std::ffi::OsString]) -> Option<StartupAction> {
-    let words: Vec<&str> = arguments
-        .iter()
-        .filter_map(|argument| argument.to_str())
-        .collect();
-    let mut index = 1;
-    while index < words.len() {
-        let word = words[index];
-        index += 1;
-        if word.starts_with('-') {
-            continue;
-        }
-
-        match word {
-            "menu" => {
-                return words
-                    .get(index)
-                    .map(|id| StartupAction::Menu((*id).to_string()));
-            }
-            "session" => return Some(StartupAction::Session),
-            "quick-settings" => return Some(StartupAction::QuickSettings),
-            "lock" => return Some(StartupAction::Lock),
-            "volume-up" => {
-                return Some(StartupAction::command(AudioCommand::StepVolume(
-                    VOLUME_STEP,
-                )))
-            }
-            "volume-down" => {
-                return Some(StartupAction::command(AudioCommand::StepVolume(
-                    -VOLUME_STEP,
-                )))
-            }
-            "volume-mute" => {
-                return Some(StartupAction::command(AudioCommand::ToggleMute(
-                    EndpointKind::Sink,
-                )))
-            }
-            "mic-mute" => {
-                return Some(StartupAction::command(AudioCommand::ToggleMute(
-                    EndpointKind::Source,
-                )))
-            }
-            "brightness-up" => {
-                return Some(StartupAction::command(BrightnessCommand::Step(
-                    BRIGHTNESS_STEP,
-                )))
-            }
-            "brightness-down" => {
-                return Some(StartupAction::command(BrightnessCommand::Step(
-                    -BRIGHTNESS_STEP,
-                )))
-            }
-            "brightness-dim" => {
-                let reason = match words.get(index).copied() {
-                    None => DimReason::Idle,
-                    Some(word) => match DimReason::parse(word) {
-                        Some(reason) => reason,
-                        None => {
-                            eprintln!("nosh: unknown dim reason: {word}");
-                            return None;
-                        }
-                    },
-                };
-                return Some(StartupAction::command(BrightnessCommand::Dim {
-                    value: DIM_PERCENT,
-                    reason,
-                }));
-            }
-            "brightness-restore" => {
-                let reason = match words.get(index).copied() {
-                    None => DimReason::Idle,
-                    Some(word) => match DimReason::parse(word) {
-                        Some(reason) => reason,
-                        None => {
-                            eprintln!("nosh: unknown dim reason: {word}");
-                            return None;
-                        }
-                    },
-                };
-                return Some(StartupAction::command(BrightnessCommand::Restore {
-                    reason,
-                }));
-            }
-            "monitor-cycle" => {
-                let target = words
-                    .get(index)
-                    .map(|word| (*word).to_string())
-                    .unwrap_or_default();
-                let mode = words
-                    .get(index + 1)
-                    .and_then(|word| LayoutPreset::parse(word));
-                return Some(StartupAction::command(MonitorCommand::Cycle {
-                    target,
-                    mode,
-                }));
-            }
-            _ => {
-                eprintln!(
-                    "Unknown command or failed to handle command. \nIf you intended to start the main instance, it is already running.\n"
-                );
-                return None;
-            }
-        }
+    let words = crate::command_words(arguments);
+    if let Err(message) = crate::validate_words(&words) {
+        tracing::warn!("ignoring a forwarded command line: {message}");
+        return None;
     }
-    None
+    let (command, rest) = words.split_first()?;
+    let reason = || {
+        rest.first()
+            .and_then(|word| DimReason::parse(word))
+            .unwrap_or(DimReason::Idle)
+    };
+
+    let action = match *command {
+        "menu" => StartupAction::Menu(rest.first()?.to_string()),
+        "session" => StartupAction::Session,
+        "quick-settings" => StartupAction::QuickSettings,
+        "lock" => StartupAction::Lock,
+        "volume-up" => StartupAction::command(AudioCommand::StepVolume(VOLUME_STEP)),
+        "volume-down" => StartupAction::command(AudioCommand::StepVolume(-VOLUME_STEP)),
+        "volume-mute" => StartupAction::command(AudioCommand::ToggleMute(EndpointKind::Sink)),
+        "mic-mute" => StartupAction::command(AudioCommand::ToggleMute(EndpointKind::Source)),
+        "brightness-up" => StartupAction::command(BrightnessCommand::Step(BRIGHTNESS_STEP)),
+        "brightness-down" => StartupAction::command(BrightnessCommand::Step(-BRIGHTNESS_STEP)),
+        "brightness-dim" => StartupAction::command(BrightnessCommand::Dim {
+            value: DIM_PERCENT,
+            reason: reason(),
+        }),
+        "brightness-restore" => {
+            StartupAction::command(BrightnessCommand::Restore { reason: reason() })
+        }
+        "monitor-cycle" => StartupAction::command(MonitorCommand::Cycle {
+            target: rest
+                .first()
+                .map(|word| word.to_string())
+                .unwrap_or_default(),
+            mode: rest.get(1).and_then(|word| LayoutPreset::parse(word)),
+        }),
+        // validate_words accepts only the commands above.
+        _ => return None,
+    };
+    Some(action)
 }
 
 #[cfg(test)]
@@ -237,8 +180,42 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_command_returns_none() {
+    fn an_unknown_command_or_a_bad_argument_returns_none() {
         assert_eq!(startup_action(&arguments(&["power-profile"])), None);
+        assert_eq!(startup_action(&arguments(&["brightness-dim", "nap"])), None);
+        assert_eq!(startup_action(&arguments(&["menu", ""])), None);
+    }
+
+    #[test]
+    fn flags_before_the_command_are_skipped() {
+        assert_eq!(
+            startup_action(&arguments(&["--verbose", "lock"])),
+            Some(StartupAction::Lock)
+        );
+    }
+
+    #[test]
+    fn every_accepted_command_maps_to_an_action() {
+        for command in [
+            "session",
+            "quick-settings",
+            "lock",
+            "volume-up",
+            "volume-down",
+            "volume-mute",
+            "mic-mute",
+            "brightness-up",
+            "brightness-down",
+            "brightness-dim",
+            "brightness-restore",
+            "monitor-cycle",
+        ] {
+            assert_eq!(crate::validate_words(&[command]), Ok(()));
+            assert!(
+                startup_action(&arguments(&[command])).is_some(),
+                "{command} has no action"
+            );
+        }
     }
 
     fn arguments(words: &[&str]) -> Vec<std::ffi::OsString> {

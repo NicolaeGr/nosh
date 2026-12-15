@@ -26,8 +26,9 @@ impl RetryPolicy {
             return capped;
         }
 
+        // The jitter is capped too, so `max` is a real upper bound.
         let span = (capped.as_millis() / 4).max(1) as u64;
-        capped + Duration::from_millis(seed % span)
+        (capped + Duration::from_millis(seed % span)).min(self.max)
     }
 }
 
@@ -92,6 +93,19 @@ mod tests {
             let delay = policy.delay(0, seed);
             assert!(delay >= Duration::from_millis(1000));
             assert!(delay < Duration::from_millis(1250));
+        }
+    }
+
+    #[test]
+    fn jitter_never_exceeds_the_cap() {
+        let policy = RetryPolicy {
+            initial: Duration::from_millis(250),
+            max: Duration::from_secs(30),
+            jitter: true,
+        };
+
+        for seed in 0..1000 {
+            assert!(policy.delay(20, seed) <= Duration::from_secs(30));
         }
     }
 

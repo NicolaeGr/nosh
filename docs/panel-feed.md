@@ -24,7 +24,7 @@ The script runs with `~/.config/nosh` as its working directory. The config is re
 
 nosh starts the script once at startup and keeps it running. The script owns its own timing: it decides when to fetch, how to debounce, and what to cache.
 
-If the script exits or its stdout closes, the section shows its "not available" state and nosh starts the script again after a delay. The delay starts at a second and doubles up to a minute; it resets after a run that printed a valid snapshot and lasted at least ten seconds. When nosh shuts down it closes the script's stdin, waits two seconds, then kills it.
+If the script exits or its stdout closes, the section shows its "not available" state and nosh starts the script again after a delay. The delay starts at a second and doubles up to a minute; it resets after a run that printed a valid snapshot and lasted at least ten seconds. When nosh shuts down it closes the script's stdin and sends SIGTERM to the script's process group, waits half a second, then kills the group. If nosh dies without shutting down (a crash, `kill -9`), the kernel sends SIGTERM to the script itself, but not to what it started; a script that starts helpers should end them on SIGTERM.
 
 The script runs in its own process group. When it exits, or nosh stops it, nosh kills that group, so anything the script started in the background (a `sleep`, a monitor in a pipeline) ends with it. A helper that must outlive the script has to leave the group, for example with `setsid`.
 
@@ -43,7 +43,7 @@ Ignore lines you do not recognise; later versions of nosh may send more. End of 
 
 ## Output: snapshots
 
-Every line the script prints on stdout is one complete JSON snapshot that replaces the previous one. Print a new snapshot whenever something changes; nosh drops a snapshot that is identical to the last one, so repeating yourself is harmless.
+Every line the script prints on stdout is one complete JSON snapshot that replaces the previous one. Print a new snapshot whenever something changes; nosh drops a snapshot that is identical to the last one, so repeating yourself is harmless. nosh passes on at most one snapshot every 150 ms; when several arrive faster, only the latest is shown. Output printed just before the script exits is still read.
 
 Flush stdout after each line. Python buffers a piped stdout, so use `print(..., flush=True)`.
 
@@ -89,7 +89,7 @@ Unknown fields are ignored. A line that is not a valid snapshot is logged and sk
 
 ## Logging
 
-Whatever the script prints on stderr goes to nosh's log under the `nosh_core::panel_feed::script` target. With the user service:
+Whatever the script prints on stderr goes to nosh's log under the `nosh_core::panel_feed::script` target. Lines longer than 2 KiB are cut short, and at most 50 lines per 10 seconds are logged; the rest are counted and reported as suppressed. With the user service:
 
 ```bash
 journalctl --user -u nosh -f

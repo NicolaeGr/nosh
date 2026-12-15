@@ -14,6 +14,10 @@ use crate::error::BackendError;
 /// A change reported by a running backend.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BatteryBackendEvent {
+    /// The watch is subscribed to changes. Sent once, before any other event,
+    /// so the service reads its first snapshot without a gap in which a change
+    /// could be lost.
+    Ready,
     /// One of the display device properties changed.
     Changed,
     /// The service that owns the device came back. The next read is a fresh
@@ -31,7 +35,8 @@ pub trait BatteryBackend: Send + Sync {
 
     async fn read(&self) -> Result<BatteryProperties, BackendError>;
 
-    /// Runs until the properties stream ends or the receiver closes.
+    /// Subscribes, sends [`BatteryBackendEvent::Ready`], then runs until the
+    /// properties stream ends or the receiver closes.
     async fn watch(&self, events: Sender<BatteryBackendEvent>) -> Result<(), BackendError>;
 }
 

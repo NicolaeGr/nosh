@@ -1,14 +1,18 @@
 //! The `power-profiles-daemon` D-Bus backend.
 //!
-//! Reads `org.freedesktop.UPower.PowerProfiles` on the system bus. The daemon
-//! is a soft dependency: a missing service only makes the control unavailable.
+//! Reads `org.freedesktop.UPower.PowerProfiles` on the system bus, or the
+//! older `net.hadess.PowerProfiles` name that power-profiles-daemon before
+//! 0.20 and some tuned-ppd versions export. The daemon is a soft dependency: a
+//! missing service only makes the control unavailable.
 
 use std::collections::HashMap;
+use std::future::Future;
+use std::time::Duration;
 
 use async_channel::Sender;
 use async_trait::async_trait;
 use futures_util::StreamExt;
-use tokio::sync::OnceCell;
+use tokio::sync::Mutex;
 use zbus::OwnedVariant;
 
 use crate::error::BackendError;
@@ -18,46 +22,131 @@ use crate::power_profiles::model::{default_profiles, PowerProfile, PowerProfiles
 pub const POWER_PROFILES_SERVICE: &str = "org.freedesktop.UPower.PowerProfiles";
 pub const POWER_PROFILES_PATH: &str = "/org/freedesktop/UPower/PowerProfiles";
 pub const POWER_PROFILES_INTERFACE: &str = "org.freedesktop.UPower.PowerProfiles";
+pub const LEGACY_POWER_PROFILES_SERVICE: &str = "net.hadess.PowerProfiles";
+pub const LEGACY_POWER_PROFILES_PATH: &str = "/net/hadess/PowerProfiles";
+pub const LEGACY_POWER_PROFILES_INTERFACE: &str = "net.hadess.PowerProfiles";
 pub const PROPERTIES_INTERFACE: &str = "org.freedesktop.DBus.Properties";
 
+/// How long one D-Bus call may take before the daemon counts as unavailable.
+const CALL_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// The bus name, object path and interface of one daemon API.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DaemonName {
+    service: &'static str,
+    path: &'static str,
+    interface: &'static str,
+}
+
+/// The names to try, current first.
+const DAEMON_NAMES: [DaemonName; 2] = [
+    DaemonName {
+        service: POWER_PROFILES_SERVICE,
+        path: POWER_PROFILES_PATH,
+        interface: POWER_PROFILES_INTERFACE,
+    },
+    DaemonName {
+        service: LEGACY_POWER_PROFILES_SERVICE,
+        path: LEGACY_POWER_PROFILES_PATH,
+        interface: LEGACY_POWER_PROFILES_INTERFACE,
+    },
+];
+
+/// The daemon the probe found: its properties proxy and the interface the
+/// read, the write and the change filter use.
+#[derive(Clone)]
+struct Daemon {
+    properties: zbus::Proxy<'static>,
+    interface: &'static str,
+}
+
 /// Reads and writes the active profile over the system bus.
+///
+/// The bus connection is kept across reconnects and dropped after a transport
+/// error. Every probe picks the daemon name again, so switching between
+/// power-profiles-daemon and tuned-ppd needs no restart.
 pub struct DbusPowerProfilesBackend {
-    connection: OnceCell<zbus::Connection>,
+    connection: Mutex<Option<zbus::Connection>>,
+    daemon: Mutex<Option<Daemon>>,
 }
 
 impl DbusPowerProfilesBackend {
     pub fn new() -> Self {
         Self {
-            connection: OnceCell::new(),
+            connection: Mutex::new(None),
+            daemon: Mutex::new(None),
         }
     }
 
-    async fn connection(&self) -> Result<&zbus::Connection, BackendError> {
-        self.connection
-            .get_or_try_init(|| async {
-                zbus::Connection::system()
-                    .await
-                    .map_err(|error| BackendError::Unavailable(error.to_string()))
-            })
-            .await
+    async fn connection(&self) -> Result<zbus::Connection, BackendError> {
+        let mut connection = self.connection.lock().await;
+        if let Some(connection) = connection.as_ref() {
+            return Ok(connection.clone());
+        }
+        let opened = timed(zbus::Connection::system()).await?;
+        *connection = Some(opened.clone());
+        Ok(opened)
     }
 
-    async fn properties(
+    /// The daemon the last probe found.
+    async fn daemon(&self) -> Result<Daemon, BackendError> {
+        self.daemon.lock().await.clone().ok_or_else(|| {
+            BackendError::Unavailable("the power profiles daemon was not probed".to_string())
+        })
+    }
+
+    /// Finds the first daemon name that answers and remembers it.
+    async fn find_daemon(&self) -> Result<Daemon, BackendError> {
+        let connection = self.connection().await?;
+        let mut last_error = None;
+
+        for name in DAEMON_NAMES {
+            let attempt = async {
+                let properties =
+                    zbus::Proxy::new(&connection, name.service, name.path, PROPERTIES_INTERFACE)
+                        .await?;
+                properties
+                    .call::<_, _, HashMap<String, OwnedVariant>>("GetAll", &(name.interface,))
+                    .await?;
+                Ok::<_, zbus::Error>(properties)
+            };
+            match self.call(attempt).await {
+                Ok(properties) => {
+                    let daemon = Daemon {
+                        properties,
+                        interface: name.interface,
+                    };
+                    *self.daemon.lock().await = Some(daemon.clone());
+                    return Ok(daemon);
+                }
+                Err(error) => {
+                    tracing::debug!(service = name.service, %error, "power profiles name did not answer");
+                    last_error = Some(error);
+                }
+            }
+        }
+
+        *self.daemon.lock().await = None;
+        Err(last_error.unwrap_or(BackendError::NoBackend))
+    }
+
+    /// Runs one D-Bus call with the timeout and drops the connection when the
+    /// bus itself failed.
+    async fn call<T>(
         &self,
-        connection: &zbus::Connection,
-    ) -> Result<HashMap<String, OwnedVariant>, BackendError> {
-        let proxy = zbus::Proxy::new(
-            connection,
-            POWER_PROFILES_SERVICE,
-            POWER_PROFILES_PATH,
-            PROPERTIES_INTERFACE,
-        )
-        .await
-        .map_err(dbus_error)?;
-        proxy
-            .call("GetAll", &(POWER_PROFILES_INTERFACE,))
-            .await
-            .map_err(dbus_error)
+        call: impl Future<Output = Result<T, zbus::Error>>,
+    ) -> Result<T, BackendError> {
+        match tokio::time::timeout(CALL_TIMEOUT, call).await {
+            Ok(Ok(value)) => Ok(value),
+            Ok(Err(error)) => {
+                if matches!(error, zbus::Error::InputOutput(_)) {
+                    *self.connection.lock().await = None;
+                    *self.daemon.lock().await = None;
+                }
+                Err(dbus_error(error))
+            }
+            Err(_) => Err(timeout_error()),
+        }
     }
 }
 
@@ -74,74 +163,42 @@ impl PowerProfilesBackend for DbusPowerProfilesBackend {
     }
 
     async fn probe(&self) -> Result<(), BackendError> {
-        let connection = self.connection().await?;
-        self.properties(connection).await?;
-        Ok(())
+        self.find_daemon().await.map(|_| ())
     }
 
     async fn read(&self) -> Result<PowerProfilesModel, BackendError> {
-        let connection = self.connection().await?;
-        let values = self.properties(connection).await?;
+        let daemon = self.daemon().await?;
+        let values: HashMap<String, OwnedVariant> = self
+            .call(daemon.properties.call("GetAll", &(daemon.interface,)))
+            .await?;
         Ok(model_from_map(&values))
     }
 
+    /// Writes the `ActiveProfile` property. A daemon error, such as an
+    /// unknown profile, is returned as the daemon reported it.
     async fn set(&self, profile: &PowerProfile) -> Result<(), BackendError> {
-        let connection = self.connection().await?;
-
-        // Current daemons expose `ActiveProfile` as a writable property.
-        let properties = zbus::Proxy::new(
-            connection,
-            POWER_PROFILES_SERVICE,
-            POWER_PROFILES_PATH,
-            PROPERTIES_INTERFACE,
-        )
-        .await
-        .map_err(dbus_error)?;
+        let daemon = self.daemon().await?;
         let value = zbus::Variant::from(profile.as_str());
-        let result = properties
-            .call::<_, _, ()>("Set", &(POWER_PROFILES_INTERFACE, "ActiveProfile", value))
-            .await;
-        match result {
-            Ok(()) => return Ok(()),
-            Err(error) if missing_property_setter(&error) => {
-                tracing::debug!(
-                    %error,
-                    "the daemon has no writable ActiveProfile, trying the legacy method"
-                );
-            }
-            Err(error) => return Err(dbus_error(error)),
-        }
-
-        // Older daemons expose `SetActiveProfile` instead.
-        let proxy = zbus::Proxy::new(
-            connection,
-            POWER_PROFILES_SERVICE,
-            POWER_PROFILES_PATH,
-            POWER_PROFILES_INTERFACE,
+        self.call(
+            daemon
+                .properties
+                .call::<_, _, ()>("Set", &(daemon.interface, "ActiveProfile", value)),
         )
         .await
-        .map_err(dbus_error)?;
-        proxy
-            .call::<_, _, ()>("SetActiveProfile", &(profile.as_str(),))
-            .await
-            .map_err(dbus_error)
     }
 
     async fn watch(&self, events: Sender<PowerProfilesBackendEvent>) -> Result<(), BackendError> {
-        let connection = self.connection().await?;
-        let proxy = zbus::Proxy::new(
-            connection,
-            POWER_PROFILES_SERVICE,
-            POWER_PROFILES_PATH,
-            PROPERTIES_INTERFACE,
-        )
-        .await
-        .map_err(dbus_error)?;
-        let mut stream = proxy
-            .receive_signal("PropertiesChanged")
-            .await
-            .map_err(dbus_error)?;
-        let mut owner_changed = proxy.receive_owner_changed().await.map_err(dbus_error)?;
+        let daemon = self.daemon().await?;
+        let mut stream = self
+            .call(daemon.properties.receive_signal("PropertiesChanged"))
+            .await?;
+        let mut owner_changed = self.call(daemon.properties.receive_owner_changed()).await?;
+
+        // Both streams are subscribed, so the service can read its first
+        // snapshot without missing a change.
+        if events.send(PowerProfilesBackendEvent::Ready).await.is_err() {
+            return Ok(());
+        }
 
         loop {
             tokio::select! {
@@ -156,7 +213,7 @@ impl PowerProfilesBackend for DbusPowerProfilesBackend {
                         continue;
                     };
 
-                    if interface != POWER_PROFILES_INTERFACE {
+                    if interface != daemon.interface {
                         continue;
                     }
 
@@ -191,23 +248,20 @@ impl PowerProfilesBackend for DbusPowerProfilesBackend {
     }
 }
 
-fn dbus_error(error: zbus::Error) -> BackendError {
-    BackendError::Unavailable(error.to_string())
+/// Runs a D-Bus future with [`CALL_TIMEOUT`].
+async fn timed<T>(call: impl Future<Output = Result<T, zbus::Error>>) -> Result<T, BackendError> {
+    match tokio::time::timeout(CALL_TIMEOUT, call).await {
+        Ok(result) => result.map_err(dbus_error),
+        Err(_) => Err(timeout_error()),
+    }
 }
 
-/// Whether the daemon rejected the property write because it only has the
-/// older `SetActiveProfile` method.
-fn missing_property_setter(error: &zbus::Error) -> bool {
-    let zbus::Error::MethodError(name, _, _) = error else {
-        return false;
-    };
-    matches!(
-        name.as_str(),
-        "org.freedesktop.DBus.Error.UnknownMethod"
-            | "org.freedesktop.DBus.Error.UnknownProperty"
-            | "org.freedesktop.DBus.Error.PropertyReadOnly"
-            | "org.freedesktop.DBus.Error.InvalidArgs"
-    )
+fn timeout_error() -> BackendError {
+    BackendError::Unavailable("the power profiles daemon did not answer in time".to_string())
+}
+
+fn dbus_error(error: zbus::Error) -> BackendError {
+    BackendError::Unavailable(error.to_string())
 }
 
 fn model_from_map(values: &HashMap<String, OwnedVariant>) -> PowerProfilesModel {

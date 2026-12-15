@@ -30,9 +30,11 @@ pub enum InhibitBackendEvent {
 
 /// A live connection to the compositor's idle inhibit protocol.
 pub trait InhibitSession: Send + Sync {
-    /// Requests a new active state. The result arrives as
-    /// [`InhibitBackendEvent::ActiveChanged`] when the compositor accepted the
-    /// request.
+    /// Requests a new active state. A change is reported as
+    /// [`InhibitBackendEvent::ActiveChanged`] once the request is queued for
+    /// the compositor, which does not confirm it. A request that changes
+    /// nothing, including an activation while the protocol is unavailable,
+    /// sends no event. An error means the connection is gone.
     fn set_active(&self, active: bool) -> Result<(), BackendError>;
 
     /// Events from this connection.

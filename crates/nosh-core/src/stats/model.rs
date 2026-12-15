@@ -1,12 +1,14 @@
 //! CPU and memory percentages as the UI renders them.
 //!
 //! The counters stay in the core. The UI receives two whole percentages in
-//! `0..=100` and maps them to its level classes.
+//! `0..=100` and maps them to its level classes. A metric that has not been
+//! measured yet is `None`, so the UI never shows a made-up 0%.
 
 /// Aggregate CPU counters from the `cpu` line in `/proc/stat`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CpuTimes {
-    /// The sum of every counter in the line.
+    /// `user + nice + system + idle + iowait + irq + softirq + steal`. Guest
+    /// time is already part of `user` and `nice`, so it is not added again.
     pub total: u64,
     /// `idle + iowait`.
     pub idle: u64,
@@ -33,11 +35,11 @@ impl MemoryInfo {
     }
 }
 
-/// The CPU and memory percentages the bar renders.
+/// The CPU and memory percentages the bar renders, `None` until measured.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SystemStats {
-    pub cpu_percent: u8,
-    pub mem_percent: u8,
+    pub cpu_percent: Option<u8>,
+    pub mem_percent: Option<u8>,
 }
 
 /// The busy share between two CPU samples.

@@ -1,19 +1,21 @@
 //! The UPower display device backend.
 //!
-//! Reads `org.freedesktop.UPower.Device` on the system bus. When the display
-//! device path is missing, it enumerates the devices and picks the first
-//! battery that supplies power.
+//! Reads `org.freedesktop.UPower.Device` at the display device path on the
+//! system bus. UPower always exports that path; on a machine without a battery
+//! its `Type` is not a battery and the model shows the missing icon. The read
+//! and the watch use the same path and one proxy, which lives as long as the
+//! bus connection.
 
 use std::collections::HashMap;
 
 use async_channel::Sender;
 use async_trait::async_trait;
 use futures_util::StreamExt;
-use tokio::sync::OnceCell;
-use zbus::{OwnedObjectPath, OwnedVariant};
+use tokio::sync::Mutex;
+use zbus::OwnedVariant;
 
 use crate::battery::backend::{BatteryBackend, BatteryBackendEvent};
-use crate::battery::model::{BatteryProperties, TYPE_BATTERY};
+use crate::battery::model::BatteryProperties;
 use crate::error::BackendError;
 
 pub const UPOWER_SERVICE: &str = "org.freedesktop.UPower";
@@ -24,56 +26,50 @@ pub const DISPLAY_DEVICE_PATH: &str = "/org/freedesktop/UPower/devices/DisplayDe
 pub const PROPERTIES_INTERFACE: &str = "org.freedesktop.DBus.Properties";
 
 /// Reads the UPower display device over the system bus.
+///
+/// The connection and the device proxy are kept across reconnects, so a retry
+/// after UPower left the bus does not open a new bus connection. A transport
+/// error drops them and the next call connects again.
 pub struct UpowerBackend {
-    connection: OnceCell<zbus::Connection>,
+    device: Mutex<Option<zbus::Proxy<'static>>>,
 }
 
 impl UpowerBackend {
     pub fn new() -> Self {
         Self {
-            connection: OnceCell::new(),
+            device: Mutex::new(None),
         }
     }
 
-    async fn connection(&self) -> Result<&zbus::Connection, BackendError> {
-        self.connection
-            .get_or_try_init(|| async {
-                zbus::Connection::system()
-                    .await
-                    .map_err(|error| BackendError::Unavailable(error.to_string()))
-            })
+    /// The `org.freedesktop.DBus.Properties` proxy of the display device.
+    async fn device(&self) -> Result<zbus::Proxy<'static>, BackendError> {
+        let mut device = self.device.lock().await;
+        if let Some(proxy) = device.as_ref() {
+            return Ok(proxy.clone());
+        }
+
+        let connection = zbus::Connection::system()
             .await
+            .map_err(|error| BackendError::Unavailable(error.to_string()))?;
+        let proxy = zbus::Proxy::new(
+            &connection,
+            UPOWER_SERVICE,
+            DISPLAY_DEVICE_PATH,
+            PROPERTIES_INTERFACE,
+        )
+        .await
+        .map_err(dbus_error)?;
+        *device = Some(proxy.clone());
+        Ok(proxy)
     }
 
-    /// The display device path, falling back to the first power-supplying
-    /// battery in `EnumerateDevices`.
-    async fn display_path(&self, connection: &zbus::Connection) -> Result<String, BackendError> {
-        if read_properties(connection, DISPLAY_DEVICE_PATH)
-            .await
-            .is_ok()
-        {
-            return Ok(DISPLAY_DEVICE_PATH.to_string());
+    /// Maps a D-Bus error and forgets the connection when the bus itself
+    /// failed, rather than UPower.
+    async fn fail(&self, error: zbus::Error) -> BackendError {
+        if matches!(error, zbus::Error::InputOutput(_)) {
+            *self.device.lock().await = None;
         }
-
-        let upower = zbus::Proxy::new(connection, UPOWER_SERVICE, UPOWER_PATH, UPOWER_INTERFACE)
-            .await
-            .map_err(dbus_error)?;
-        let paths: Vec<OwnedObjectPath> = upower
-            .call("EnumerateDevices", &())
-            .await
-            .map_err(dbus_error)?;
-
-        for path in paths {
-            if let Ok(properties) = read_properties(connection, path.as_str()).await {
-                if properties.kind == TYPE_BATTERY && properties.power_supply {
-                    return Ok(path.as_str().to_string());
-                }
-            }
-        }
-
-        Err(BackendError::Unavailable(
-            "UPower reports no battery device".to_string(),
-        ))
+        dbus_error(error)
     }
 }
 
@@ -90,36 +86,38 @@ impl BatteryBackend for UpowerBackend {
     }
 
     async fn probe(&self) -> Result<(), BackendError> {
-        let connection = self.connection().await?;
-        self.display_path(connection).await?;
-        Ok(())
+        self.read().await.map(|_| ())
     }
 
     async fn read(&self) -> Result<BatteryProperties, BackendError> {
-        let connection = self.connection().await?;
-        let path = self.display_path(connection).await?;
-        read_properties(connection, &path).await
+        let proxy = self.device().await?;
+        let values: HashMap<String, OwnedVariant> =
+            match proxy.call("GetAll", &(DEVICE_INTERFACE,)).await {
+                Ok(values) => values,
+                Err(error) => return Err(self.fail(error).await),
+            };
+        Ok(properties_from_map(&values))
     }
 
     async fn watch(&self, events: Sender<BatteryBackendEvent>) -> Result<(), BackendError> {
-        let connection = self.connection().await?;
-        let path = self.display_path(connection).await?;
-        let proxy = zbus::Proxy::new(
-            connection,
-            UPOWER_SERVICE,
-            path.as_str(),
-            PROPERTIES_INTERFACE,
-        )
-        .await
-        .map_err(dbus_error)?;
-        let mut stream = proxy
-            .receive_signal("PropertiesChanged")
-            .await
-            .map_err(dbus_error)?;
+        let proxy = self.device().await?;
+        let mut stream = match proxy.receive_signal("PropertiesChanged").await {
+            Ok(stream) => stream,
+            Err(error) => return Err(self.fail(error).await),
+        };
         // zbus keeps a well-known-name signal stream open across an owner
         // restart. Watch the owner explicitly so UPower coming back produces a
         // fresh snapshot instead of waiting for a property to change.
-        let mut owner_changed = proxy.receive_owner_changed().await.map_err(dbus_error)?;
+        let mut owner_changed = match proxy.receive_owner_changed().await {
+            Ok(stream) => stream,
+            Err(error) => return Err(self.fail(error).await),
+        };
+
+        // Both streams are subscribed. Nothing that changes from here on is
+        // lost, so the service can read its first snapshot.
+        if events.send(BatteryBackendEvent::Ready).await.is_err() {
+            return Ok(());
+        }
 
         loop {
             tokio::select! {
@@ -154,36 +152,27 @@ impl BatteryBackend for UpowerBackend {
                                 return Ok(());
                             }
                         }
-                        // UPower left the bus, or the owner stream ended.
-                        Some(None) | None => break,
+                        // UPower left the bus. It is usually restarted or
+                        // bus-activated right away, so keep the subscription
+                        // and the last state, and wait for the new owner.
+                        Some(None) => {
+                            tracing::debug!("the UPower service left the bus");
+                        }
+                        // The bus connection ended.
+                        None => break,
                     }
                 }
             }
         }
 
         Err(BackendError::Unavailable(
-            "the UPower service left the bus".to_string(),
+            "the UPower signal stream ended".to_string(),
         ))
     }
 }
 
 fn dbus_error(error: zbus::Error) -> BackendError {
     BackendError::Unavailable(error.to_string())
-}
-
-async fn read_properties(
-    connection: &zbus::Connection,
-    path: &str,
-) -> Result<BatteryProperties, BackendError> {
-    let proxy = zbus::Proxy::new(connection, UPOWER_SERVICE, path, PROPERTIES_INTERFACE)
-        .await
-        .map_err(dbus_error)?;
-    let values: HashMap<String, OwnedVariant> = proxy
-        .call("GetAll", &(DEVICE_INTERFACE,))
-        .await
-        .map_err(dbus_error)?;
-
-    Ok(properties_from_map(&values))
 }
 
 fn properties_from_map(values: &HashMap<String, OwnedVariant>) -> BatteryProperties {

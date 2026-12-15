@@ -1,9 +1,11 @@
 //! The system stats service.
 //!
 //! Samples `/proc/stat` and `/proc/meminfo` on a fixed interval. The first CPU
-//! sample establishes the counter baseline and reports 0 percent, so the bar
-//! never shows a since-boot average. A failed read leaves the last value in
-//! place and logs once per failure streak.
+//! sample only establishes the counter baseline, so the CPU value stays `None`
+//! until a second sample gives a delta; that second sample is taken after a
+//! short delay instead of a full interval. The bar never shows a since-boot
+//! average or a made-up 0%. A failed read leaves the last value in place and
+//! logs once per failure streak. An update is sent only when a value changed.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -20,6 +22,9 @@ use std::convert::Infallible;
 
 /// The sampling interval used by the Vala widget.
 pub const DEFAULT_INTERVAL: Duration = Duration::from_millis(3000);
+
+/// The wait before the second CPU sample, which gives the first percentage.
+const BASELINE_INTERVAL: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone)]
 pub struct SystemStatsServiceConfig {
@@ -62,17 +67,18 @@ impl SystemStatsService {
         let mut sampler = Sampler::new(self.source);
 
         loop {
-            let (stats, fresh) = sampler.sample().await;
-
-            if fresh {
-                let stats = stats.unwrap_or_default();
-
+            if let Some(stats) = sampler.sample().await {
                 if events.send(SystemStatsEvent::Changed(stats)).await.is_err() {
                     return;
                 }
             }
 
-            if wait_or_closed(&commands, self.config.interval).await {
+            let wait = if sampler.awaits_cpu_delta() {
+                BASELINE_INTERVAL.min(self.config.interval)
+            } else {
+                self.config.interval
+            };
+            if wait_or_closed(&commands, wait).await {
                 return;
             }
         }
@@ -82,7 +88,7 @@ impl SystemStatsService {
 struct Sampler {
     source: StatsSourceRef,
     previous_cpu: Option<CpuTimes>,
-    stats: Option<SystemStats>,
+    stats: SystemStats,
     cpu_failed: bool,
     memory_failed: bool,
 }
@@ -92,23 +98,26 @@ impl Sampler {
         Self {
             source,
             previous_cpu: None,
-            stats: None,
+            stats: SystemStats::default(),
             cpu_failed: false,
             memory_failed: false,
         }
     }
 
-    /// Reads both sources. The flag is true when at least one read succeeded.
-    async fn sample(&mut self) -> (Option<SystemStats>, bool) {
-        let mut next = self.stats.unwrap_or_default();
-        let mut fresh = false;
+    /// True while the CPU has a baseline but no percentage yet.
+    fn awaits_cpu_delta(&self) -> bool {
+        self.previous_cpu.is_some() && self.stats.cpu_percent.is_none()
+    }
+
+    /// Reads both sources and returns the stats when a value changed.
+    async fn sample(&mut self) -> Option<SystemStats> {
+        let mut next = self.stats;
 
         match self.source.read_cpu().await {
             Ok(current) => {
                 self.cpu_failed = false;
-                fresh = true;
                 if let Some(percent) = cpu_percent(self.previous_cpu, current) {
-                    next.cpu_percent = percent;
+                    next.cpu_percent = Some(percent);
                 }
                 self.previous_cpu = Some(current);
             }
@@ -127,8 +136,7 @@ impl Sampler {
         match self.source.read_memory().await {
             Ok(info) => {
                 self.memory_failed = false;
-                fresh = true;
-                next.mem_percent = info.percent();
+                next.mem_percent = Some(info.percent());
             }
             Err(error) => {
                 if !self.memory_failed {
@@ -142,12 +150,11 @@ impl Sampler {
             }
         }
 
-        if fresh {
-            self.stats = Some(next);
-            (Some(next), true)
-        } else {
-            (self.stats, false)
+        if next == self.stats {
+            return None;
         }
+        self.stats = next;
+        Some(next)
     }
 }
 
@@ -305,7 +312,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn startup_emits_a_zero_cpu_snapshot() {
+    async fn startup_shows_memory_and_no_cpu_value_yet() {
         let source = Arc::new(FakeSource::new(vec![times(100, 40)], memory(1000, 250)));
         let (_commands, events) = start(service(source));
 
@@ -316,8 +323,8 @@ mod tests {
         assert_eq!(
             stats,
             SystemStats {
-                cpu_percent: 0,
-                mem_percent: 75,
+                cpu_percent: None,
+                mem_percent: Some(75),
             }
         );
     }
@@ -330,23 +337,54 @@ mod tests {
         ));
         let (_commands, events) = start(service(source));
 
-        assert_eq!(next_stats(&events).await.cpu_percent, 0);
+        assert_eq!(next_stats(&events).await.cpu_percent, None);
         let stats = next_stats(&events).await;
-        assert_eq!(stats.cpu_percent, 80);
-        assert_eq!(stats.mem_percent, 75);
+        assert_eq!(stats.cpu_percent, Some(80));
+        assert_eq!(stats.mem_percent, Some(75));
+    }
+
+    #[tokio::test]
+    async fn the_first_cpu_value_comes_before_a_full_interval() {
+        let source = Arc::new(FakeSource::new(
+            vec![times(100, 40), times(200, 60)],
+            memory(1000, 250),
+        ));
+        let (_commands, events) = start(service_at(source, Duration::from_secs(60)));
+
+        assert_eq!(next_stats(&events).await.cpu_percent, None);
+        assert_eq!(next_stats(&events).await.cpu_percent, Some(80));
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_sample_sends_nothing() {
+        let source = Arc::new(FakeSource::new(
+            vec![times(100, 40), times(200, 60), times(300, 80)],
+            memory(1000, 250),
+        ));
+        let (_commands, events) = start(service(source));
+
+        assert_eq!(next_stats(&events).await.cpu_percent, None);
+        assert_eq!(next_stats(&events).await.cpu_percent, Some(80));
+        expect_no_stats(&events, Duration::from_millis(60)).await;
     }
 
     #[tokio::test]
     async fn a_counter_reset_keeps_the_previous_percentage() {
         let source = Arc::new(FakeSource::new(
-            vec![times(100, 40), times(50, 20), times(150, 60)],
+            vec![
+                times(100, 40),
+                times(200, 60),
+                times(50, 20),
+                times(150, 60),
+            ],
             memory(1000, 250),
         ));
         let (_commands, events) = start(service(source));
 
-        assert_eq!(next_stats(&events).await.cpu_percent, 0);
-        assert_eq!(next_stats(&events).await.cpu_percent, 0);
-        assert_eq!(next_stats(&events).await.cpu_percent, 60);
+        assert_eq!(next_stats(&events).await.cpu_percent, None);
+        assert_eq!(next_stats(&events).await.cpu_percent, Some(80));
+        // The reset sample keeps 80 and sends nothing; the next one gives 60.
+        assert_eq!(next_stats(&events).await.cpu_percent, Some(60));
     }
 
     #[tokio::test]
@@ -358,8 +396,8 @@ mod tests {
         assert_eq!(
             first,
             SystemStats {
-                cpu_percent: 0,
-                mem_percent: 75,
+                cpu_percent: None,
+                mem_percent: Some(75),
             }
         );
 
@@ -372,8 +410,8 @@ mod tests {
         source.set_memory(Ok(memory(1000, 500))).await;
 
         let recovered = next_stats(&events).await;
-        assert_eq!(recovered.cpu_percent, 80);
-        assert_eq!(recovered.mem_percent, 50);
+        assert_eq!(recovered.cpu_percent, Some(80));
+        assert_eq!(recovered.mem_percent, Some(50));
     }
 
     #[tokio::test]
@@ -390,8 +428,8 @@ mod tests {
         assert_eq!(
             next_stats(&events).await,
             SystemStats {
-                cpu_percent: 0,
-                mem_percent: 75,
+                cpu_percent: None,
+                mem_percent: Some(75),
             }
         );
 

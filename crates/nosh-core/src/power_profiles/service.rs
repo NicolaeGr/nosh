@@ -1,8 +1,8 @@
 //! The power profiles service.
 //!
-//! Reads `power-profiles-daemon`, publishes a snapshot at startup, and
-//! re-reads the daemon on every property change. The daemon is optional: a
-//! missing service reports the feature as unavailable and retries with
+//! Subscribes to `power-profiles-daemon`, then reads and publishes a snapshot,
+//! and re-reads the daemon on every property change. The daemon is optional:
+//! a missing service reports the feature as unavailable and retries with
 //! backoff, so the rest of quick settings keeps working.
 
 use std::sync::Arc;
@@ -17,7 +17,7 @@ use crate::power_profiles::dbus::DbusPowerProfilesBackend;
 use crate::power_profiles::model::{next_profile, PowerProfilesModel};
 use crate::power_profiles::PowerProfileCommand;
 use crate::power_profiles::PowerProfilesEvent;
-use crate::service::{seed, wait_or_closed};
+use crate::service::{seed, stop_task, wait_or_closed};
 
 #[derive(Debug, Clone)]
 pub struct PowerProfilesServiceConfig {
@@ -86,93 +86,63 @@ impl PowerProfilesService {
                 continue;
             }
 
-            let initial = match self.backend.read().await {
-                Ok(model) => model,
-                Err(error) => {
-                    tracing::warn!(
-                        backend = self.backend.name(),
-                        %error,
-                        "the initial power profile read failed"
-                    );
-                    if report_unavailable(&events).await.is_err() {
-                        return;
-                    }
-                    let delay = backoff.next_delay();
-                    if wait_or_closed(&commands, delay).await {
-                        return;
-                    }
-                    continue;
-                }
-            };
-
-            let mut state = initial;
-            if emit_snapshot(&events, &state).await.is_err() {
-                return;
-            }
-
             let (watch_tx, watch_rx) = async_channel::bounded(8);
             let backend = Arc::clone(&self.backend);
             let mut watch = tokio::spawn(async move { backend.watch(watch_tx).await });
             let connected_at = Instant::now();
+            // `None` until the first snapshot after the watch is ready.
+            let mut state: Option<PowerProfilesModel> = None;
 
             loop {
                 tokio::select! {
+                    biased;
+
                     result = commands.recv() => {
                         let Ok(command) = result else {
-                            watch.abort();
+                            stop_task(&mut watch).await;
                             return;
                         };
-                        self.handle_command(command).await;
+                        self.handle_command(command, state.as_ref()).await;
                     }
                     event = watch_rx.recv() => {
-                        match event {
-                            Ok(PowerProfilesBackendEvent::Changed) => {
-                                match self.backend.read().await {
-                                    Ok(model) => {
-                                        if model != state {
-                                            state = model;
-                                            if events
-                                                .send(PowerProfilesEvent::Changed(
-                                                    state.clone(),
-                                                ))
-                                                .await
-                                                .is_err()
-                                            {
-                                                watch.abort();
-                                                return;
-                                            }
-                                        }
-                                    }
-                                    Err(error) => {
-                                        tracing::warn!(
-                                            backend = self.backend.name(),
-                                            %error,
-                                            "a power profile read after a change failed"
-                                        );
-                                        break;
-                                    }
-                                }
+                        let Ok(mut event) = event else {
+                            break;
+                        };
+                        // One read covers every change already queued. A
+                        // queued reconnect still makes it a fresh snapshot.
+                        while let Ok(queued) = watch_rx.try_recv() {
+                            if event == PowerProfilesBackendEvent::Changed {
+                                event = queued;
                             }
-                            Ok(PowerProfilesBackendEvent::Reconnected) => {
-                                match self.backend.read().await {
-                                    Ok(model) => {
-                                        state = model;
-                                        if emit_snapshot(&events, &state).await.is_err() {
-                                            watch.abort();
-                                            return;
-                                        }
-                                    }
-                                    Err(error) => {
-                                        tracing::warn!(
-                                            backend = self.backend.name(),
-                                            %error,
-                                            "a power profile read after a reconnect failed"
-                                        );
-                                        break;
-                                    }
-                                }
+                        }
+
+                        let model = match self.backend.read().await {
+                            Ok(model) => model,
+                            Err(error) => {
+                                tracing::warn!(
+                                    backend = self.backend.name(),
+                                    ?event,
+                                    %error,
+                                    "a power profile read failed"
+                                );
+                                break;
                             }
-                            Err(_) => break,
+                        };
+                        let update = match (&event, &state) {
+                            (PowerProfilesBackendEvent::Changed, Some(state)) if *state == model => {
+                                None
+                            }
+                            (PowerProfilesBackendEvent::Changed, Some(_)) => {
+                                Some(PowerProfilesEvent::Changed(model.clone()))
+                            }
+                            _ => Some(PowerProfilesEvent::Snapshot(model.clone())),
+                        };
+                        state = Some(model);
+                        if let Some(update) = update {
+                            if events.send(update).await.is_err() {
+                                stop_task(&mut watch).await;
+                                return;
+                            }
                         }
                     }
                     result = &mut watch => {
@@ -203,7 +173,7 @@ impl PowerProfilesService {
                 }
             }
 
-            watch.abort();
+            stop_task(&mut watch).await;
             if report_unavailable(&events).await.is_err() {
                 return;
             }
@@ -219,31 +189,29 @@ impl PowerProfilesService {
         }
     }
 
-    async fn handle_command(&self, command: PowerProfileCommand) {
+    /// Cycle steps from `state`, the model the UI was last sent.
+    async fn handle_command(
+        &self,
+        command: PowerProfileCommand,
+        state: Option<&PowerProfilesModel>,
+    ) {
         let profile = match command {
-            PowerProfileCommand::Set(profile) => Some(profile),
-            PowerProfileCommand::Cycle => match self.backend.read().await {
-                Ok(model) => {
-                    let next = next_profile(&model.active, &model.profiles);
-                    if next.is_none() {
-                        tracing::debug!("the daemon exposes no power profiles to cycle");
-                    }
-                    next
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        backend = self.backend.name(),
-                        %error,
-                        "reading the power profile for a cycle failed"
-                    );
+            PowerProfileCommand::Set(profile) => profile,
+            PowerProfileCommand::Cycle => {
+                let Some(state) = state else {
+                    tracing::debug!("dropping a power profile cycle before the first read");
                     return;
+                };
+                match next_profile(&state.active, &state.profiles) {
+                    Some(profile) => profile,
+                    None => {
+                        tracing::debug!("the daemon exposes no power profiles to cycle");
+                        return;
+                    }
                 }
-            },
+            }
         };
 
-        let Some(profile) = profile else {
-            return;
-        };
         if let Err(error) = self.backend.set(&profile).await {
             tracing::warn!(
                 backend = self.backend.name(),
@@ -253,16 +221,6 @@ impl PowerProfilesService {
             );
         }
     }
-}
-
-async fn emit_snapshot(
-    events: &Emitter<PowerProfilesEvent>,
-    model: &PowerProfilesModel,
-) -> Result<(), ()> {
-    events
-        .send(PowerProfilesEvent::Snapshot(model.clone()))
-        .await
-        .map_err(|_| ())
 }
 
 async fn report_unavailable(events: &Emitter<PowerProfilesEvent>) -> Result<(), ()> {
@@ -360,7 +318,8 @@ mod tests {
             &self,
             events: Sender<PowerProfilesBackendEvent>,
         ) -> Result<(), BackendError> {
-            *self.events.lock().await = Some(events);
+            *self.events.lock().await = Some(events.clone());
+            let _ = events.send(PowerProfilesBackendEvent::Ready).await;
             let _ = self.watch_ready.send(()).await;
             if self.hold_watch {
                 std::future::pending::<()>().await;
@@ -497,5 +456,34 @@ mod tests {
         assert!(backend.probes.load(Ordering::SeqCst) > 1);
 
         drop(commands);
+    }
+
+    #[tokio::test]
+    async fn a_cycle_steps_from_the_state_the_ui_was_sent() {
+        let backend = FakeBackend::new(model(PowerProfile::PowerSaver)).arc();
+        let (commands, events) = start(service(Arc::clone(&backend)));
+
+        let _ = next_power_event(&events).await;
+        backend.wait_until_watching().await;
+
+        // A change the daemon has not announced yet does not move the cycle.
+        backend.set_model(model(PowerProfile::Performance)).await;
+        commands.send(PowerProfileCommand::Cycle).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        assert_eq!(backend.sets().await, vec![PowerProfile::Balanced]);
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_read_sends_nothing() {
+        let backend = FakeBackend::new(model(PowerProfile::Balanced)).arc();
+        let (_commands, events) = start(service(Arc::clone(&backend)));
+
+        let _ = next_power_event(&events).await;
+        backend.wait_until_watching().await;
+        backend.push(PowerProfilesBackendEvent::Changed).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        assert!(events.try_recv().is_err(), "an unchanged model was sent");
     }
 }

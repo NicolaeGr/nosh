@@ -1,8 +1,10 @@
 //! The battery service.
 //!
-//! Reads the UPower display device, publishes a snapshot at startup, and
-//! re-reads the device on every property change. A missing UPower or a lost
-//! connection reports the service as unavailable and retries with backoff.
+//! Subscribes to the UPower display device, then reads and publishes a
+//! snapshot, and re-reads the device on every property change. Subscribing
+//! first means a change between the read and the subscription cannot be lost.
+//! A missing UPower or a lost connection reports the service as unavailable
+//! once and retries with backoff.
 
 use std::time::{Duration, Instant};
 
@@ -16,7 +18,7 @@ use crate::battery::model::BatteryModel;
 use crate::battery::upower::UpowerBackend;
 use crate::battery::BatteryEvent;
 use crate::event::Emitter;
-use crate::service::{seed, wait_or_closed};
+use crate::service::{seed, stop_task, wait_or_closed};
 use std::convert::Infallible;
 
 #[derive(Debug, Clone)]
@@ -46,9 +48,9 @@ impl BatteryService {
     }
 
     pub fn from_env_with(config: BatteryServiceConfig) -> Self {
-        let candidates = vec![BatteryCandidate::new("upower", || {
-            Ok(std::sync::Arc::new(UpowerBackend::new()) as BatteryBackendRef)
-        })];
+        // One backend for every retry, so its bus connection is reused.
+        let upower: BatteryBackendRef = std::sync::Arc::new(UpowerBackend::new());
+        let candidates = vec![BatteryCandidate::new("upower", move || Ok(upower.clone()))];
         Self::with_candidates(candidates, config)
     }
 
@@ -67,9 +69,10 @@ impl BatteryService {
     ) {
         let events = events.into();
         let mut backoff = Backoff::new(self.config.retry, seed());
+        let mut reporter = Reporter::new(events);
 
         loop {
-            if commands.is_closed() || events.is_closed() {
+            if commands.is_closed() || reporter.events.is_closed() {
                 return;
             }
 
@@ -77,7 +80,7 @@ impl BatteryService {
                 Ok(resolved) => resolved,
                 Err(error) => {
                     tracing::debug!(%error, "no battery backend is available");
-                    if report_unavailable(&events).await.is_err() {
+                    if reporter.unavailable().await.is_err() {
                         return;
                     }
                     let delay = backoff.next_delay();
@@ -87,30 +90,6 @@ impl BatteryService {
                     continue;
                 }
             };
-
-            let initial = match resolved.backend.read().await {
-                Ok(properties) => properties.model(),
-                Err(error) => {
-                    tracing::warn!(
-                        backend = resolved.name,
-                        %error,
-                        "the initial battery read failed"
-                    );
-                    if report_unavailable(&events).await.is_err() {
-                        return;
-                    }
-                    let delay = backoff.next_delay();
-                    if wait_or_closed(&commands, delay).await {
-                        return;
-                    }
-                    continue;
-                }
-            };
-
-            let mut state = initial;
-            if emit_snapshot(&events, &state).await.is_err() {
-                return;
-            }
 
             let (watch_tx, watch_rx) = async_channel::bounded(8);
             let backend = resolved.backend.clone();
@@ -119,62 +98,49 @@ impl BatteryService {
 
             loop {
                 tokio::select! {
+                    biased;
+
                     result = commands.recv() => {
                         // The battery accepts no commands. A closed channel
                         // means the core is shutting down.
                         if result.is_err() {
-                            watch.abort();
+                            stop_task(&mut watch).await;
                             return;
                         }
                     }
                     event = watch_rx.recv() => {
-                        match event {
-                            Ok(BatteryBackendEvent::Changed) => {
-                                match resolved.backend.read().await {
-                                    Ok(properties) => {
-                                        let model = properties.model();
-                                        if model != state {
-                                            state = model;
-                                            if events
-                                                .send(BatteryEvent::Changed(state.clone()))
-                                                .await
-                                                .is_err()
-                                            {
-                                                watch.abort();
-                                                return;
-                                            }
-                                        }
-                                    }
-                                    Err(error) => {
-                                        tracing::warn!(
-                                            backend = resolved.name,
-                                            %error,
-                                            "a battery read after a change failed"
-                                        );
-                                        break;
-                                    }
-                                }
+                        let Ok(mut event) = event else {
+                            break;
+                        };
+                        // One read covers every change already queued. A
+                        // queued reconnect still makes it a fresh snapshot.
+                        while let Ok(queued) = watch_rx.try_recv() {
+                            if event == BatteryBackendEvent::Changed {
+                                event = queued;
                             }
-                            Ok(BatteryBackendEvent::Reconnected) => {
-                                match resolved.backend.read().await {
-                                    Ok(properties) => {
-                                        state = properties.model();
-                                        if emit_snapshot(&events, &state).await.is_err() {
-                                            watch.abort();
-                                            return;
-                                        }
-                                    }
-                                    Err(error) => {
-                                        tracing::warn!(
-                                            backend = resolved.name,
-                                            %error,
-                                            "a battery read after a reconnect failed"
-                                        );
-                                        break;
-                                    }
-                                }
+                        }
+
+                        let properties = match resolved.backend.read().await {
+                            Ok(properties) => properties,
+                            Err(error) => {
+                                tracing::warn!(
+                                    backend = resolved.name,
+                                    ?event,
+                                    %error,
+                                    "a battery read failed"
+                                );
+                                break;
                             }
-                            Err(_) => break,
+                        };
+                        let sent = match event {
+                            BatteryBackendEvent::Changed => reporter.changed(properties.model()).await,
+                            BatteryBackendEvent::Ready | BatteryBackendEvent::Reconnected => {
+                                reporter.snapshot(properties.model()).await
+                            }
+                        };
+                        if sent.is_err() {
+                            stop_task(&mut watch).await;
+                            return;
                         }
                     }
                     result = &mut watch => {
@@ -194,8 +160,8 @@ impl BatteryService {
                 }
             }
 
-            watch.abort();
-            if report_unavailable(&events).await.is_err() {
+            stop_task(&mut watch).await;
+            if reporter.unavailable().await.is_err() {
                 return;
             }
 
@@ -211,15 +177,54 @@ impl BatteryService {
     }
 }
 
-async fn emit_snapshot(events: &Emitter<BatteryEvent>, model: &BatteryModel) -> Result<(), ()> {
-    events
-        .send(BatteryEvent::Snapshot(model.clone()))
-        .await
-        .map_err(|_| ())
+/// Sends battery events and remembers what the UI was last told, so a change
+/// that changes nothing and a repeated unavailable are not sent.
+struct Reporter {
+    events: Emitter<BatteryEvent>,
+    /// The last model sent, or `None` when the last event was unavailable or
+    /// nothing was sent yet.
+    state: Option<BatteryModel>,
+    unavailable: bool,
 }
 
-async fn report_unavailable(events: &Emitter<BatteryEvent>) -> Result<(), ()> {
-    events.send(BatteryEvent::Unavailable).await.map_err(|_| ())
+impl Reporter {
+    fn new(events: Emitter<BatteryEvent>) -> Self {
+        Self {
+            events,
+            state: None,
+            unavailable: false,
+        }
+    }
+
+    async fn snapshot(&mut self, model: BatteryModel) -> Result<(), ()> {
+        self.unavailable = false;
+        self.state = Some(model.clone());
+        self.send(BatteryEvent::Snapshot(model)).await
+    }
+
+    async fn changed(&mut self, model: BatteryModel) -> Result<(), ()> {
+        match &self.state {
+            None => self.snapshot(model).await,
+            Some(state) if *state == model => Ok(()),
+            Some(_) => {
+                self.state = Some(model.clone());
+                self.send(BatteryEvent::Changed(model)).await
+            }
+        }
+    }
+
+    async fn unavailable(&mut self) -> Result<(), ()> {
+        self.state = None;
+        if self.unavailable {
+            return Ok(());
+        }
+        self.unavailable = true;
+        self.send(BatteryEvent::Unavailable).await
+    }
+
+    async fn send(&self, event: BatteryEvent) -> Result<(), ()> {
+        self.events.send(event).await.map_err(|_| ())
+    }
 }
 
 #[cfg(test)]
@@ -310,7 +315,8 @@ mod tests {
 
         async fn watch(&self, events: Sender<BatteryBackendEvent>) -> Result<(), BackendError> {
             self.watches.fetch_add(1, Ordering::SeqCst);
-            *self.events.lock().await = Some(events);
+            *self.events.lock().await = Some(events.clone());
+            let _ = events.send(BatteryBackendEvent::Ready).await;
             let _ = self.watch_ready.send(()).await;
             if self.hold_watch {
                 std::future::pending::<()>().await;
@@ -473,5 +479,43 @@ mod tests {
         };
         assert_eq!(model.percentage, 0.4);
         assert!(backend.watches.load(Ordering::SeqCst) >= 2);
+    }
+
+    #[tokio::test]
+    async fn a_missing_battery_reports_unavailable_once() {
+        let mut fake = FakeBatteryBackend::new(laptop(50.0));
+        fake.probe_result = Err(BackendError::Unavailable("no UPower".to_string()));
+        let backend = fake.arc();
+        let (_commands, events) = start(service(backend.clone()));
+
+        assert!(matches!(
+            next_battery_event(&events).await,
+            BatteryEvent::Unavailable
+        ));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(backend.probes.load(Ordering::SeqCst) > 2);
+        assert!(events.try_recv().is_err(), "unavailable was sent again");
+    }
+
+    #[tokio::test]
+    async fn queued_changes_are_read_once() {
+        let backend = FakeBatteryBackend::new(laptop(54.5)).arc();
+        let (_commands, events) = start(service(backend.clone()));
+
+        let _ = next_battery_event(&events).await;
+        backend.wait_until_watching().await;
+
+        backend.set_percentage(61.0).await;
+        backend.push_changed().await;
+        backend.push_changed().await;
+        backend.push_changed().await;
+
+        let model = match next_battery_event(&events).await {
+            BatteryEvent::Changed(model) => model,
+            other => panic!("expected a changed event, got {other:?}"),
+        };
+        assert_eq!(model.percentage, 0.61);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(events.try_recv().is_err(), "an unchanged model was sent");
     }
 }

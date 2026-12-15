@@ -1,4 +1,4 @@
-//! Power profiles from `power-profiles-daemon`.
+//! Power profiles from `power-profiles-daemon` or tuned-ppd.
 //!
 //! The daemon is a soft dependency. When it is missing the service reports
 //! itself as unavailable and the quick settings control hides.
@@ -10,7 +10,8 @@ pub mod service;
 
 pub use backend::{PowerProfilesBackend, PowerProfilesBackendEvent, PowerProfilesBackendRef};
 pub use dbus::{
-    DbusPowerProfilesBackend, POWER_PROFILES_INTERFACE, POWER_PROFILES_PATH,
+    DbusPowerProfilesBackend, LEGACY_POWER_PROFILES_INTERFACE, LEGACY_POWER_PROFILES_PATH,
+    LEGACY_POWER_PROFILES_SERVICE, POWER_PROFILES_INTERFACE, POWER_PROFILES_PATH,
     POWER_PROFILES_SERVICE, PROPERTIES_INTERFACE,
 };
 pub use model::PowerProfileCommand;

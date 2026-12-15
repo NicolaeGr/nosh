@@ -16,18 +16,21 @@ pub const MEMINFO_PATH: &str = "/proc/meminfo";
 
 /// Reads the two proc files the stats service needs.
 pub struct ProcStatsSource {
-    root: PathBuf,
+    stat_path: PathBuf,
+    meminfo_path: PathBuf,
 }
 
 impl ProcStatsSource {
     pub fn new() -> Self {
-        Self {
-            root: PathBuf::from("/proc"),
-        }
+        Self::with_root("/proc")
     }
 
     pub fn with_root(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        let root = root.into();
+        Self {
+            stat_path: root.join("stat"),
+            meminfo_path: root.join("meminfo"),
+        }
     }
 }
 
@@ -44,8 +47,8 @@ impl StatsSource for ProcStatsSource {
     }
 
     async fn read_cpu(&self) -> Result<CpuTimes, StatsError> {
-        let path = self.root.join("stat");
-        let text = read_text(&path).await?;
+        let path = &self.stat_path;
+        let text = read_text(path).await?;
         parse_cpu_stat(&text).map_err(|message| StatsError::Parse {
             path: path.display().to_string(),
             message,
@@ -53,8 +56,8 @@ impl StatsSource for ProcStatsSource {
     }
 
     async fn read_memory(&self) -> Result<MemoryInfo, StatsError> {
-        let path = self.root.join("meminfo");
-        let text = read_text(&path).await?;
+        let path = &self.meminfo_path;
+        let text = read_text(path).await?;
         parse_meminfo(&text).map_err(|message| StatsError::Parse {
             path: path.display().to_string(),
             message,
@@ -74,33 +77,35 @@ async fn read_text(path: &Path) -> Result<String, StatsError> {
 /// Parses the aggregate `cpu` line.
 ///
 /// The fields after `cpu` are `user nice system idle iowait irq softirq steal
-/// guest guest_nice`. The total is the sum of every field and the idle share is
-/// `idle + iowait`, as the feature spec requires.
+/// guest guest_nice`. The kernel already counts guest time in `user` and
+/// `nice`, so the total is the sum of the first eight fields only. The idle
+/// share is `idle + iowait`.
 pub fn parse_cpu_stat(text: &str) -> Result<CpuTimes, String> {
     let line = text
         .lines()
         .find(|line| line.split_whitespace().next() == Some("cpu"))
         .ok_or_else(|| "the aggregate cpu line is missing".to_string())?;
 
-    let fields = line
-        .split_whitespace()
-        .skip(1)
-        .map(|field| {
-            field
-                .parse::<u64>()
-                .map_err(|_| format!("invalid cpu counter {field:?}"))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut counters = [0u64; 8];
+    let mut count = 0;
+    for (index, field) in line.split_whitespace().skip(1).enumerate() {
+        let value = field
+            .parse::<u64>()
+            .map_err(|_| format!("invalid cpu counter {field:?}"))?;
+        if let Some(slot) = counters.get_mut(index) {
+            *slot = value;
+            count += 1;
+        }
+    }
 
-    if fields.len() < 4 {
+    if count < 4 {
         return Err(format!(
-            "the cpu line has {} counters, at least 4 are required",
-            fields.len()
+            "the cpu line has {count} counters, at least 4 are required"
         ));
     }
 
-    let total = fields.iter().copied().fold(0u64, u64::saturating_add);
-    let idle = fields[3].saturating_add(fields.get(4).copied().unwrap_or(0));
+    let total = counters.iter().copied().fold(0u64, u64::saturating_add);
+    let idle = counters[3].saturating_add(counters[4]);
 
     Ok(CpuTimes { total, idle })
 }
@@ -167,6 +172,19 @@ cpu0 5 2 1 35 3 0 1 1 0 0
             Ok(CpuTimes {
                 total: 100,
                 idle: 76,
+            })
+        );
+    }
+
+    #[test]
+    fn guest_time_is_not_counted_twice() {
+        // guest and guest_nice are already part of user and nice.
+        let text = "cpu  60 15 3 10 2 1 1 8 50 10\n";
+        assert_eq!(
+            parse_cpu_stat(text),
+            Ok(CpuTimes {
+                total: 100,
+                idle: 12,
             })
         );
     }

@@ -8,16 +8,17 @@
 //!
 //! The surface has no buffer. It exists only as the target of the inhibitor.
 
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::thread;
 
 use async_channel::{Receiver, Sender};
+use wayland_client::backend::WaylandError;
 use wayland_client::globals::{registry_queue_init, GlobalList, GlobalListContents};
 use wayland_client::protocol::{wl_compositor, wl_registry, wl_surface};
-use wayland_client::{Connection, Dispatch, QueueHandle};
+use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle};
 use wayland_protocols::wp::idle_inhibit::zv1::client::{
     zwp_idle_inhibit_manager_v1::{self, ZwpIdleInhibitManagerV1},
     zwp_idle_inhibitor_v1::{self, ZwpIdleInhibitorV1},
@@ -53,6 +54,14 @@ impl IdleInhibitBackend for WaylandBackend {
         let (wake_reader, wake_writer) = UnixStream::pair().map_err(|error| {
             BackendError::Unavailable(format!("cannot create the inhibitor wake pipe: {error}"))
         })?;
+        // A blocking end could stall the service on a full pipe, or the worker
+        // while it drains an empty one.
+        wake_writer
+            .set_nonblocking(true)
+            .and_then(|()| wake_reader.set_nonblocking(true))
+            .map_err(|error| {
+                BackendError::Unavailable(format!("cannot set up the inhibitor wake pipe: {error}"))
+            })?;
 
         let (commands, command_receiver) = async_channel::unbounded();
         let (event_sender, events) = async_channel::unbounded();
@@ -139,9 +148,7 @@ fn run(
 
     let mut available = state.available();
     let mut active = initial_active && available;
-    state
-        .apply(active, &queue_handle, &connection)
-        .map_err(|error| error.to_string())?;
+    state.apply(active, &queue_handle);
 
     if events
         .try_send(InhibitBackendEvent::Connected { available, active })
@@ -161,9 +168,7 @@ fn run(
                 continue;
             }
             active = requested;
-            state
-                .apply(active, &queue_handle, &connection)
-                .map_err(|error| error.to_string())?;
+            state.apply(active, &queue_handle);
             if events
                 .try_send(InhibitBackendEvent::ActiveChanged(active))
                 .is_err()
@@ -178,8 +183,7 @@ fn run(
         if let Some(guard) = connection.prepare_read() {
             match guard.read() {
                 Ok(_) => {}
-                Err(wayland_client::backend::WaylandError::Io(error))
-                    if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(WaylandError::Io(error)) if error.kind() == ErrorKind::WouldBlock => {}
                 Err(error) => return Err(format!("the Wayland connection failed: {error}")),
             }
         }
@@ -189,18 +193,13 @@ fn run(
 
         if state.globals_changed {
             state.sync(&globals, &queue_handle);
-            connection
-                .flush()
-                .map_err(|error| format!("the Wayland connection failed: {error}"))?;
         }
 
         let now_available = state.available();
         if now_available != available {
             if !now_available && active {
                 active = false;
-                state
-                    .apply(false, &queue_handle, &connection)
-                    .map_err(|error| error.to_string())?;
+                state.apply(false, &queue_handle);
                 if events
                     .try_send(InhibitBackendEvent::ActiveChanged(false))
                     .is_err()
@@ -217,10 +216,17 @@ fn run(
             }
         }
 
+        // A full socket leaves requests queued. Wait for room to write them
+        // instead of treating it as a lost connection.
+        let wayland_events = if flush(&connection)? {
+            libc::POLLIN
+        } else {
+            libc::POLLIN | libc::POLLOUT
+        };
         let mut fds = [
             libc::pollfd {
                 fd: wayland_fd,
-                events: libc::POLLIN,
+                events: wayland_events,
                 revents: 0,
             },
             libc::pollfd {
@@ -232,18 +238,48 @@ fn run(
         let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
         if ready < 0 {
             let error = std::io::Error::last_os_error();
-            if error.kind() == std::io::ErrorKind::Interrupted {
+            if error.kind() == ErrorKind::Interrupted {
                 continue;
             }
             return Err(format!("polling the Wayland connection failed: {error}"));
         }
         if fds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
-            return Err("the compositor closed the Wayland connection".to_string());
+            return Err(hangup_reason(&connection, &mut queue, &mut state));
         }
         if fds[1].revents & libc::POLLIN != 0 {
-            let _ = wake_reader.read(&mut buffer);
+            while matches!(wake_reader.read(&mut buffer), Ok(read) if read > 0) {}
         }
     }
+}
+
+/// Writes queued requests. Returns false when the socket is full and some of
+/// them are still waiting.
+fn flush(connection: &Connection) -> Result<bool, String> {
+    match connection.flush() {
+        Ok(()) => Ok(true),
+        Err(WaylandError::Io(error)) if error.kind() == ErrorKind::WouldBlock => Ok(false),
+        Err(error) => Err(format!("the Wayland connection failed: {error}")),
+    }
+}
+
+/// Explains a hung-up connection. The compositor sends a protocol error just
+/// before it closes the socket, so one last read usually tells why.
+fn hangup_reason(
+    connection: &Connection,
+    queue: &mut EventQueue<WaylandState>,
+    state: &mut WaylandState,
+) -> String {
+    if let Some(guard) = connection.prepare_read() {
+        match guard.read() {
+            Ok(_) => {}
+            Err(WaylandError::Io(error)) if error.kind() == ErrorKind::WouldBlock => {}
+            Err(error) => return format!("the Wayland connection failed: {error}"),
+        }
+    }
+    if let Err(error) = queue.dispatch_pending(state) {
+        return format!("Wayland event dispatch failed: {error}");
+    }
+    "the compositor closed the Wayland connection".to_string()
 }
 
 /// Protocol objects owned by the inhibitor connection.
@@ -257,15 +293,27 @@ struct WaylandState {
 }
 
 impl WaylandState {
-    /// Binds the globals that are present and lets go of those that are gone.
+    /// Binds the globals that are present and destroys the objects of those that
+    /// are gone. Dropping a proxy sends nothing to the compositor, so without
+    /// the destroy requests the inhibitor would stay in force. The event loop
+    /// flushes the requests before it sleeps.
     fn sync(&mut self, globals: &GlobalList, queue_handle: &QueueHandle<Self>) {
         self.globals_changed = false;
         let has_compositor = has_global(globals, COMPOSITOR);
         let has_manager = has_global(globals, IDLE_INHIBIT_MANAGER);
 
+        // The inhibitor goes first: it refers to the surface.
+        if !has_compositor || !has_manager {
+            if let Some(inhibitor) = self.inhibitor.take() {
+                inhibitor.destroy();
+            }
+        }
+
         if !has_compositor {
-            self.inhibitor = None;
-            self.surface = None;
+            if let Some(surface) = self.surface.take() {
+                surface.destroy();
+            }
+            // Version 1 of wl_compositor has no destroy request.
             self.compositor = None;
         } else if self.compositor.is_none() {
             self.compositor = globals.bind(queue_handle, 1..=1, ()).ok();
@@ -280,8 +328,9 @@ impl WaylandState {
         }
 
         if !has_manager {
-            self.inhibitor = None;
-            self.manager = None;
+            if let Some(manager) = self.manager.take() {
+                manager.destroy();
+            }
         } else if self.manager.is_none() {
             self.manager = globals.bind(queue_handle, 1..=1, ()).ok();
         }
@@ -291,14 +340,10 @@ impl WaylandState {
         self.manager.is_some() && self.surface.is_some()
     }
 
-    /// Creates or destroys the inhibitor and flushes the request. No roundtrip
-    /// is needed: the compositor applies the request when it reads the socket.
-    fn apply(
-        &mut self,
-        active: bool,
-        queue_handle: &QueueHandle<Self>,
-        connection: &Connection,
-    ) -> Result<(), wayland_client::backend::WaylandError> {
+    /// Creates or destroys the inhibitor. The event loop flushes the request
+    /// before it sleeps. No roundtrip is needed: the compositor applies the
+    /// request when it reads the socket.
+    fn apply(&mut self, active: bool, queue_handle: &QueueHandle<Self>) {
         let mut changed = false;
         if active {
             if self.inhibitor.is_none() {
@@ -317,7 +362,6 @@ impl WaylandState {
                 surface.commit();
             }
         }
-        connection.flush()
     }
 }
 

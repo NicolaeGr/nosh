@@ -30,7 +30,7 @@ pub enum IdleInhibitCommand {
 pub enum IdleInhibitEvent {
     /// Fresh state after startup, a reconnect, or the protocol appearing.
     Snapshot { available: bool, active: bool },
-    /// The compositor accepted a new inhibitor state.
+    /// The inhibitor was created or destroyed.
     Changed { active: bool },
     /// The protocol is missing or the connection is down. The state is inactive.
     Unavailable,

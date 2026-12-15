@@ -1,9 +1,16 @@
 //! The idle inhibitor service.
 //!
 //! The service owns the desired active state. It connects a backend, forwards
-//! user commands, publishes the state the compositor accepted, and reconnects
-//! with the desired state after the connection is lost. The state is not
-//! persisted: a process restart starts inactive.
+//! user commands, publishes the state the backend applied, and reconnects after
+//! the connection is lost. The state is not persisted: a process restart starts
+//! inactive.
+//!
+//! Only commands change the desired state. It survives losing the inhibitor,
+//! whether the connection dropped or the protocol disappeared on a live
+//! connection, and is applied again once the inhibitor is available. A command
+//! that arrives while the inhibitor is unavailable is rejected and clears the
+//! desired state, so the inhibitor does not come back on after the user tried
+//! to change it.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -83,7 +90,7 @@ impl IdleInhibitService {
                         return;
                     }
                     let delay = backoff.next_delay();
-                    if wait_or_closed(&commands, &events, delay).await {
+                    if wait_or_closed(&commands, &events, delay, &mut desired_active).await {
                         return;
                     }
                     continue;
@@ -101,9 +108,11 @@ impl IdleInhibitService {
                         let Ok(command) = result else {
                             return;
                         };
+                        // Toggle flips the desired state, so two quick toggles
+                        // cancel out even before the first one is applied.
                         let requested = match command {
                             IdleInhibitCommand::Set(value) => value,
-                            IdleInhibitCommand::Toggle => !active,
+                            IdleInhibitCommand::Toggle => !desired_active,
                         };
 
                         if !available {
@@ -133,7 +142,6 @@ impl IdleInhibitService {
                             }) => {
                                 available = connected_available;
                                 active = connected_active;
-                                desired_active = connected_active;
                                 if available {
                                     if emit_available(&events, active).await.is_err() {
                                         return;
@@ -147,18 +155,22 @@ impl IdleInhibitService {
                                 if emit_available(&events, active).await.is_err() {
                                     return;
                                 }
+                                if desired_active != active {
+                                    if let Err(error) = session.set_active(desired_active) {
+                                        tracing::warn!(%error, "cannot restore the idle inhibitor");
+                                        break;
+                                    }
+                                }
                             }
                             Ok(InhibitBackendEvent::Availability(false)) => {
                                 available = false;
                                 active = false;
-                                desired_active = false;
                                 if report_unavailable(&events).await.is_err() {
                                     return;
                                 }
                             }
                             Ok(InhibitBackendEvent::ActiveChanged(value)) => {
                                 active = value;
-                                desired_active = value;
                                 if events
                                     .send(IdleInhibitEvent::Changed {
                                         active,
@@ -189,7 +201,7 @@ impl IdleInhibitService {
             }
             let delay = backoff.next_delay();
             tracing::debug!(?delay, "reconnecting the idle inhibitor");
-            if wait_or_closed(&commands, &events, delay).await {
+            if wait_or_closed(&commands, &events, delay, &mut desired_active).await {
                 return;
             }
         }
@@ -213,11 +225,13 @@ async fn report_unavailable(events: &Emitter<IdleInhibitEvent>) -> Result<(), ()
         .map_err(|_| ())
 }
 
-/// Drops commands while disconnected and reports the inhibitor as unavailable.
+/// Rejects commands while disconnected: each one clears the desired state and
+/// reports the inhibitor as unavailable.
 async fn wait_or_closed(
     commands: &Receiver<IdleInhibitCommand>,
     events: &Emitter<IdleInhibitEvent>,
     duration: Duration,
+    desired_active: &mut bool,
 ) -> bool {
     let deadline = tokio::time::Instant::now() + duration;
     loop {
@@ -227,6 +241,7 @@ async fn wait_or_closed(
                 match result {
                     Err(_) => return true,
                     Ok(_) => {
+                        *desired_active = false;
                         tracing::warn!("the idle inhibitor is unavailable");
                         if events
                             .send(IdleInhibitEvent::Unavailable)
@@ -253,21 +268,38 @@ mod tests {
     use crate::idle_inhibit::backend::{InhibitBackendEvent, InhibitSession};
     use async_channel::Sender;
 
+    /// Mirrors the Wayland worker: a request is limited by the protocol's
+    /// availability, and only a real change is reported as `ActiveChanged`.
     #[derive(Clone)]
     struct FakeSession {
         events: Receiver<InhibitBackendEvent>,
         sender: Sender<InhibitBackendEvent>,
         applied: Arc<Mutex<Vec<bool>>>,
+        available: Arc<AtomicBool>,
+        active: Arc<AtomicBool>,
+        fail: Arc<AtomicBool>,
     }
 
     impl FakeSession {
-        fn new() -> Self {
+        fn new(available: bool, active: bool) -> Self {
             let (sender, events) = async_channel::unbounded();
             Self {
                 events,
                 sender,
                 applied: Arc::new(Mutex::new(Vec::new())),
+                available: Arc::new(AtomicBool::new(available)),
+                active: Arc::new(AtomicBool::new(active)),
+                fail: Arc::new(AtomicBool::new(false)),
             }
+        }
+
+        /// The protocol appears or disappears, as the worker reports it.
+        fn set_available(&self, available: bool) {
+            self.available.store(available, Ordering::SeqCst);
+            if !available && self.active.swap(false, Ordering::SeqCst) {
+                self.push(InhibitBackendEvent::ActiveChanged(false));
+            }
+            self.push(InhibitBackendEvent::Availability(available));
         }
 
         fn push(&self, event: InhibitBackendEvent) {
@@ -281,10 +313,14 @@ mod tests {
 
     impl InhibitSession for FakeSession {
         fn set_active(&self, active: bool) -> Result<(), BackendError> {
+            if self.fail.load(Ordering::SeqCst) {
+                return Err(BackendError::Unavailable("connection closed".to_string()));
+            }
             self.applied.lock().unwrap().push(active);
-            let _ = self
-                .sender
-                .try_send(InhibitBackendEvent::ActiveChanged(active));
+            let active = active && self.available.load(Ordering::SeqCst);
+            if self.active.swap(active, Ordering::SeqCst) != active {
+                self.push(InhibitBackendEvent::ActiveChanged(active));
+            }
             Ok(())
         }
 
@@ -343,11 +379,9 @@ mod tests {
 
             self.initial.lock().unwrap().push(initial_active);
             let available = self.available.load(Ordering::SeqCst);
-            let session = FakeSession::new();
-            session.push(InhibitBackendEvent::Connected {
-                available,
-                active: initial_active && available,
-            });
+            let active = initial_active && available;
+            let session = FakeSession::new(available, active);
+            session.push(InhibitBackendEvent::Connected { available, active });
             self.sessions.lock().unwrap().push(session.clone());
             Ok(Box::new(session))
         }
@@ -498,9 +532,7 @@ mod tests {
             IdleInhibitEvent::Unavailable
         );
 
-        backend
-            .last_session()
-            .push(InhibitBackendEvent::Availability(true));
+        backend.last_session().set_available(true);
         assert_eq!(
             next_idle_event(&events).await,
             IdleInhibitEvent::Snapshot {
@@ -529,5 +561,113 @@ mod tests {
 
         wait_for_connects(&backend, 2).await;
         consume_startup(&events, true).await;
+    }
+
+    #[tokio::test]
+    async fn two_quick_toggles_cancel_out() {
+        let backend = Arc::new(FakeBackend::new(true));
+        let (commands, events) = start(backend.clone());
+        consume_startup(&events, true).await;
+
+        commands.send(IdleInhibitCommand::Toggle).await.unwrap();
+        commands.send(IdleInhibitCommand::Toggle).await.unwrap();
+        assert_eq!(
+            next_idle_event(&events).await,
+            IdleInhibitEvent::Changed { active: true }
+        );
+        assert_eq!(
+            next_idle_event(&events).await,
+            IdleInhibitEvent::Changed { active: false }
+        );
+        assert_eq!(backend.last_session().applied(), vec![true, false]);
+    }
+
+    /// Starts a service, turns the inhibitor on, then takes the protocol away.
+    async fn start_active_then_lose_the_protocol(
+        backend: &Arc<FakeBackend>,
+    ) -> (Sender<IdleInhibitCommand>, Receiver<Event>) {
+        let (commands, events) = start(backend.clone());
+        consume_startup(&events, true).await;
+        commands.send(IdleInhibitCommand::Set(true)).await.unwrap();
+        assert_eq!(
+            next_idle_event(&events).await,
+            IdleInhibitEvent::Changed { active: true }
+        );
+
+        backend.last_session().set_available(false);
+        assert_eq!(
+            next_idle_event(&events).await,
+            IdleInhibitEvent::Changed { active: false }
+        );
+        assert_eq!(
+            next_idle_event(&events).await,
+            IdleInhibitEvent::Unavailable
+        );
+        (commands, events)
+    }
+
+    #[tokio::test]
+    async fn a_protocol_that_returns_restores_the_active_state() {
+        let backend = Arc::new(FakeBackend::new(true));
+        let (_commands, events) = start_active_then_lose_the_protocol(&backend).await;
+
+        backend.last_session().set_available(true);
+        assert_eq!(
+            next_idle_event(&events).await,
+            IdleInhibitEvent::Snapshot {
+                available: true,
+                active: false,
+            }
+        );
+        assert_eq!(
+            next_idle_event(&events).await,
+            IdleInhibitEvent::Changed { active: true }
+        );
+        assert_eq!(backend.connects.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_command_while_unavailable_clears_the_desired_state() {
+        let backend = Arc::new(FakeBackend::new(true));
+        let (commands, events) = start_active_then_lose_the_protocol(&backend).await;
+
+        commands.send(IdleInhibitCommand::Toggle).await.unwrap();
+        assert_eq!(
+            next_idle_event(&events).await,
+            IdleInhibitEvent::Unavailable
+        );
+
+        backend.last_session().set_available(true);
+        assert_eq!(
+            next_idle_event(&events).await,
+            IdleInhibitEvent::Snapshot {
+                available: true,
+                active: false,
+            }
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(backend.last_session().applied(), vec![true]);
+    }
+
+    #[tokio::test]
+    async fn a_failed_request_reconnects_with_the_desired_state() {
+        let backend = Arc::new(FakeBackend::new(true));
+        let (commands, events) = start(backend.clone());
+        consume_startup(&events, true).await;
+
+        backend.last_session().fail.store(true, Ordering::SeqCst);
+        commands.send(IdleInhibitCommand::Set(true)).await.unwrap();
+        assert_eq!(
+            next_idle_event(&events).await,
+            IdleInhibitEvent::Unavailable
+        );
+        assert_eq!(
+            next_idle_event(&events).await,
+            IdleInhibitEvent::Snapshot {
+                available: true,
+                active: true,
+            }
+        );
+        assert_eq!(backend.initial_states(), vec![false, true]);
     }
 }

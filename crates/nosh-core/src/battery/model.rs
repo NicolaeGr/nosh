@@ -5,7 +5,7 @@
 
 use std::time::Duration;
 
-/// UPower device type for a battery.
+/// UPower device type for an AC adapter (line power).
 pub const TYPE_LINE_POWER: u32 = 1;
 /// UPower device type for a battery.
 pub const TYPE_BATTERY: u32 = 2;
@@ -196,7 +196,10 @@ pub fn icon_name(model: &BatteryModel) -> String {
 /// A state line follows when UPower reports one:
 /// `Battery: 32%\nCharging · 1h 18m until full`.
 pub fn tooltip(model: &BatteryModel) -> String {
-    let percent = (model.percentage * 100.0).floor() as i64;
+    // `percentage` was divided by 100, so multiplying back can land just below
+    // a whole number (29.0 becomes 28.999...). The epsilon undoes that error
+    // without rounding up real fractions such as 99.9.
+    let percent = (model.percentage * 100.0 + 1e-6).floor() as i64;
     let mut text = format!("Battery: {percent}%");
     let status = model.status_text();
     if status.is_empty() {
@@ -244,24 +247,19 @@ mod tests {
     use super::*;
 
     fn laptop(percentage: f64, state: BatteryState) -> BatteryModel {
-        BatteryProperties {
-            kind: TYPE_BATTERY,
-            percentage: percentage * 100.0,
-            state: match state {
-                BatteryState::Charging => 1,
-                BatteryState::Discharging => 2,
-                BatteryState::Empty => 3,
-                BatteryState::FullyCharged => 4,
-                BatteryState::PendingCharge => 5,
-                BatteryState::PendingDischarge => 6,
-                BatteryState::Unknown => 0,
-            },
-            present: true,
-            power_supply: true,
-            time_to_empty: 0,
-            time_to_full: 0,
+        with_times(percentage, state, 0, 0)
+    }
+
+    fn raw_state(state: BatteryState) -> u32 {
+        match state {
+            BatteryState::Charging => 1,
+            BatteryState::Discharging => 2,
+            BatteryState::Empty => 3,
+            BatteryState::FullyCharged => 4,
+            BatteryState::PendingCharge => 5,
+            BatteryState::PendingDischarge => 6,
+            BatteryState::Unknown => 0,
         }
-        .model()
     }
 
     #[test]
@@ -361,6 +359,19 @@ mod tests {
         );
     }
 
+    #[test]
+    fn whole_upower_percentages_are_not_floored_down() {
+        for raw in [29.0, 57.0, 58.0, 1.0, 100.0] {
+            let model = BatteryProperties {
+                kind: TYPE_BATTERY,
+                percentage: raw,
+                ..BatteryProperties::default()
+            }
+            .model();
+            assert_eq!(tooltip(&model), format!("Battery: {}%", raw as i64));
+        }
+    }
+
     fn with_times(
         percentage: f64,
         state: BatteryState,
@@ -370,15 +381,7 @@ mod tests {
         BatteryProperties {
             kind: TYPE_BATTERY,
             percentage: percentage * 100.0,
-            state: match state {
-                BatteryState::Charging => 1,
-                BatteryState::Discharging => 2,
-                BatteryState::Empty => 3,
-                BatteryState::FullyCharged => 4,
-                BatteryState::PendingCharge => 5,
-                BatteryState::PendingDischarge => 6,
-                BatteryState::Unknown => 0,
-            },
+            state: raw_state(state),
             present: true,
             power_supply: true,
             time_to_empty,

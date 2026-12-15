@@ -8,11 +8,13 @@ use std::collections::HashMap;
 
 use nosh_core::{
     volume_icon, AudioEndpoint, AudioEvent, AudioModel, BatteryEvent, BatteryModel,
-    BrightnessDevice, BrightnessEvent, ChangeOrigin, EndpointKind, IdleInhibitEvent,
-    IdleInhibitState, MediaEvent, MediaModel, NetworkEvent, NetworkModel, PowerProfilesEvent,
-    PowerProfilesModel, SystemStats, SystemStatsEvent, TrayEvent, TrayItemModel, TrayMenu,
-    WorkspaceEvent, WorkspaceSnapshot,
+    BrightnessDevice, BrightnessDeviceId, BrightnessEvent, ChangeOrigin, EndpointKind,
+    IdleInhibitEvent, IdleInhibitState, MediaEvent, MediaModel, NetworkEvent, NetworkModel,
+    PowerProfilesEvent, PowerProfilesModel, SystemStats, SystemStatsEvent, TrayEvent,
+    TrayItemModel, TrayMenu, WorkspaceEvent, WorkspaceSnapshot,
 };
+
+use crate::quick_settings::master_device;
 
 /// Everything the bar, the quick settings and the centre panel draw from.
 #[derive(Debug, Default)]
@@ -208,7 +210,7 @@ impl ShellState {
                     // `pending_percent` stays until the snapshot that follows.
                     entry.percent = percent;
                 }
-                if origin == ChangeOrigin::User {
+                if origin == ChangeOrigin::User && self.indicates(&device) {
                     indicator = Some(IndicatorChange::Brightness(percent));
                 }
             }
@@ -224,6 +226,20 @@ impl ShellState {
             redraw: Some(Domain::Brightness),
             indicator,
         }
+    }
+
+    /// Whether the indicator follows this device. One key press changes every
+    /// display, each at its own level and speed, so it shows only the one on
+    /// the focused monitor, or else the one the quick settings show.
+    fn indicates(&self, device: &BrightnessDeviceId) -> bool {
+        let focused = self.focused_connector();
+        self.brightness
+            .iter()
+            .find(|entry| {
+                entry.available && entry.connector.is_some() && entry.connector == focused
+            })
+            .or_else(|| master_device(&self.brightness))
+            .is_some_and(|shown| shown.id == *device)
     }
 
     pub(super) fn apply_battery(&mut self, event: BatteryEvent) -> Update {
@@ -372,7 +388,7 @@ fn update_endpoint(
 
 #[cfg(test)]
 mod tests {
-    use nosh_core::{BrightnessDeviceId, BrightnessKind, WorkspaceModel, WorkspaceMonitor};
+    use nosh_core::{BrightnessKind, WorkspaceModel, WorkspaceMonitor};
 
     use super::*;
 
@@ -442,22 +458,55 @@ mod tests {
         assert!(monitors[1].focused);
     }
 
-    #[test]
-    fn a_finished_brightness_write_keeps_the_newer_pending_value() {
-        let id = BrightnessDeviceId::Named("panel".to_string());
-        let device = BrightnessDevice {
-            id: id.clone(),
-            kind: BrightnessKind::Internal,
-            name: "Panel".to_string(),
-            connector: None,
+    fn display(name: &str, kind: BrightnessKind, connector: Option<&str>) -> BrightnessDevice {
+        BrightnessDevice {
+            id: BrightnessDeviceId::Named(name.to_string()),
+            kind,
+            name: name.to_string(),
+            connector: connector.map(str::to_string),
             percent: 50.0,
-            pending_percent: Some(80.0),
+            pending_percent: None,
             available: true,
             raw: None,
             max_raw: None,
             ddc_bus: None,
             backend: None,
+        }
+    }
+
+    #[test]
+    fn the_brightness_indicator_follows_one_display() {
+        let mut state = ShellState {
+            brightness: vec![
+                display("monitor", BrightnessKind::ExternalCommand, Some("DP-1")),
+                display("panel", BrightnessKind::Internal, None),
+            ],
+            ..Default::default()
         };
+        let shown = |state: &mut ShellState, name: &str| {
+            let update = state.apply_brightness(BrightnessEvent::DeviceChanged {
+                device: BrightnessDeviceId::Named(name.to_string()),
+                percent: 60.0,
+                old: 50.0,
+                origin: ChangeOrigin::User,
+            });
+            update.indicator.is_some()
+        };
+
+        assert!(shown(&mut state, "panel"));
+        assert!(!shown(&mut state, "monitor"));
+
+        state.workspaces.workspaces = vec![workspace("1", "DP-1")];
+        state.workspaces.focused_workspace = Some("1".to_string());
+        assert!(!shown(&mut state, "panel"));
+        assert!(shown(&mut state, "monitor"));
+    }
+
+    #[test]
+    fn a_finished_brightness_write_keeps_the_newer_pending_value() {
+        let mut device = display("panel", BrightnessKind::Internal, None);
+        device.pending_percent = Some(80.0);
+        let id = device.id.clone();
         let mut state = ShellState {
             brightness: vec![device],
             ..Default::default()

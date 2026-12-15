@@ -27,6 +27,7 @@ use nosh_core::{
 };
 
 use header::Header;
+pub(crate) use sliders::master_device;
 use sliders::Sliders;
 use toggles::Toggles;
 

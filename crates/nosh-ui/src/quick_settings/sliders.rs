@@ -445,7 +445,9 @@ fn overamp_from(kind: EndpointKind) -> Option<f64> {
     (kind == EndpointKind::Sink).then_some(101.0)
 }
 
-fn master_device(devices: &[BrightnessDevice]) -> Option<&BrightnessDevice> {
+/// The device that stands for all of them: the built-in panel, or else the
+/// first one that works.
+pub(crate) fn master_device(devices: &[BrightnessDevice]) -> Option<&BrightnessDevice> {
     devices
         .iter()
         .find(|device| device.available && device.kind.is_internal())

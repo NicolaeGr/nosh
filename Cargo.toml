@@ -17,6 +17,7 @@ async-channel = "2"
 async-trait = "0.1"
 bitflags = "2"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
+glib-unix = "0.22"
 gtk4 = { version = "0.11", features = ["v4_10"] }
 gtk4-layer-shell = "0.8"
 gtk4-session-lock = { version = "0.4", features = ["v1_2"] }

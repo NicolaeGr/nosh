@@ -1,6 +1,8 @@
 use std::convert::Infallible;
 use std::future::Future;
+use std::sync::{mpsc, Mutex, PoisonError};
 use std::thread;
+use std::time::Duration;
 
 use tokio::task::JoinHandle;
 
@@ -72,6 +74,12 @@ pub struct CoreSettings {
 /// behind, its queue fills and further commands for it are dropped and logged;
 /// the other services are not held up.
 const COMMAND_CAPACITY: usize = 64;
+/// How long the services get to finish when the shell quits. It covers the
+/// grace period of the panel feed script and the last state writes.
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(4);
+/// How long blocking work, such as a password check, may still hold the
+/// runtime after the services have returned.
+const BLOCKING_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Handle to the core thread.
 ///
@@ -80,7 +88,8 @@ const COMMAND_CAPACITY: usize = 64;
 pub struct Core {
     commands: ServiceSenders,
     events: Receiver<Event>,
-    thread: Option<thread::JoinHandle<()>>,
+    /// Reports that the core thread is done. `None` after the shutdown.
+    done: Mutex<Option<mpsc::Receiver<()>>>,
 }
 
 impl Core {
@@ -158,9 +167,12 @@ impl Core {
             passive: [battery_commands, stats_commands],
         };
 
-        let thread = thread::Builder::new()
+        let (done_tx, done) = mpsc::channel();
+        thread::Builder::new()
             .name("nosh-core".to_string())
             .spawn(move || {
+                // Dropped when the thread ends, also by a panic.
+                let _done = done_tx;
                 runtime.block_on(async move {
                     let bind_sync = Hyprland::detect()
                         .ok()
@@ -272,12 +284,13 @@ impl Core {
                         let _ = bind_sync.await;
                     }
                 });
+                runtime.shutdown_timeout(BLOCKING_TIMEOUT);
             })?;
 
         Ok(Self {
             commands,
             events,
-            thread: Some(thread),
+            done: Mutex::new(Some(done)),
         })
     }
 
@@ -301,17 +314,36 @@ impl Core {
     }
 }
 
-impl Drop for Core {
-    fn drop(&mut self) {
+impl Core {
+    /// Stops every service and waits for them, for a limited time. Later
+    /// calls do nothing, and commands sent afterwards are dropped.
+    ///
+    /// The application calls this itself when it quits. `Drop` alone is not
+    /// enough, because any widget closure may still hold a reference.
+    pub fn shutdown(&self) {
+        let done = self
+            .done
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        let Some(done) = done else {
+            return;
+        };
+
         // A closed queue is how a service learns the shell is shutting down.
         self.commands.close();
         self.events.close();
 
-        if let Some(thread) = self.thread.take() {
-            if thread.join().is_err() {
-                tracing::warn!("the core thread panicked");
-            }
+        // Nothing is ever sent: the channel closes when the thread ends.
+        if done.recv_timeout(SHUTDOWN_TIMEOUT) == Err(mpsc::RecvTimeoutError::Timeout) {
+            tracing::warn!("the core did not stop in time");
         }
+    }
+}
+
+impl Drop for Core {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 

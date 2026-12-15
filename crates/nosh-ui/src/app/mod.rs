@@ -40,13 +40,21 @@ pub fn run(arguments: Vec<std::ffi::OsString>) -> Result<u8, Box<dyn Error>> {
 
     app.connect_startup(|_| install_css());
 
-    // Drop the UI (and with it the core) on shutdown instead of leaving it
-    // rooted in `ui_slot` until the process exits. This closes the channel and
-    // joins the core thread deterministically.
+    // Every way of quitting ends here, before GTK destroys the windows.
     {
         let ui_slot = Rc::clone(&ui_slot);
         app.connect_shutdown(move |_| {
-            ui_slot.borrow_mut().take();
+            let Some(ui) = ui_slot.borrow_mut().take() else {
+                return;
+            };
+            ui.core.shutdown();
+            if ui.lock_screen.is_locked() {
+                // Tearing the lock down properly would unlock the session. The
+                // compositor keeps it locked when the client just goes away,
+                // and the next start takes the lock over.
+                tracing::info!("quitting while locked; the session stays locked");
+                std::process::exit(0);
+            }
         });
     }
 
@@ -127,6 +135,7 @@ pub fn run(arguments: Vec<std::ffi::OsString>) -> Result<u8, Box<dyn Error>> {
 
             let pending: Vec<StartupAction> = pending.borrow_mut().drain(..).collect();
             ui_slot.borrow_mut().replace(Rc::clone(&ui));
+            quit_on_signals(app);
             for action in pending {
                 ui.perform(action);
             }
@@ -147,4 +156,19 @@ pub fn run(arguments: Vec<std::ffi::OsString>) -> Result<u8, Box<dyn Error>> {
     }
 
     Ok(app.run_with_args_os(&arguments).into())
+}
+
+/// Quits cleanly when the session manager or a terminal stops the shell, so
+/// the state is written and child processes end.
+fn quit_on_signals(app: &gtk::Application) {
+    for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+        let app = app.downgrade();
+        glib_unix::unix_signal_add_local(signal, move || {
+            tracing::info!(signal, "stopping on a signal");
+            if let Some(app) = app.upgrade() {
+                app.quit();
+            }
+            glib::ControlFlow::Continue
+        });
+    }
 }

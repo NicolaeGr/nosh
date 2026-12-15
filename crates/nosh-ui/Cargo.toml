@@ -1,6 +1,6 @@
 [package]
 name = "nosh-ui"
-version = "0.2.18"
+version = "0.2.19"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -12,9 +12,11 @@ path = "src/main.rs"
 
 [dependencies]
 async-channel.workspace = true
+glib-unix.workspace = true
 gtk4.workspace = true
 gtk4-layer-shell.workspace = true
 gtk4-session-lock.workspace = true
+libc.workspace = true
 nosh-core = { path = "../nosh-core" }
 tracing.workspace = true
 tracing-subscriber.workspace = true

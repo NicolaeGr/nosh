@@ -12,18 +12,21 @@ pub(crate) fn seed() -> u64 {
         .unwrap_or(0)
 }
 
-/// Waits for `duration` and drops any command that arrives meanwhile.
+/// Waits for the whole `duration` and drops any command that arrives
+/// meanwhile.
 ///
-/// A service that is reconnecting cannot act on commands. Returns true when the
+/// A service that is reconnecting cannot act on commands, and a command must
+/// not cut the backoff short. Returns true when the
 /// command channel closed, which means the shell is shutting down.
 pub(crate) async fn wait_or_closed<C>(commands: &Receiver<C>, duration: Duration) -> bool {
-    tokio::select! {
-        _ = tokio::time::sleep(duration) => false,
-        result = commands.recv() => {
-            if result.is_ok() {
-                tracing::debug!("dropping a command while the service reconnects");
-            }
-            result.is_err()
+    let deadline = tokio::time::Instant::now() + duration;
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => return false,
+            result = commands.recv() => match result {
+                Ok(_) => tracing::debug!("dropping a command while the service reconnects"),
+                Err(_) => return true,
+            },
         }
     }
 }
@@ -39,4 +42,28 @@ pub(crate) async fn stop_task<T>(task: &mut tokio::task::JoinHandle<T>) {
     }
     task.abort();
     let _ = task.await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_command_does_not_cut_the_wait_short() {
+        let (sender, receiver) = async_channel::unbounded();
+        sender.send(()).await.unwrap();
+        sender.send(()).await.unwrap();
+
+        let started = std::time::Instant::now();
+        assert!(!wait_or_closed(&receiver, Duration::from_millis(50)).await);
+        assert!(started.elapsed() >= Duration::from_millis(50));
+        assert!(receiver.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_closed_channel_ends_the_wait() {
+        let (sender, receiver) = async_channel::unbounded::<()>();
+        drop(sender);
+        assert!(wait_or_closed(&receiver, Duration::from_secs(60)).await);
+    }
 }

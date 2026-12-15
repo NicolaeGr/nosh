@@ -1,5 +1,6 @@
 //! The now-playing model shared by the bar, the panel, and the backend.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 /// The MPRIS playback state.
@@ -79,22 +80,96 @@ impl MediaModel {
         }
         (self.position.as_secs_f64() / length.as_secs_f64()).clamp(0.0, 1.0)
     }
+}
 
-    /// Picks the player the shell shows. A playing player wins, then a paused
-    /// one, then the first bus name. Returns an empty model when no player is
-    /// running.
-    pub fn pick(mut players: Vec<Self>) -> Self {
+/// Picks the player the shell shows, remembering earlier picks.
+///
+/// The shown player stays until another one plays while it does not, so
+/// pausing a track keeps it on screen. When the shown player has to change,
+/// a playing player wins over a paused one, and among those the one whose
+/// track or state changed last. The first bus name breaks ties.
+#[derive(Debug, Default)]
+pub struct PlayerPicker {
+    current: Option<String>,
+    /// The track and state each player had at the last pick, and the pick
+    /// count at which they last changed.
+    seen: HashMap<String, (PlaybackStatus, String, u64)>,
+    picks: u64,
+}
+
+impl PlayerPicker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns the player to show, or an empty model when no player runs.
+    pub fn pick(&mut self, mut players: Vec<MediaModel>) -> MediaModel {
+        self.picks += 1;
         players.sort_by(|a, b| a.player.cmp(&b.player));
-        let index = players
+
+        let mut seen = HashMap::with_capacity(players.len());
+        for model in &players {
+            let Some(name) = model.player.clone() else {
+                continue;
+            };
+            let changed = match self.seen.get(&name) {
+                Some((status, title, changed))
+                    if *status == model.status && *title == model.title =>
+                {
+                    *changed
+                }
+                _ => self.picks,
+            };
+            seen.insert(name, (model.status, model.title.clone(), changed));
+        }
+        self.seen = seen;
+
+        let current = self.current.as_deref().and_then(|current| {
+            players
+                .iter()
+                .position(|model| model.player.as_deref() == Some(current))
+        });
+        let someone_else_plays = players
             .iter()
-            .position(|model| model.status.is_playing())
-            .or_else(|| {
-                players
-                    .iter()
-                    .position(|model| model.status == PlaybackStatus::Paused)
-            })
-            .unwrap_or(0);
-        players.into_iter().nth(index).unwrap_or_default()
+            .enumerate()
+            .any(|(index, model)| Some(index) != current && model.status.is_playing());
+        let index = match current {
+            Some(index) if players[index].status.is_playing() || !someone_else_plays => Some(index),
+            _ => self
+                .latest(&players, |status| status.is_playing())
+                .or_else(|| self.latest(&players, |status| status == PlaybackStatus::Paused))
+                .or(current)
+                .or((!players.is_empty()).then_some(0)),
+        };
+
+        let picked = index
+            .and_then(|index| players.into_iter().nth(index))
+            .unwrap_or_default();
+        self.current = picked.player.clone();
+        picked
+    }
+
+    /// The player in `status` whose track or state changed last.
+    fn latest(
+        &self,
+        players: &[MediaModel],
+        status: impl Fn(PlaybackStatus) -> bool,
+    ) -> Option<usize> {
+        let mut best: Option<(usize, u64)> = None;
+        for (index, model) in players.iter().enumerate() {
+            if !status(model.status) {
+                continue;
+            }
+            let changed = model
+                .player
+                .as_ref()
+                .and_then(|name| self.seen.get(name))
+                .map_or(0, |(_, _, changed)| *changed);
+            if best.is_none_or(|(_, best)| changed > best) {
+                best = Some((index, changed));
+            }
+        }
+        best.map(|(index, _)| index)
     }
 }
 
@@ -203,7 +278,7 @@ mod tests {
     }
 
     fn picked(players: Vec<MediaModel>) -> Option<String> {
-        MediaModel::pick(players).player
+        PlayerPicker::new().pick(players).player
     }
 
     #[test]
@@ -245,6 +320,60 @@ mod tests {
 
     #[test]
     fn no_players_pick_an_empty_model() {
-        assert_eq!(MediaModel::pick(Vec::new()), MediaModel::default());
+        assert_eq!(PlayerPicker::new().pick(Vec::new()), MediaModel::default());
+    }
+
+    const SPOTIFY: &str = "org.mpris.MediaPlayer2.spotify";
+    const FIREFOX: &str = "org.mpris.MediaPlayer2.firefox";
+
+    #[test]
+    fn pausing_the_shown_player_keeps_it() {
+        let mut picker = PlayerPicker::new();
+        let shown = picker.pick(vec![
+            player(SPOTIFY, PlaybackStatus::Playing),
+            player(FIREFOX, PlaybackStatus::Paused),
+        ]);
+        assert_eq!(shown.player.as_deref(), Some(SPOTIFY));
+
+        let shown = picker.pick(vec![
+            player(SPOTIFY, PlaybackStatus::Paused),
+            player(FIREFOX, PlaybackStatus::Paused),
+        ]);
+        assert_eq!(shown.player.as_deref(), Some(SPOTIFY));
+    }
+
+    #[test]
+    fn another_player_starting_takes_over() {
+        let mut picker = PlayerPicker::new();
+        picker.pick(vec![
+            player(SPOTIFY, PlaybackStatus::Paused),
+            player(FIREFOX, PlaybackStatus::Paused),
+        ]);
+        let shown = picker.pick(vec![
+            player(SPOTIFY, PlaybackStatus::Playing),
+            player(FIREFOX, PlaybackStatus::Paused),
+        ]);
+        assert_eq!(shown.player.as_deref(), Some(SPOTIFY));
+    }
+
+    #[test]
+    fn the_most_recently_changed_player_wins_when_the_shown_one_leaves() {
+        let mut picker = PlayerPicker::new();
+        let mpd = "org.mpris.MediaPlayer2.mpd";
+        picker.pick(vec![
+            player(SPOTIFY, PlaybackStatus::Playing),
+            player(FIREFOX, PlaybackStatus::Paused),
+            player(mpd, PlaybackStatus::Stopped),
+        ]);
+        picker.pick(vec![
+            player(SPOTIFY, PlaybackStatus::Playing),
+            player(FIREFOX, PlaybackStatus::Paused),
+            player(mpd, PlaybackStatus::Paused),
+        ]);
+        let shown = picker.pick(vec![
+            player(FIREFOX, PlaybackStatus::Paused),
+            player(mpd, PlaybackStatus::Paused),
+        ]);
+        assert_eq!(shown.player.as_deref(), Some(mpd));
     }
 }

@@ -17,12 +17,15 @@ use crate::media::model::MediaModel;
 use crate::media::mpris::MprisBackend;
 use crate::media::MediaCommand;
 use crate::media::MediaEvent;
-use crate::service::{seed, wait_or_closed};
+use crate::service::{seed, stop_task};
 
 /// Fast polls after a change, before the interval backs off.
 const SETTLE_POLLS: u8 = 5;
 /// The steady-state interval is this many times the configured poll.
 const SLOW_POLL_FACTOR: u32 = 5;
+/// How long to wait for a burst of change signals to end before reading the
+/// player.
+const WATCH_DEBOUNCE: Duration = Duration::from_millis(50);
 /// A paused player is polled this rarely.
 const PAUSED_POLL: Duration = Duration::from_secs(30);
 
@@ -73,6 +76,11 @@ impl MediaService {
     ) {
         let events = events.into();
         let mut backoff = Backoff::new(self.config.retry, seed());
+        // The service polls only while a media view is on screen. When the
+        // panel is closed the watch keeps the model current, and the position
+        // is not shown anyway. The view stays on screen across reconnects, so
+        // this lives outside the connection loop.
+        let mut visible = false;
 
         loop {
             if commands.is_closed() || events.is_closed() {
@@ -89,11 +97,17 @@ impl MediaService {
                     return;
                 }
                 let delay = backoff.next_delay();
-                if wait_or_closed(&commands, delay).await {
+                if wait_or_closed(&commands, delay, &mut visible).await {
                     return;
                 }
                 continue;
             }
+
+            // Subscribe before the first read, so a change that lands between
+            // the read and the subscription is not missed.
+            let (watch_tx, watch_rx) = async_channel::bounded(32);
+            let backend = Arc::clone(&self.backend);
+            let mut watch = tokio::spawn(async move { backend.watch(watch_tx).await });
 
             let mut state = match self.backend.read().await {
                 Ok(model) => model,
@@ -103,23 +117,22 @@ impl MediaService {
                         %error,
                         "the initial media read failed"
                     );
+                    stop_task(&mut watch).await;
                     if report_unavailable(&events).await.is_err() {
                         return;
                     }
                     let delay = backoff.next_delay();
-                    if wait_or_closed(&commands, delay).await {
+                    if wait_or_closed(&commands, delay, &mut visible).await {
                         return;
                     }
                     continue;
                 }
             };
             if emit_snapshot(&events, &state).await.is_err() {
+                stop_task(&mut watch).await;
                 return;
             }
 
-            let (watch_tx, watch_rx) = async_channel::bounded(32);
-            let backend = Arc::clone(&self.backend);
-            let mut watch = tokio::spawn(async move { backend.watch(watch_tx).await });
             let connected_at = Instant::now();
             // Players publish metadata in stages right after a change, so the
             // watch and command paths are followed by a burst of fast polls
@@ -127,17 +140,13 @@ impl MediaService {
             // playing position changes on every read and would otherwise keep
             // the fast interval forever.
             let mut settle = SETTLE_POLLS;
-            // The service polls only while a media view is on screen. When the
-            // panel is closed the watch keeps the model current, and the
-            // position is not shown anyway.
-            let mut visible = false;
 
-            loop {
+            // True when the shell is shutting down, false to reconnect.
+            let shutdown = loop {
                 tokio::select! {
                     result = commands.recv() => {
                         let Ok(command) = result else {
-                            watch.abort();
-                            return;
+                            break true;
                         };
                         let command = match command {
                             MediaCommand::SetVisible(shown) => {
@@ -149,8 +158,7 @@ impl MediaService {
                                             .await
                                             .is_err()
                                     {
-                                        watch.abort();
-                                        return;
+                                        break true;
                                     }
                                 }
                                 continue;
@@ -158,35 +166,51 @@ impl MediaService {
                             command => command,
                         };
                         settle = SETTLE_POLLS;
-                        if handle_command(&self.backend, command, &state, &events)
-                            .await
-                            .is_err()
-                        {
-                            watch.abort();
-                            return;
+                        // A dragged slider queues many seeks or volume
+                        // changes. Only the last of a run matters, and the
+                        // player is read once after the whole batch.
+                        let mut batch = vec![command];
+                        while let Ok(command) = commands.try_recv() {
+                            batch.push(command);
+                        }
+                        let mut failed = false;
+                        for command in coalesce(batch) {
+                            if let MediaCommand::SetVisible(shown) = command {
+                                visible = shown;
+                                continue;
+                            }
+                            if handle_command(&self.backend, command, &state, &events)
+                                .await
+                                .is_err()
+                            {
+                                failed = true;
+                                break;
+                            }
+                        }
+                        if failed {
+                            break true;
                         }
                         if refresh(&self.backend, &mut state, &events).await.is_err() {
-                            watch.abort();
-                            return;
+                            break true;
                         }
                     }
                     event = watch_rx.recv() => {
-                        match event {
-                            Ok(_) => {
-                                settle = SETTLE_POLLS;
-                                if refresh(&self.backend, &mut state, &events).await.is_err() {
-                                    watch.abort();
-                                    return;
-                                }
-                            }
-                            Err(_) => break,
+                        if event.is_err() {
+                            break false;
+                        }
+                        // A track change arrives as a burst of signals. Wait
+                        // for the burst to end and read the player once.
+                        tokio::time::sleep(WATCH_DEBOUNCE).await;
+                        while watch_rx.try_recv().is_ok() {}
+                        settle = SETTLE_POLLS;
+                        if refresh(&self.backend, &mut state, &events).await.is_err() {
+                            break true;
                         }
                     }
                     _ = poll_sleep(poll_delay(&state, self.config.poll, settle, visible)) => {
                         settle = settle.saturating_sub(1);
                         if refresh(&self.backend, &mut state, &events).await.is_err() {
-                            watch.abort();
-                            return;
+                            break true;
                         }
                     }
                     result = &mut watch => {
@@ -212,12 +236,15 @@ impl MediaService {
                                 );
                             }
                         }
-                        break;
+                        break false;
                     }
                 }
-            }
+            };
 
-            watch.abort();
+            stop_task(&mut watch).await;
+            if shutdown {
+                return;
+            }
             if events.send(MediaEvent::Unavailable).await.is_err() {
                 return;
             }
@@ -227,11 +254,60 @@ impl MediaService {
             }
             let delay = backoff.next_delay();
             tracing::debug!(?delay, "reconnecting the media backend");
-            if wait_or_closed(&commands, delay).await {
+            if wait_or_closed(&commands, delay, &mut visible).await {
                 return;
             }
         }
     }
+}
+
+/// Waits for `duration` while the backend is away. Returns true when the
+/// command channel closed, which means the shell is shutting down.
+///
+/// A visibility change is kept so polling matches the view once the backend
+/// is back. Transport commands are dropped: there is no player to send them
+/// to.
+async fn wait_or_closed(
+    commands: &Receiver<MediaCommand>,
+    duration: Duration,
+    visible: &mut bool,
+) -> bool {
+    let deadline = tokio::time::Instant::now() + duration;
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => return false,
+            result = commands.recv() => match result {
+                Ok(MediaCommand::SetVisible(shown)) => *visible = shown,
+                Ok(_) => tracing::debug!("dropping a media command while the service reconnects"),
+                Err(_) => return true,
+            },
+        }
+    }
+}
+
+/// Drops the commands a later one in the batch makes pointless: a volume change
+/// followed by another, and a seek followed by another seek on the same
+/// track. The rest keep their order.
+fn coalesce(batch: Vec<MediaCommand>) -> Vec<MediaCommand> {
+    let mut kept: Vec<MediaCommand> = Vec::with_capacity(batch.len());
+    for command in batch.into_iter().rev() {
+        let superseded = match command {
+            MediaCommand::SetVolume(_) => kept
+                .iter()
+                .any(|later| matches!(later, MediaCommand::SetVolume(_))),
+            MediaCommand::Seek(_) => kept
+                .iter()
+                .rev()
+                .take_while(|later| !matches!(later, MediaCommand::Next | MediaCommand::Previous))
+                .any(|later| matches!(later, MediaCommand::Seek(_))),
+            _ => false,
+        };
+        if !superseded {
+            kept.push(command);
+        }
+    }
+    kept.reverse();
+    kept
 }
 
 async fn handle_command(
@@ -247,7 +323,11 @@ async fn handle_command(
         MediaCommand::PlayPause => backend.play_pause(player).await,
         MediaCommand::Next => backend.next(player).await,
         MediaCommand::Previous => backend.previous(player).await,
-        MediaCommand::Seek(millis) => backend.seek(player, Duration::from_millis(millis)).await,
+        MediaCommand::Seek(millis) => {
+            backend
+                .seek(player, &state.track_id, Duration::from_millis(millis))
+                .await
+        }
         MediaCommand::SetVolume(volume) => backend.set_volume(player, volume).await,
         _ => return Ok(()),
     };
@@ -502,6 +582,45 @@ mod tests {
         backend.set_model(track("Second")).await;
         let quiet = tokio::time::timeout(Duration::from_millis(100), next_media(&events)).await;
         assert!(quiet.is_err(), "the hidden service polled the player");
+    }
+
+    #[test]
+    fn a_run_of_seeks_and_volume_changes_keeps_the_last() {
+        use MediaCommand::*;
+        assert_eq!(
+            coalesce(vec![
+                Seek(1_000),
+                SetVolume(0.2),
+                Seek(2_000),
+                SetVolume(0.3),
+                Seek(3_000),
+            ]),
+            vec![SetVolume(0.3), Seek(3_000)]
+        );
+    }
+
+    #[test]
+    fn a_seek_before_a_track_change_is_kept() {
+        use MediaCommand::*;
+        assert_eq!(
+            coalesce(vec![Seek(1_000), Seek(2_000), Next, Seek(3_000), PlayPause]),
+            vec![Seek(2_000), Next, Seek(3_000), PlayPause]
+        );
+    }
+
+    #[tokio::test]
+    async fn visibility_set_while_reconnecting_is_kept() {
+        let (commands, command_receiver) = async_channel::unbounded();
+        let mut visible = false;
+
+        commands.send(MediaCommand::SetVisible(true)).await.unwrap();
+        commands.send(MediaCommand::Next).await.unwrap();
+        let closed =
+            wait_or_closed(&command_receiver, Duration::from_millis(20), &mut visible).await;
+
+        assert!(!closed);
+        assert!(visible);
+        assert!(command_receiver.is_empty());
     }
 
     #[tokio::test]

@@ -1,8 +1,10 @@
 //! Live checks against a running Pulse or pipewire-pulse server.
 //!
 //! These are ignored by default because they need an audio session. Each write
-//! repeats the value the server already has, so the test does not change the
-//! user's volume, mute, or default device.
+//! repeats the value the model reports, and a volume write scales the channels
+//! to that average, so mute, default device, and balance stay as they are. A
+//! sink above the 150 % cap is written back at the cap, and the integer
+//! channel volumes may round by one unit.
 
 #![cfg(feature = "audio-pulse")]
 

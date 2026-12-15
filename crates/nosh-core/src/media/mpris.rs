@@ -12,14 +12,14 @@ use std::time::Duration;
 use async_channel::Sender;
 use async_trait::async_trait;
 use futures_util::TryStreamExt;
-use tokio::sync::OnceCell;
+use tokio::sync::Mutex;
 use zbus::message::Type;
 use zbus::names::OwnedBusName;
 use zbus::{Connection, MatchRule, MessageStream, OwnedObjectPath, OwnedVariant, Proxy, Variant};
 
 use crate::error::BackendError;
 use crate::media::backend::{MediaBackend, MediaBackendEvent};
-use crate::media::model::{MediaModel, PlaybackStatus};
+use crate::media::model::{MediaModel, PlaybackStatus, PlayerPicker};
 
 pub const MPRIS_PREFIX: &str = "org.mpris.MediaPlayer2.";
 pub const MPRIS_PATH: &str = "/org/mpris/MediaPlayer2";
@@ -27,26 +27,47 @@ pub const PLAYER_INTERFACE: &str = "org.mpris.MediaPlayer2.Player";
 pub const ROOT_INTERFACE: &str = "org.mpris.MediaPlayer2";
 pub const PROPERTIES_INTERFACE: &str = "org.freedesktop.DBus.Properties";
 
+/// How long a player may take to answer one method call. A hung player must
+/// not freeze the media service, so every call on the connection fails after
+/// this long.
+const METHOD_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long reading one player may take in all, as a guard on top of the
+/// per-call timeout.
+const PLAYER_READ_TIMEOUT: Duration = Duration::from_secs(3);
+
 /// Reads and controls MPRIS players over the session bus.
 pub struct MprisBackend {
-    connection: OnceCell<Connection>,
+    /// The session bus connection, opened on first use and dropped when the
+    /// watch fails, so the next reconnect opens a fresh one.
+    connection: Mutex<Option<Connection>>,
+    picker: std::sync::Mutex<PlayerPicker>,
 }
 
 impl MprisBackend {
     pub fn new() -> Self {
         Self {
-            connection: OnceCell::new(),
+            connection: Mutex::new(None),
+            picker: std::sync::Mutex::new(PlayerPicker::new()),
         }
     }
 
-    async fn connection(&self) -> Result<&Connection, BackendError> {
-        self.connection
-            .get_or_try_init(|| async {
-                Connection::session()
-                    .await
-                    .map_err(|error| BackendError::Unavailable(error.to_string()))
-            })
+    async fn connection(&self) -> Result<Connection, BackendError> {
+        let mut slot = self.connection.lock().await;
+        if let Some(connection) = slot.as_ref() {
+            return Ok(connection.clone());
+        }
+        let connection = zbus::connection::Builder::session()
+            .method_timeout(METHOD_TIMEOUT)
+            .build()
             .await
+            .map_err(|error| BackendError::Unavailable(error.to_string()))?;
+        *slot = Some(connection.clone());
+        Ok(connection)
+    }
+
+    /// Forgets a connection that failed, so the next use opens a new one.
+    async fn reset_connection(&self) {
+        *self.connection.lock().await = None;
     }
 
     /// Reads every running player. `read` picks the one the shell shows.
@@ -59,13 +80,26 @@ impl MprisBackend {
             .await
             .map_err(|error| BackendError::Unavailable(error.to_string()))?;
 
+        // Players are read concurrently, so one slow player delays the read
+        // by at most the timeout instead of once per player.
+        let reads = names
+            .iter()
+            .map(|name| name.as_str())
+            .filter(|name| name.starts_with(MPRIS_PREFIX))
+            .map(|name| async move {
+                let result =
+                    tokio::time::timeout(PLAYER_READ_TIMEOUT, read_player(connection, name))
+                        .await
+                        .unwrap_or_else(|_| {
+                            Err(BackendError::Unavailable(
+                                "the player did not answer".to_string(),
+                            ))
+                        });
+                (name, result)
+            });
         let mut players = Vec::new();
-        for name in names {
-            let name = name.as_str();
-            if !name.starts_with(MPRIS_PREFIX) {
-                continue;
-            }
-            match read_player(connection, name).await {
+        for (name, result) in futures_util::future::join_all(reads).await {
+            match result {
                 Ok(model) => players.push(model),
                 Err(error) => tracing::debug!(
                     player = name,
@@ -80,7 +114,7 @@ impl MprisBackend {
     async fn player_proxy(&self, player: &str) -> Result<Proxy<'static>, BackendError> {
         let connection = self.connection().await?;
         Proxy::new_owned(
-            connection.clone(),
+            connection,
             player.to_string(),
             MPRIS_PATH.to_string(),
             PLAYER_INTERFACE.to_string(),
@@ -111,100 +145,28 @@ impl MediaBackend for MprisBackend {
     }
 
     async fn probe(&self) -> Result<(), BackendError> {
-        self.connection().await?;
+        let _connection = self.connection().await?;
         Ok(())
     }
 
     async fn read(&self) -> Result<MediaModel, BackendError> {
         let connection = self.connection().await?;
-        Ok(MediaModel::pick(self.players(connection).await?))
+        let players = self.players(&connection).await?;
+        Ok(self
+            .picker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .pick(players))
     }
 
     async fn watch(&self, events: Sender<MediaBackendEvent>) -> Result<(), BackendError> {
         let connection = self.connection().await?;
-        let name_rule = MatchRule::builder()
-            .msg_type(Type::Signal)
-            .interface("org.freedesktop.DBus")
-            .member("NameOwnerChanged")
-            .build()
-            .map_err(dbus_error)?;
-        let property_rule = MatchRule::builder()
-            .msg_type(Type::Signal)
-            .interface(PROPERTIES_INTERFACE)
-            .member("PropertiesChanged")
-            .build()
-            .map_err(dbus_error)?;
-        let seek_rule = MatchRule::builder()
-            .msg_type(Type::Signal)
-            .interface(PLAYER_INTERFACE)
-            .member("Seeked")
-            .build()
-            .map_err(dbus_error)?;
-
-        let mut names = MessageStream::for_match_rule(name_rule, connection, NonZeroUsize::new(64))
-            .await
-            .map_err(dbus_error)?;
-        let mut properties =
-            MessageStream::for_match_rule(property_rule, connection, NonZeroUsize::new(256))
-                .await
-                .map_err(dbus_error)?;
-        let mut seeked =
-            MessageStream::for_match_rule(seek_rule, connection, NonZeroUsize::new(64))
-                .await
-                .map_err(dbus_error)?;
-
-        loop {
-            tokio::select! {
-                message = names.try_next() => {
-                    let message = message.map_err(dbus_error)?;
-                    let Some(message) = message else { break };
-                    let Ok((name, _, _)) = message.body().deserialize::<(String, String, String)>() else {
-                        continue;
-                    };
-                    if !name.starts_with(MPRIS_PREFIX) {
-                        continue;
-                    }
-                    if events.send(MediaBackendEvent::Changed).await.is_err() {
-                        return Ok(());
-                    }
-                }
-                message = properties.try_next() => {
-                    let message = message.map_err(dbus_error)?;
-                    let Some(message) = message else { break };
-                    if !is_mpris_path(&message) {
-                        continue;
-                    }
-                    let Ok((interface, _, _)) = message
-                        .body()
-                        .deserialize::<(String, HashMap<String, OwnedVariant>, Vec<String>)>()
-                    else {
-                        continue;
-                    };
-                    if interface != PLAYER_INTERFACE && interface != ROOT_INTERFACE {
-                        continue;
-                    }
-                    if events.send(MediaBackendEvent::Changed).await.is_err() {
-                        return Ok(());
-                    }
-                }
-                message = seeked.try_next() => {
-                    let message = message.map_err(dbus_error)?;
-                    let Some(message) = message else { break };
-                    if !is_mpris_path(&message) {
-                        continue;
-                    }
-                    if events.send(MediaBackendEvent::Changed).await.is_err() {
-                        return Ok(());
-                    }
-                }
-            }
+        let result = watch_bus(&connection, events).await;
+        if result.is_err() {
+            self.reset_connection().await;
         }
-
-        Err(BackendError::Unavailable(
-            "the session bus left the player".to_string(),
-        ))
+        result
     }
-
     async fn play_pause(&self, player: &str) -> Result<(), BackendError> {
         self.call_player(player, "PlayPause").await
     }
@@ -217,13 +179,16 @@ impl MediaBackend for MprisBackend {
         self.call_player(player, "Previous").await
     }
 
-    async fn seek(&self, player: &str, position: Duration) -> Result<(), BackendError> {
-        let connection = self.connection().await?;
-        let model = read_player(connection, player).await?;
+    async fn seek(
+        &self,
+        player: &str,
+        track_id: &str,
+        position: Duration,
+    ) -> Result<(), BackendError> {
         let proxy = self.player_proxy(player).await?;
         let target = position.as_micros().min(i64::MAX as u128) as i64;
 
-        if let Ok(track) = OwnedObjectPath::try_from(model.track_id.clone()) {
+        if let Ok(track) = OwnedObjectPath::try_from(track_id.to_string()) {
             let result = proxy
                 .call::<_, _, ()>("SetPosition", &(track, target))
                 .await;
@@ -232,7 +197,11 @@ impl MediaBackend for MprisBackend {
             }
         }
 
-        let current = model.position.as_micros().min(i64::MAX as u128) as i64;
+        // Without a track id only a relative seek works, so read the current
+        // position. One property is enough: the full read is not needed.
+        let current: i64 = proxy.get_property("Position").await.map_err(|error| {
+            BackendError::Unavailable(format!("the position could not be read: {error}"))
+        })?;
         proxy
             .call::<_, _, ()>("Seek", &(target - current))
             .await
@@ -263,11 +232,113 @@ impl MediaBackend for MprisBackend {
     }
 }
 
-async fn read_player(connection: &Connection, player: &str) -> Result<MediaModel, BackendError> {
-    let player_properties = get_all(connection, player, PLAYER_INTERFACE).await?;
-    let root_properties = get_all(connection, player, ROOT_INTERFACE)
+/// Reports player changes until the connection fails or `events` closes.
+async fn watch_bus(
+    connection: &Connection,
+    events: Sender<MediaBackendEvent>,
+) -> Result<(), BackendError> {
+    let [name_rule, property_rule, seek_rule] = match_rules().map_err(dbus_error)?;
+
+    let mut names = MessageStream::for_match_rule(name_rule, connection, NonZeroUsize::new(64))
         .await
-        .unwrap_or_default();
+        .map_err(dbus_error)?;
+    let mut properties =
+        MessageStream::for_match_rule(property_rule, connection, NonZeroUsize::new(256))
+            .await
+            .map_err(dbus_error)?;
+    let mut seeked = MessageStream::for_match_rule(seek_rule, connection, NonZeroUsize::new(64))
+        .await
+        .map_err(dbus_error)?;
+
+    loop {
+        tokio::select! {
+            message = names.try_next() => {
+                let message = message.map_err(dbus_error)?;
+                let Some(message) = message else { break };
+                let Ok((name, _, _)) = message.body().deserialize::<(String, String, String)>() else {
+                    continue;
+                };
+                if !name.starts_with(MPRIS_PREFIX) {
+                    continue;
+                }
+                if events.send(MediaBackendEvent::Changed).await.is_err() {
+                    return Ok(());
+                }
+            }
+            message = properties.try_next() => {
+                let message = message.map_err(dbus_error)?;
+                let Some(message) = message else { break };
+                if !is_mpris_path(&message) {
+                    continue;
+                }
+                let Ok((interface, _, _)) = message
+                    .body()
+                    .deserialize::<(String, HashMap<String, OwnedVariant>, Vec<String>)>()
+                else {
+                    continue;
+                };
+                if interface != PLAYER_INTERFACE {
+                    continue;
+                }
+                if events.send(MediaBackendEvent::Changed).await.is_err() {
+                    return Ok(());
+                }
+            }
+            message = seeked.try_next() => {
+                let message = message.map_err(dbus_error)?;
+                let Some(message) = message else { break };
+                if !is_mpris_path(&message) {
+                    continue;
+                }
+                if events.send(MediaBackendEvent::Changed).await.is_err() {
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    Err(BackendError::Unavailable(
+        "the session bus left the player".to_string(),
+    ))
+}
+
+/// The signals the watch reads. The bus only forwards owner changes of MPRIS
+/// names and changes on the MPRIS object path. Only the player interface is
+/// watched for properties; the root interface carries the identity, which a
+/// player does not change while it runs, and every read fetches it anyway.
+fn match_rules() -> zbus::Result<[MatchRule<'static>; 3]> {
+    let name_rule = MatchRule::builder()
+        .msg_type(Type::Signal)
+        .sender("org.freedesktop.DBus")
+        .path("/org/freedesktop/DBus")
+        .interface("org.freedesktop.DBus")
+        .member("NameOwnerChanged")
+        .arg0ns(ROOT_INTERFACE)
+        .build()?;
+    let property_rule = MatchRule::builder()
+        .msg_type(Type::Signal)
+        .path(MPRIS_PATH)
+        .interface(PROPERTIES_INTERFACE)
+        .member("PropertiesChanged")
+        .arg(0, PLAYER_INTERFACE)
+        .build()?;
+    let seek_rule = MatchRule::builder()
+        .msg_type(Type::Signal)
+        .path(MPRIS_PATH)
+        .interface(PLAYER_INTERFACE)
+        .member("Seeked")
+        .build()?;
+
+    Ok([name_rule, property_rule, seek_rule])
+}
+
+async fn read_player(connection: &Connection, player: &str) -> Result<MediaModel, BackendError> {
+    let (player_properties, root_properties) = tokio::join!(
+        get_all(connection, player, PLAYER_INTERFACE),
+        get_all(connection, player, ROOT_INTERFACE),
+    );
+    let player_properties = player_properties?;
+    let root_properties = root_properties.unwrap_or_default();
     Ok(model_from(player, &root_properties, &player_properties))
 }
 
@@ -376,7 +447,7 @@ fn is_mpris_path(message: &zbus::Message) -> bool {
     message
         .header()
         .path()
-        .is_some_and(|path| path.as_str().starts_with(MPRIS_PATH))
+        .is_some_and(|path| path.as_str() == MPRIS_PATH)
 }
 
 fn dbus_error(error: zbus::Error) -> BackendError {
@@ -450,6 +521,23 @@ mod tests {
         assert_eq!(model.length, None);
         assert_eq!(model.volume, 1.0);
         assert!(!model.can_next);
+    }
+
+    #[test]
+    fn the_match_rules_are_valid() {
+        let [names, properties, seeked] = match_rules().unwrap();
+        assert!(names
+            .to_string()
+            .contains("arg0namespace='org.mpris.MediaPlayer2'"));
+        assert!(properties
+            .to_string()
+            .contains("path='/org/mpris/MediaPlayer2'"));
+        assert!(properties
+            .to_string()
+            .contains("arg0='org.mpris.MediaPlayer2.Player'"));
+        assert!(seeked
+            .to_string()
+            .contains("path='/org/mpris/MediaPlayer2'"));
     }
 
     #[test]

@@ -5,6 +5,7 @@
 //! subscribes to sink, source, and server changes and sends one `Changed`
 //! notification. The service performs the re-read.
 
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
@@ -23,8 +24,9 @@ use pulse::callbacks::ListResult;
 use pulse::context::introspect::{ServerInfo, SinkInfo, SourceInfo};
 use pulse::context::subscribe::{Facility, InterestMaskSet};
 use pulse::context::{Context, FlagSet as ContextFlagSet};
-use pulse::mainloop::standard::{IterateResult, Mainloop};
+use pulse::mainloop::standard::Mainloop;
 use pulse::operation::{Operation, State as OperationState};
+use pulse::time::MicroSeconds;
 use pulse::volume::{ChannelVolumes, Volume};
 
 use crate::audio::backend::{AudioBackend, AudioBackendEvent, AudioCapabilities};
@@ -295,17 +297,37 @@ impl PulseConnection {
 
 impl Drop for PulseConnection {
     fn drop(&mut self) {
+        // The last reference is often dropped on an async worker, which must
+        // not block on a join. The worker owns nothing the next connection
+        // needs, so it is left to exit on its own.
         let _ = self.send(PulseCommand::Shutdown);
-        if let Some(thread) = self.thread.lock().expect("pulse mutex poisoned").take() {
-            let _ = thread.join();
-        }
+        drop(self.thread.lock().expect("pulse mutex poisoned").take());
     }
 }
 
 /// The command wake pipe belongs in libpulse's poll, so the worker blocks until
 /// either the server or a command needs attention. Polling the main loop from a
 /// timer instead would wake this thread hundreds of times per second while idle.
-struct WakeFd(RawFd);
+///
+/// The pipe is only watched while the worker waits for commands. While it runs
+/// one, a new command's byte would make every wait for the server return at
+/// once; the command loop picks the command up afterwards anyway.
+struct WakeFd {
+    fd: RawFd,
+    enabled: Cell<bool>,
+    /// Reused for every poll, so waiting does not allocate.
+    fds: RefCell<Vec<libc::pollfd>>,
+}
+
+impl WakeFd {
+    fn new(fd: RawFd) -> Self {
+        Self {
+            fd,
+            enabled: Cell::new(false),
+            fds: RefCell::new(Vec::new()),
+        }
+    }
+}
 
 extern "C" fn poll_with_wake(
     fds: *mut libc::pollfd,
@@ -313,30 +335,42 @@ extern "C" fn poll_with_wake(
     timeout: c_int,
     userdata: *mut c_void,
 ) -> c_int {
-    let wake = unsafe { (*(userdata as *const WakeFd)).0 };
+    // Safety: `userdata` points at the `WakeFd` that outlives the main loop,
+    // and libpulse calls this on the worker thread that owns it.
+    let wake = unsafe { &*(userdata as *const WakeFd) };
+    if !wake.enabled.get() {
+        return poll_retrying(fds, count as libc::nfds_t, timeout);
+    }
+
     let len = count as usize;
-    let mut all = Vec::with_capacity(len + 1);
-    // Safety: libpulse passes `count` valid entries and `userdata` points at
-    // the `WakeFd` that outlives the main loop.
+    let mut all = wake.fds.borrow_mut();
+    all.clear();
+    // Safety: libpulse passes `count` valid entries.
     unsafe {
         all.extend_from_slice(std::slice::from_raw_parts(fds, len));
     }
     all.push(libc::pollfd {
-        fd: wake,
+        fd: wake.fd,
         events: libc::POLLIN,
         revents: 0,
     });
 
+    let result = poll_retrying(all.as_mut_ptr(), all.len() as libc::nfds_t, timeout);
+    if result >= 0 {
+        // Only libpulse's entries are written back; ours is drained by the
+        // worker.
+        unsafe {
+            std::ptr::copy_nonoverlapping(all.as_ptr(), fds, len);
+        }
+    }
+    result
+}
+
+fn poll_retrying(fds: *mut libc::pollfd, count: libc::nfds_t, timeout: c_int) -> c_int {
     loop {
-        let result = unsafe { libc::poll(all.as_mut_ptr(), all.len() as libc::nfds_t, timeout) };
+        let result = unsafe { libc::poll(fds, count, timeout) };
         if result < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
             continue;
-        }
-        if result >= 0 {
-            // Only libpulse's entries are written back; ours is drained below.
-            unsafe {
-                std::ptr::copy_nonoverlapping(all.as_ptr(), fds, len);
-            }
         }
         return result;
     }
@@ -361,7 +395,7 @@ fn pulse_worker(
     alive: Arc<AtomicBool>,
     mut wake: UnixStream,
 ) {
-    let wake_fd = WakeFd(wake.as_raw_fd());
+    let wake_fd = WakeFd::new(wake.as_raw_fd());
     let Some(mut mainloop) = Mainloop::new() else {
         let _ = ready.send(Err("cannot create the Pulse main loop".to_string()));
         return;
@@ -378,10 +412,6 @@ fn pulse_worker(
 
     let deadline = Instant::now() + CONNECT_TIMEOUT;
     loop {
-        if let Err(message) = iterate(&mut mainloop, &context) {
-            let _ = ready.send(Err(message));
-            return;
-        }
         match context.get_state() {
             pulse::context::State::Ready => break,
             pulse::context::State::Failed | pulse::context::State::Terminated => {
@@ -394,7 +424,10 @@ fn pulse_worker(
             let _ = ready.send(Err("Pulse did not become ready in time".to_string()));
             return;
         }
-        thread::sleep(Duration::from_millis(2));
+        if let Err(message) = wait_until(&mut mainloop, &context, deadline) {
+            let _ = ready.send(Err(message));
+            return;
+        }
     }
 
     let change_sender = changes.clone();
@@ -421,6 +454,12 @@ fn pulse_worker(
     mainloop.set_poll_func((poll_with_wake, &wake_fd as *const WakeFd as *mut c_void));
 
     loop {
+        // Drain the wake pipe before the queue. A command queued after this
+        // point leaves its byte in the pipe, so the poll below returns at once
+        // instead of sleeping on it.
+        drain_wake(&mut wake);
+
+        wake_fd.enabled.set(false);
         while let Ok(command) = commands.try_recv() {
             match command {
                 PulseCommand::Read(reply) => {
@@ -464,9 +503,7 @@ fn pulse_worker(
             return;
         }
 
-        // The wake byte is stale once the commands above are drained.
-        drain_wake(&mut wake);
-
+        wake_fd.enabled.set(true);
         if let Err(message) = pump(&mut mainloop, &context) {
             tracing::debug!(%message, "the Pulse connection ended");
             break;
@@ -480,24 +517,24 @@ fn pulse_worker(
     alive.store(false, Ordering::SeqCst);
 }
 
-fn iterate(mainloop: &mut Mainloop, context: &Context) -> Result<(), String> {
-    match mainloop.iterate(false) {
-        IterateResult::Success(_) => {}
-        IterateResult::Quit(_) => return Err("the Pulse main loop quit".to_string()),
-        IterateResult::Err(error) => return Err(format!("the Pulse main loop failed: {error}")),
-    }
-
-    match context.get_state() {
-        pulse::context::State::Failed | pulse::context::State::Terminated => {
-            Err("the Pulse connection failed".to_string())
-        }
-        _ => Ok(()),
-    }
+/// Blocks until the server has work or `deadline` passes, then dispatches.
+fn wait_until(mainloop: &mut Mainloop, context: &Context, deadline: Instant) -> Result<(), String> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let timeout = MicroSeconds(u64::try_from(remaining.as_micros()).unwrap_or(u64::MAX));
+    run_once(mainloop, context, Some(timeout))
 }
 
 /// Blocks until the server or the command wake pipe has work, then dispatches.
 fn pump(mainloop: &mut Mainloop, context: &Context) -> Result<(), String> {
-    if let Err(error) = mainloop.prepare(None) {
+    run_once(mainloop, context, None)
+}
+
+fn run_once(
+    mainloop: &mut Mainloop,
+    context: &Context,
+    timeout: Option<MicroSeconds>,
+) -> Result<(), String> {
+    if let Err(error) = mainloop.prepare(timeout) {
         return Err(format!("the Pulse main loop failed: {error}"));
     }
     if let Err(error) = mainloop.poll() {
@@ -517,13 +554,14 @@ fn pump(mainloop: &mut Mainloop, context: &Context) -> Result<(), String> {
 #[derive(Debug, Default)]
 struct PulseCache {
     names: HashMap<(EndpointKind, u32), String>,
-    channels: HashMap<(EndpointKind, u32), u8>,
+    /// The per-channel volumes from the last read, so a write keeps balance.
+    channels: HashMap<(EndpointKind, u32), ChannelVolumes>,
 }
 
 #[derive(Debug, Default)]
 struct PartialModel {
-    sinks: Vec<(RawEndpoint, u8)>,
-    sources: Vec<(RawEndpoint, u8)>,
+    sinks: Vec<(RawEndpoint, ChannelVolumes)>,
+    sources: Vec<(RawEndpoint, ChannelVolumes)>,
     default_sink: Option<String>,
     default_source: Option<String>,
     failed: bool,
@@ -605,14 +643,13 @@ fn read_model(
         if !running {
             break;
         }
-        iterate(mainloop, context)?;
         if Instant::now() >= deadline {
             sink_operation.cancel();
             source_operation.cancel();
             server_operation.cancel();
             return Err("Pulse device read timed out".to_string());
         }
-        thread::sleep(Duration::from_millis(1));
+        wait_until(mainloop, context, deadline)?;
     }
 
     let partial = {
@@ -661,7 +698,7 @@ fn read_model(
     })
 }
 
-fn raw_from_sink(info: &SinkInfo) -> (RawEndpoint, u8) {
+fn raw_from_sink(info: &SinkInfo) -> (RawEndpoint, ChannelVolumes) {
     (
         RawEndpoint {
             id: info.index,
@@ -670,11 +707,11 @@ fn raw_from_sink(info: &SinkInfo) -> (RawEndpoint, u8) {
             volume: normalized_volume(info.volume.avg()),
             muted: info.mute,
         },
-        info.volume.len().max(1),
+        info.volume,
     )
 }
 
-fn raw_from_source(info: &SourceInfo) -> (RawEndpoint, u8) {
+fn raw_from_source(info: &SourceInfo) -> (RawEndpoint, ChannelVolumes) {
     (
         RawEndpoint {
             id: info.index,
@@ -683,7 +720,7 @@ fn raw_from_source(info: &SourceInfo) -> (RawEndpoint, u8) {
             volume: normalized_volume(info.volume.avg()),
             muted: info.mute,
         },
-        info.volume.len().max(1),
+        info.volume,
     )
 }
 
@@ -696,7 +733,7 @@ fn normalized_volume(volume: Volume) -> f64 {
 
 fn assemble(
     kind: EndpointKind,
-    raw: Vec<(RawEndpoint, u8)>,
+    raw: Vec<(RawEndpoint, ChannelVolumes)>,
     default_name: Option<&str>,
 ) -> (Vec<AudioEndpoint>, Option<AudioEndpoint>) {
     let mut endpoints: Vec<AudioEndpoint> = raw
@@ -749,11 +786,10 @@ fn set_volume(
     id: u32,
     volume: f64,
 ) -> Result<(), String> {
-    let channels = cache.channels.get(&(kind, id)).copied().unwrap_or(2).max(1);
-    let mut volume_set = ChannelVolumes::default();
-    volume_set.set(
-        channels,
-        Volume(normalized_to_volume(volume.clamp(0.0, kind.max_volume()))),
+    let volume_set = scaled_volumes(
+        cache.channels.get(&(kind, id)).copied(),
+        volume.clamp(0.0, kind.max_volume()),
+        kind.max_volume(),
     );
 
     let outcome = Arc::new(Mutex::new(None));
@@ -869,14 +905,41 @@ fn finish<C: ?Sized>(
             operation.cancel();
             return Err("Pulse write timed out".to_string());
         }
-        iterate(mainloop, context)?;
-        thread::sleep(Duration::from_millis(1));
+        wait_until(mainloop, context, deadline)?;
     }
 
     match *outcome.lock().expect("pulse mutex poisoned") {
         Some(true) | None => Ok(()),
         Some(false) => Err("Pulse rejected the write".to_string()),
     }
+}
+
+/// Scales the current channel volumes so their average is `volume`, keeping
+/// the balance between channels. Each channel stays at or below `max`.
+fn scaled_volumes(current: Option<ChannelVolumes>, volume: f64, max: f64) -> ChannelVolumes {
+    let target = normalized_to_volume(volume);
+    let mut volumes = match current {
+        Some(current) if current.is_valid() && current.len() > 0 => current,
+        _ => {
+            let mut volumes = ChannelVolumes::default();
+            volumes.set(2, Volume(target));
+            return volumes;
+        }
+    };
+
+    let average = volumes.avg().0;
+    if average == 0 {
+        let channels = volumes.len();
+        volumes.set(channels, Volume(target));
+        return volumes;
+    }
+
+    let factor = f64::from(target) / f64::from(average);
+    let ceiling = f64::from(normalized_to_volume(max));
+    for channel in volumes.get_mut() {
+        channel.0 = (f64::from(channel.0) * factor).round().min(ceiling) as u32;
+    }
+    volumes
 }
 
 fn normalized_to_volume(volume: f64) -> u32 {
@@ -888,7 +951,7 @@ fn normalized_to_volume(volume: f64) -> u32 {
 mod tests {
     use super::*;
 
-    fn raw(id: u32, name: &str, volume: f64, muted: bool) -> (RawEndpoint, u8) {
+    fn raw(id: u32, name: &str, volume: f64, muted: bool) -> (RawEndpoint, ChannelVolumes) {
         (
             RawEndpoint {
                 id,
@@ -897,7 +960,7 @@ mod tests {
                 volume,
                 muted,
             },
-            2,
+            channels(&[normalized_to_volume(volume); 2]),
         )
     }
 
@@ -923,6 +986,57 @@ mod tests {
         );
 
         assert_eq!(endpoints[0].volume, 1.0);
+    }
+
+    fn channels(values: &[u32]) -> ChannelVolumes {
+        let mut volumes = ChannelVolumes::default();
+        volumes.set_len(values.len() as u8);
+        for (channel, value) in volumes.get_mut().iter_mut().zip(values) {
+            channel.0 = *value;
+        }
+        volumes
+    }
+
+    fn normal(fraction: f64) -> u32 {
+        normalized_to_volume(fraction)
+    }
+
+    #[test]
+    fn a_volume_write_keeps_the_channel_balance() {
+        let current = channels(&[normal(0.8), normal(0.4)]);
+        let scaled = scaled_volumes(Some(current), 0.3, 1.5);
+        let values: Vec<u32> = scaled.get().iter().map(|volume| volume.0).collect();
+
+        // Integer volumes round, so allow one unit either way.
+        for (value, expected) in values.iter().zip([normal(0.4), normal(0.2)]) {
+            assert!(value.abs_diff(expected) <= 1, "{values:?}");
+        }
+    }
+
+    #[test]
+    fn repeating_the_average_leaves_the_channels_alone() {
+        let current = channels(&[normal(0.7), normal(0.5)]);
+        let average = normalized_volume(current.avg());
+        let scaled = scaled_volumes(Some(current), average, 1.5);
+
+        assert_eq!(scaled.get(), current.get());
+    }
+
+    #[test]
+    fn silent_or_unknown_channels_get_the_same_volume() {
+        let silent = scaled_volumes(Some(channels(&[0, 0, 0])), 0.5, 1.5);
+        assert_eq!(silent.len(), 3);
+        assert!(silent.get().iter().all(|volume| volume.0 == normal(0.5)));
+
+        let unknown = scaled_volumes(None, 0.5, 1.5);
+        assert_eq!(unknown.len(), 2);
+        assert!(unknown.get().iter().all(|volume| volume.0 == normal(0.5)));
+    }
+
+    #[test]
+    fn a_scaled_channel_stays_under_the_cap() {
+        let scaled = scaled_volumes(Some(channels(&[normal(1.0), normal(0.5)])), 1.5, 1.5);
+        assert_eq!(scaled.get()[0].0, normal(1.5));
     }
 
     #[test]

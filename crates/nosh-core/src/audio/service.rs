@@ -79,6 +79,9 @@ pub struct AudioServiceConfig {
     pub required: AudioCapabilities,
     /// Merges slider movement into one backend write.
     pub debounce: Duration,
+    /// The longest a volume write waits while commands keep coming, so a
+    /// slider drag is heard before the user pauses.
+    pub debounce_max_wait: Duration,
     pub missing_env_retry: Duration,
     pub retry: RetryPolicy,
     pub stable_connection: Duration,
@@ -92,6 +95,7 @@ impl Default for AudioServiceConfig {
         Self {
             required: AudioCapabilities::OBSERVE,
             debounce: Duration::from_millis(35),
+            debounce_max_wait: Duration::from_millis(80),
             missing_env_retry: Duration::from_secs(2),
             retry: RetryPolicy::default(),
             stable_connection: Duration::from_secs(5),
@@ -226,6 +230,8 @@ impl AudioService {
             let mut recovered_backend = false;
             let mut pending: Option<PendingWrite> = None;
             let mut deadline: Option<tokio::time::Instant> = None;
+            // When the pending write must land even if commands keep coming.
+            let mut max_deadline = tokio::time::Instant::now();
 
             loop {
                 let debounce = async {
@@ -239,10 +245,28 @@ impl AudioService {
                     command = commands.recv() => {
                         match command {
                             Ok(command) => {
-                                if let Some(plan) = plan_volume(&command, &state) {
+                                if let Some(plan) =
+                                    plan_volume(&command, &state, pending.as_ref())
+                                {
+                                    // A write for another endpoint must not
+                                    // replace the pending one.
+                                    if let Some(write) =
+                                        pending.take_if(|write| !write.same_target(&plan))
+                                    {
+                                        apply_pending(
+                                            &resolved.backend,
+                                            write,
+                                            &mut state,
+                                            &events,
+                                        )
+                                        .await;
+                                    }
+                                    let now = tokio::time::Instant::now();
+                                    if pending.is_none() {
+                                        max_deadline = now + self.config.debounce_max_wait;
+                                    }
                                     pending = Some(plan);
-                                    deadline =
-                                        Some(tokio::time::Instant::now() + self.config.debounce);
+                                    deadline = Some((now + self.config.debounce).min(max_deadline));
                                 } else {
                                     // A non-volume command must wait for a
                                     // pending volume write.
@@ -271,6 +295,12 @@ impl AudioService {
                                 }
                             }
                             Err(_) => {
+                                // Land the last volume the user asked for
+                                // before shutting down.
+                                if let Some(write) = pending.take() {
+                                    apply_pending(&resolved.backend, write, &mut state, &events)
+                                        .await;
+                                }
                                 stop_task(&mut watch).await;
                                 return;
                             }
@@ -285,14 +315,11 @@ impl AudioService {
                     event = watch_rx.recv() => {
                         match event {
                             Ok(AudioBackendEvent::Changed) => {
-                                if refresh(
-                                    &resolved.backend,
-                                    &mut state,
-                                    &events,
-                                    None,
-                                )
-                                .await
-                                .is_err()
+                                // One read covers every change queued so far.
+                                while watch_rx.try_recv().is_ok() {}
+                                if refresh_external(&resolved.backend, &mut state, &events)
+                                    .await
+                                    .is_err()
                                 {
                                     stop_task(&mut watch).await;
                                     return;
@@ -344,6 +371,17 @@ impl AudioService {
                 }
             }
 
+            if pending.take().is_some()
+                && fail(
+                    &events,
+                    "the audio backend went away before the volume write",
+                )
+                .await
+                .is_err()
+            {
+                stop_task(&mut watch).await;
+                return;
+            }
             stop_task(&mut watch).await;
             if let Some(mut task) = recovery_task.take() {
                 stop_task(&mut task).await;
@@ -381,6 +419,12 @@ struct PendingWrite {
     volume: f64,
 }
 
+impl PendingWrite {
+    fn same_target(&self, other: &PendingWrite) -> bool {
+        self.kind == other.kind && self.id == other.id
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 enum UserTarget {
     Volume { kind: EndpointKind, id: u32 },
@@ -390,7 +434,15 @@ enum UserTarget {
 
 /// Turns a volume command into a debounced write. Returns `None` for every
 /// other command.
-fn plan_volume(command: &AudioCommand, state: &AudioState) -> Option<PendingWrite> {
+///
+/// The model only changes after a write lands, so a step inside the debounce
+/// window starts from the pending write's volume. Otherwise fast steps would
+/// all start from the same stale value and merge into one.
+fn plan_volume(
+    command: &AudioCommand,
+    state: &AudioState,
+    pending: Option<&PendingWrite>,
+) -> Option<PendingWrite> {
     match command {
         AudioCommand::SetVolume(volume) => {
             let endpoint = state.model.default_for(EndpointKind::Sink)?;
@@ -402,10 +454,13 @@ fn plan_volume(command: &AudioCommand, state: &AudioState) -> Option<PendingWrit
         }
         AudioCommand::StepVolume(delta) => {
             let endpoint = state.model.default_for(EndpointKind::Sink)?;
+            let current = pending
+                .filter(|write| write.kind == EndpointKind::Sink && write.id == endpoint.id)
+                .map_or(endpoint.volume, |write| write.volume);
             Some(PendingWrite {
                 kind: EndpointKind::Sink,
                 id: endpoint.id,
-                volume: AudioModel::clamped_volume(EndpointKind::Sink, endpoint.volume + *delta),
+                volume: AudioModel::clamped_volume(EndpointKind::Sink, current + *delta),
             })
         }
         AudioCommand::SetSourceVolume(volume) => {
@@ -482,14 +537,14 @@ async fn handle_command(
             )
             .await
         }
-        AudioCommand::SetDefault(id) => {
-            let kind = if state.model.endpoint(EndpointKind::Sink, id).is_some() {
-                EndpointKind::Sink
-            } else if state.model.endpoint(EndpointKind::Source, id).is_some() {
-                EndpointKind::Source
-            } else {
-                return fail(events, &format!("audio endpoint {id} does not exist")).await;
-            };
+        AudioCommand::SetDefault { kind, id } => {
+            if state.model.endpoint(kind, id).is_none() {
+                return fail(
+                    events,
+                    &format!("audio {} {id} does not exist", kind.label()),
+                )
+                .await;
+            }
 
             write_and_refresh(
                 backend,
@@ -550,21 +605,55 @@ async fn apply_pending(
 
 /// Re-reads the model, publishes it, and emits change events with the right
 /// origin. Returns `Err` when the event channel closed.
+///
+/// A refresh after a write always publishes, so widgets showing a rejected
+/// or clamped value snap back to the real one.
 async fn refresh(
     backend: &AudioBackendRef,
     state: &mut AudioState,
     events: &Emitter<AudioEvent>,
     user: Option<UserTarget>,
 ) -> Result<(), ()> {
-    let next = match backend.read().await {
-        Ok(model) => model,
+    let Some(next) = read_model(backend, events).await else {
+        return Ok(());
+    };
+    publish(state, next, user, events).await
+}
+
+/// Like `refresh`, for a backend change notification. Nothing is published
+/// when the model did not change, since servers report many changes the
+/// model does not show.
+async fn refresh_external(
+    backend: &AudioBackendRef,
+    state: &mut AudioState,
+    events: &Emitter<AudioEvent>,
+) -> Result<(), ()> {
+    let Some(next) = read_model(backend, events).await else {
+        return Ok(());
+    };
+    if next == state.model {
+        return Ok(());
+    }
+    publish(state, next, None, events).await
+}
+
+async fn read_model(backend: &AudioBackendRef, events: &Emitter<AudioEvent>) -> Option<AudioModel> {
+    match backend.read().await {
+        Ok(model) => Some(model),
         Err(error) => {
             tracing::warn!(%error, "audio read failed");
             let _ = events.send(AudioEvent::ReadFailed(error.to_string())).await;
-            return Ok(());
+            None
         }
-    };
+    }
+}
 
+async fn publish(
+    state: &mut AudioState,
+    next: AudioModel,
+    user: Option<UserTarget>,
+    events: &Emitter<AudioEvent>,
+) -> Result<(), ()> {
     let previous = std::mem::replace(&mut state.model, next.clone());
     emit_snapshot(events, &next).await?;
     emit_changes(&previous, &next, user, events).await
@@ -840,6 +929,7 @@ mod tests {
     fn config() -> AudioServiceConfig {
         AudioServiceConfig {
             debounce: Duration::from_millis(10),
+            debounce_max_wait: Duration::from_millis(20),
             missing_env_retry: Duration::from_millis(10),
             retry: RetryPolicy {
                 initial: Duration::from_millis(10),
@@ -1012,12 +1102,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_unchanged_model_is_not_published_again() {
+        let backend = FakeAudioBackend::new("fake", model(0.3)).arc();
+        let (command_tx, command_rx) = async_channel::unbounded();
+        let (event_tx, event_rx) = async_channel::unbounded();
+        let service = AudioService::with_candidates(vec![candidate(backend.clone())], config());
+        let task = tokio::spawn(service.run(command_rx, event_tx));
+
+        backend.wait_until_watching().await;
+        wait_for_audio(&event_rx, |event| {
+            matches!(event, Event::Audio(AudioEvent::Snapshot(_)))
+        })
+        .await;
+        backend.push_external().await;
+        backend.push_external().await;
+        backend.set_model(model(0.8)).await;
+        backend.push_external().await;
+
+        // Only the last notification changed the model.
+        let event = wait_for_audio(&event_rx, |event| {
+            matches!(event, Event::Audio(AudioEvent::Snapshot(_)))
+        })
+        .await;
+        match event {
+            Event::Audio(AudioEvent::Snapshot(model)) => {
+                assert_eq!(model.default_sink.map(|sink| sink.volume), Some(0.8));
+            }
+            other => panic!("unexpected event {other:?}"),
+        }
+
+        drop(command_tx);
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn slider_movement_merges_into_one_write() {
         let backend = FakeAudioBackend::new("fake", model(0.3)).arc();
         let (command_tx, command_rx) = async_channel::unbounded();
         let (event_tx, event_rx) = async_channel::unbounded();
         let mut config = config();
         config.debounce = Duration::from_millis(50);
+        config.debounce_max_wait = Duration::from_millis(200);
         let service = AudioService::with_candidates(vec![candidate(backend.clone())], config);
         let task = tokio::spawn(service.run(command_rx, event_tx));
 
@@ -1049,6 +1174,182 @@ mod tests {
                 volume: 0.45,
             }]
         );
+
+        drop(command_tx);
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fast_steps_inside_the_debounce_window_accumulate() {
+        let backend = FakeAudioBackend::new("fake", model(0.3)).arc();
+        let (command_tx, command_rx) = async_channel::unbounded();
+        let (event_tx, event_rx) = async_channel::unbounded();
+        let mut config = config();
+        config.debounce = Duration::from_millis(50);
+        config.debounce_max_wait = Duration::from_millis(200);
+        let service = AudioService::with_candidates(vec![candidate(backend.clone())], config);
+        let task = tokio::spawn(service.run(command_rx, event_tx));
+
+        backend.wait_until_watching().await;
+        for _ in 0..3 {
+            command_tx
+                .send(AudioCommand::StepVolume(VOLUME_STEP))
+                .await
+                .unwrap();
+        }
+
+        wait_for_audio(&event_rx, |event| {
+            matches!(
+                event,
+                Event::Audio(AudioEvent::VolumeChanged {
+                    origin: ChangeOrigin::User,
+                    ..
+                })
+            )
+        })
+        .await;
+
+        let writes = backend.writes().await;
+        assert!(
+            matches!(
+                writes.as_slice(),
+                [FakeWrite::Volume { volume, .. }] if (*volume - 0.45).abs() < 1e-9
+            ),
+            "unexpected writes {writes:?}"
+        );
+
+        drop(command_tx);
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_long_drag_writes_before_the_user_pauses() {
+        let backend = FakeAudioBackend::new("fake", model(0.3)).arc();
+        let (command_tx, command_rx) = async_channel::unbounded();
+        let (event_tx, _event_rx) = async_channel::unbounded();
+        let mut config = config();
+        config.debounce = Duration::from_millis(40);
+        config.debounce_max_wait = Duration::from_millis(60);
+        let service = AudioService::with_candidates(vec![candidate(backend.clone())], config);
+        let task = tokio::spawn(service.run(command_rx, event_tx));
+
+        backend.wait_until_watching().await;
+        // Commands keep coming faster than the debounce for 300 ms.
+        for step in 0..30 {
+            command_tx
+                .send(AudioCommand::SetVolume(0.3 + f64::from(step) * 0.01))
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let writes = backend.writes().await;
+        assert!(
+            writes.len() >= 2,
+            "a drag wrote only {} times before the pause",
+            writes.len()
+        );
+
+        drop(command_tx);
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_write_for_another_endpoint_flushes_the_pending_one() {
+        let backend = FakeAudioBackend::new("fake", model(0.3)).arc();
+        let (command_tx, command_rx) = async_channel::unbounded();
+        let (event_tx, event_rx) = async_channel::unbounded();
+        let mut config = config();
+        config.debounce = Duration::from_millis(50);
+        config.debounce_max_wait = Duration::from_millis(200);
+        let service = AudioService::with_candidates(vec![candidate(backend.clone())], config);
+        let task = tokio::spawn(service.run(command_rx, event_tx));
+
+        backend.wait_until_watching().await;
+        command_tx.send(AudioCommand::SetVolume(0.4)).await.unwrap();
+        command_tx
+            .send(AudioCommand::SetSourceVolume(0.6))
+            .await
+            .unwrap();
+
+        wait_for_audio(&event_rx, |event| {
+            matches!(
+                event,
+                Event::Audio(AudioEvent::VolumeChanged {
+                    kind: EndpointKind::Source,
+                    origin: ChangeOrigin::User,
+                    ..
+                })
+            )
+        })
+        .await;
+
+        assert_eq!(
+            backend.writes().await,
+            vec![
+                FakeWrite::Volume {
+                    kind: EndpointKind::Sink,
+                    id: 1,
+                    volume: 0.4,
+                },
+                FakeWrite::Volume {
+                    kind: EndpointKind::Source,
+                    id: 2,
+                    volume: 0.6,
+                },
+            ]
+        );
+
+        drop(command_tx);
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_pending_write_lands_when_the_commands_close() {
+        let backend = FakeAudioBackend::new("fake", model(0.3)).arc();
+        let (command_tx, command_rx) = async_channel::unbounded();
+        let (event_tx, _event_rx) = async_channel::unbounded();
+        let mut config = config();
+        config.debounce = Duration::from_secs(10);
+        config.debounce_max_wait = Duration::from_secs(10);
+        let service = AudioService::with_candidates(vec![candidate(backend.clone())], config);
+        let task = tokio::spawn(service.run(command_rx, event_tx));
+
+        backend.wait_until_watching().await;
+        command_tx.send(AudioCommand::SetVolume(0.4)).await.unwrap();
+        drop(command_tx);
+        task.await.unwrap();
+
+        assert_eq!(
+            backend.writes().await,
+            vec![FakeWrite::Volume {
+                kind: EndpointKind::Sink,
+                id: 1,
+                volume: 0.4,
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_pending_write_fails_when_the_backend_goes_away() {
+        let mut backend = FakeAudioBackend::new("fake", model(0.3));
+        // The watch ends at once, so the backend drops after each connect.
+        backend.hold_watch = false;
+        let backend = backend.arc();
+        let (command_tx, command_rx) = async_channel::unbounded();
+        let (event_tx, event_rx) = async_channel::unbounded();
+        let mut config = config();
+        config.debounce = Duration::from_secs(10);
+        config.debounce_max_wait = Duration::from_secs(10);
+        command_tx.send(AudioCommand::SetVolume(0.4)).await.unwrap();
+        let service = AudioService::with_candidates(vec![candidate(backend.clone())], config);
+        let task = tokio::spawn(service.run(command_rx, event_tx));
+
+        wait_for_audio(&event_rx, |event| {
+            matches!(event, Event::Audio(AudioEvent::WriteFailed(_)))
+        })
+        .await;
+        assert!(backend.writes().await.is_empty());
 
         drop(command_tx);
         task.await.unwrap();
@@ -1121,6 +1422,47 @@ mod tests {
                 kind: EndpointKind::Sink,
                 id: 3,
                 muted: true,
+            }]
+        );
+
+        drop(command_tx);
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn set_default_uses_the_kind_when_ids_collide() {
+        // Pulse numbers sinks and sources separately, so both can be 2.
+        let mut colliding = model(0.3);
+        colliding.sinks.push(endpoint(2, 0.4));
+        let backend = FakeAudioBackend::new("fake", colliding).arc();
+        let (command_tx, command_rx) = async_channel::unbounded();
+        let (event_tx, event_rx) = async_channel::unbounded();
+        let service = AudioService::with_candidates(vec![candidate(backend.clone())], config());
+        let task = tokio::spawn(service.run(command_rx, event_tx));
+
+        backend.wait_until_watching().await;
+        command_tx
+            .send(AudioCommand::SetDefault {
+                kind: EndpointKind::Source,
+                id: 2,
+            })
+            .await
+            .unwrap();
+
+        wait_for_audio(&event_rx, |event| {
+            matches!(event, Event::Audio(AudioEvent::Snapshot(_)))
+        })
+        .await;
+        wait_for_audio(&event_rx, |event| {
+            matches!(event, Event::Audio(AudioEvent::Snapshot(_)))
+        })
+        .await;
+
+        assert_eq!(
+            backend.writes().await,
+            vec![FakeWrite::Default {
+                kind: EndpointKind::Source,
+                id: 2,
             }]
         );
 

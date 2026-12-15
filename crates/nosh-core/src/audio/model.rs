@@ -163,7 +163,12 @@ pub enum AudioCommand {
     },
     SetMuted(bool),
     ToggleMute(EndpointKind),
-    SetDefault(u32),
+    /// Makes an endpoint the default. Pulse indexes sinks and sources
+    /// separately, so the id alone does not say which one is meant.
+    SetDefault {
+        kind: EndpointKind,
+        id: u32,
+    },
 }
 
 #[derive(Debug, Clone)]

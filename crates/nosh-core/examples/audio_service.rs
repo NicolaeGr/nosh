@@ -3,8 +3,9 @@
 //! Run with:
 //! `cargo run -p nosh-core --example audio_service`
 //!
-//! The volume step is zero, so the service writes the value the server already
-//! has. Nothing in the user's audio session changes.
+//! The volume step is zero, so the service writes back the volume the model
+//! reports and the channel balance stays. A sink above the 150 % cap is
+//! written back at the cap.
 
 #[cfg(not(feature = "audio-pulse"))]
 fn main() {

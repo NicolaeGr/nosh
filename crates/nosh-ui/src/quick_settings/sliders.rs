@@ -451,7 +451,7 @@ impl EndpointRow {
             let id = endpoint.id;
             let core = Rc::clone(&core);
             default.connect_clicked(move |_| {
-                core.send(AudioCommand::SetDefault(id));
+                core.send(AudioCommand::SetDefault { kind, id });
             });
         }
 

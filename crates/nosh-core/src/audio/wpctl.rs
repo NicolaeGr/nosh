@@ -113,9 +113,11 @@ impl AudioBackend for WpctlBackend {
     }
 
     async fn probe(&self) -> Result<AudioCapabilities, BackendError> {
-        // `wpctl status` succeeds when the server has no default sink yet, so a
-        // probe does not require one.
-        self.run(&["status"]).await?;
+        // A full read, not only `wpctl status`: a wpctl that answers status but
+        // cannot list devices would fail every read, and the service would
+        // retry it forever instead of falling back. The read succeeds when the
+        // server has no default sink yet, so a probe does not require one.
+        self.read_model().await?;
         Ok(AudioCapabilities::READ | AudioCapabilities::WATCH | AudioCapabilities::WRITE)
     }
 
@@ -189,9 +191,9 @@ impl WpctlBackend {
         loop {
             match lines.next_line().await {
                 Ok(Some(line)) => {
-                    let relevant =
-                        line.contains("sink") || line.contains("source") || line.contains("server");
-                    if relevant && events.send(AudioBackendEvent::Changed).await.is_err() {
+                    if is_endpoint_event(&line)
+                        && events.send(AudioBackendEvent::Changed).await.is_err()
+                    {
                         return Ok(());
                     }
                 }
@@ -223,6 +225,12 @@ impl WpctlBackend {
             }
         }
     }
+}
+
+/// Whether a `pactl subscribe` line can change the model. Stream events such
+/// as `on sink-input #12` fire constantly during playback and are ignored.
+fn is_endpoint_event(line: &str) -> bool {
+    line.contains(" on sink #") || line.contains(" on source #") || line.contains(" on server")
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -523,6 +531,42 @@ Video
         );
         assert!(!model.sinks[0].is_default);
         assert_eq!(model.sources[1].volume, 1.0);
+    }
+
+    fn fake_wpctl(script: &str) -> (tempfile::TempDir, WpctlBackend) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wpctl");
+        std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let backend = WpctlBackend::with_config(WpctlConfig {
+            binary: path.to_string_lossy().into_owned(),
+            ..WpctlConfig::default()
+        });
+        (dir, backend)
+    }
+
+    #[tokio::test]
+    async fn the_probe_fails_when_the_devices_cannot_be_listed() {
+        let (_dir, backend) = fake_wpctl(r#"[ "$1" = status ] && exit 0; exit 1"#);
+        assert!(backend.probe().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn the_probe_passes_when_every_read_works() {
+        let (_dir, backend) = fake_wpctl("exit 0");
+        assert!(backend.probe().await.is_ok());
+    }
+
+    #[test]
+    fn only_endpoint_and_server_events_count() {
+        assert!(is_endpoint_event("Event 'change' on sink #68"));
+        assert!(is_endpoint_event("Event 'new' on source #70"));
+        assert!(is_endpoint_event("Event 'change' on server #4294967295"));
+        assert!(!is_endpoint_event("Event 'change' on sink-input #103"));
+        assert!(!is_endpoint_event("Event 'remove' on source-output #12"));
+        assert!(!is_endpoint_event("Event 'change' on client #40"));
     }
 
     #[test]

@@ -753,14 +753,14 @@ fn build_content(
 
     let header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     header.add_css_class("CenterPanelDateRow");
-    let date = gtk::Label::new(Some(&today_text()));
+    let date = gtk::Label::new(None);
     date.add_css_class("CenterPanelDate");
     date.set_xalign(0.0);
     date.set_hexpand(true);
     header.append(&date);
     content.append(&header);
 
-    let calendar = CalendarView::new();
+    let calendar = CalendarView::new(date);
     let media_view = MediaView::new(core);
     let notifications_view = NotificationsView::new(history);
 
@@ -1022,6 +1022,9 @@ fn notification_row(
 /// feed's cards with a graph of the selected card's history.
 struct CalendarView {
     root: gtk::Box,
+    /// The date above the panel tabs. It is set on every render, so a panel
+    /// opened after midnight shows the new day.
+    date: gtk::Label,
     month_label: gtk::Label,
     grid_slot: gtk::Box,
     /// Hidden until the panel feed reports, so without a script the calendar
@@ -1029,12 +1032,17 @@ struct CalendarView {
     feed: gtk::Box,
     feed_title: gtk::Label,
     cards: gtk::Box,
+    /// The card buttons, kept across snapshots so a refresh only changes
+    /// their text.
+    card_widgets: RefCell<Vec<FeedCardWidgets>>,
+    /// Shown in the card row when the feed has no cards.
+    cards_empty: gtk::Label,
     graph: Rc<FeedGraph>,
     offset: Cell<i32>,
 }
 
 impl CalendarView {
-    fn new() -> Rc<Self> {
+    fn new(date: gtk::Label) -> Rc<Self> {
         let root = gtk::Box::new(gtk::Orientation::Vertical, 5);
         root.add_css_class("CalendarSide");
         root.set_vexpand(true);
@@ -1072,6 +1080,9 @@ impl CalendarView {
         cards.add_css_class("FeedRow");
         cards.set_homogeneous(true);
         feed.append(&cards);
+        let cards_empty = gtk::Label::new(None);
+        cards_empty.add_css_class("FeedEmpty");
+        cards_empty.set_xalign(0.0);
 
         let graph = FeedGraph::new();
         feed.append(graph.widget());
@@ -1080,11 +1091,14 @@ impl CalendarView {
         let month_click = month_label.clone();
         let view = Rc::new(Self {
             root,
+            date,
             month_label,
             grid_slot,
             feed,
             feed_title,
             cards,
+            card_widgets: RefCell::new(Vec::new()),
+            cards_empty,
             graph,
             offset: Cell::new(0),
         });
@@ -1130,9 +1144,6 @@ impl CalendarView {
     /// selected while it is listed, and the first card is selected otherwise.
     fn set_feed(self: &Rc<Self>, snapshot: Option<&FeedSnapshot>) {
         self.feed.set_visible(true);
-        while let Some(child) = self.cards.first_child() {
-            self.cards.remove(&child);
-        }
 
         let title = snapshot.and_then(|snapshot| snapshot.title.as_deref());
         self.feed_title.set_text(title.unwrap_or_default());
@@ -1144,19 +1155,25 @@ impl CalendarView {
         let has_history = cards.iter().any(|card| !card.history.is_empty());
         self.graph.widget().set_visible(has_history);
         if let Some(snapshot) = snapshot {
-            self.graph.set_snapshot(snapshot);
+            self.graph.set_snapshot(snapshot, cards);
         }
 
         if cards.is_empty() {
+            for widgets in self.card_widgets.borrow_mut().drain(..) {
+                self.cards.remove(&widgets.button);
+            }
             let text = snapshot
                 .and_then(|snapshot| snapshot.message.as_deref())
                 .unwrap_or("Not Available");
-            let empty = gtk::Label::new(Some(text));
-            empty.add_css_class("FeedEmpty");
-            empty.set_xalign(0.0);
-            self.cards.append(&empty);
+            self.cards_empty.set_text(text);
+            if self.cards_empty.parent().is_none() {
+                self.cards.append(&self.cards_empty);
+            }
             self.graph.select(None);
             return;
+        }
+        if self.cards_empty.parent().is_some() {
+            self.cards.remove(&self.cards_empty);
         }
 
         let selected = self
@@ -1164,28 +1181,27 @@ impl CalendarView {
             .selected()
             .filter(|(id, _)| cards.iter().any(|card| &card.id == id))
             .map_or_else(|| cards[0].id.clone(), |(id, _)| id);
-        for card in cards {
-            let button = feed_card(card);
+
+        let mut widgets = self.card_widgets.borrow_mut();
+        while widgets.len() > cards.len() {
+            if let Some(extra) = widgets.pop() {
+                self.cards.remove(&extra.button);
+            }
+        }
+        while widgets.len() < cards.len() {
+            let card = FeedCardWidgets::new(self);
+            self.cards.append(&card.button);
+            widgets.push(card);
+        }
+        for (card, widget) in cards.iter().zip(widgets.iter()) {
+            widget.show(card);
             if card.id == selected {
-                button.add_css_class("selected");
+                widget.button.add_css_class("selected");
                 self.graph
                     .select(Some((card.id.clone(), card.label.clone())));
+            } else {
+                widget.button.remove_css_class("selected");
             }
-            let weak = Rc::downgrade(self);
-            let (id, label) = (card.id.clone(), card.label.clone());
-            button.connect_clicked(move |button| {
-                let Some(view) = weak.upgrade() else {
-                    return;
-                };
-                let mut child = view.cards.first_child();
-                while let Some(widget) = child {
-                    widget.remove_css_class("selected");
-                    child = widget.next_sibling();
-                }
-                button.add_css_class("selected");
-                view.graph.select(Some((id.clone(), label.clone())));
-            });
-            self.cards.append(&button);
         }
     }
 
@@ -1197,6 +1213,7 @@ impl CalendarView {
     fn render(&self) {
         // The time axis ends at now, so it moves on while the panel is shut.
         self.graph.refresh();
+        self.date.set_text(&today_text());
         let month = Month::for_offset(self.offset.get());
         self.month_label.set_text(&month.label);
         while let Some(child) = self.grid_slot.first_child() {
@@ -1206,31 +1223,71 @@ impl CalendarView {
     }
 }
 
-fn feed_card(card: &FeedCard) -> gtk::Button {
-    let button = gtk::Button::new();
-    button.add_css_class("FeedCard");
-    button.set_focus_on_click(false);
-    let tooltip = card
-        .tooltip
-        .clone()
-        .unwrap_or_else(|| format!("{}: {}", card.label, card.value));
-    button.set_tooltip_text(Some(&tooltip));
+/// One feed card button. Its click handler reads the card it shows from
+/// `card`, so the button outlives the snapshot that created it.
+struct FeedCardWidgets {
+    button: gtk::Button,
+    name: gtk::Label,
+    value: gtk::Label,
+    /// The id and label of the card shown.
+    card: Rc<RefCell<(String, String)>>,
+}
 
-    let body = gtk::Box::new(gtk::Orientation::Vertical, 1);
+impl FeedCardWidgets {
+    fn new(view: &Rc<CalendarView>) -> Self {
+        let button = gtk::Button::new();
+        button.add_css_class("FeedCard");
+        button.set_focus_on_click(false);
 
-    let name = gtk::Label::new(Some(&card.label));
-    name.add_css_class("FeedName");
-    name.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    name.set_max_width_chars(1);
-    name.set_hexpand(true);
-    body.append(&name);
+        let body = gtk::Box::new(gtk::Orientation::Vertical, 1);
 
-    let value = gtk::Label::new(Some(&card.value));
-    value.add_css_class("FeedValue");
-    value.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    body.append(&value);
-    button.set_child(Some(&body));
-    button
+        let name = gtk::Label::new(None);
+        name.add_css_class("FeedName");
+        name.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        name.set_max_width_chars(1);
+        name.set_hexpand(true);
+        body.append(&name);
+
+        let value = gtk::Label::new(None);
+        value.add_css_class("FeedValue");
+        value.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        body.append(&value);
+        button.set_child(Some(&body));
+
+        let card = Rc::new(RefCell::new((String::new(), String::new())));
+        {
+            let weak = Rc::downgrade(view);
+            let card = Rc::clone(&card);
+            button.connect_clicked(move |button| {
+                let Some(view) = weak.upgrade() else {
+                    return;
+                };
+                for widgets in view.card_widgets.borrow().iter() {
+                    widgets.button.remove_css_class("selected");
+                }
+                button.add_css_class("selected");
+                view.graph.select(Some(card.borrow().clone()));
+            });
+        }
+
+        Self {
+            button,
+            name,
+            value,
+            card,
+        }
+    }
+
+    fn show(&self, card: &FeedCard) {
+        let tooltip = card
+            .tooltip
+            .clone()
+            .unwrap_or_else(|| format!("{}: {}", card.label, card.value));
+        self.button.set_tooltip_text(Some(&tooltip));
+        self.name.set_text(&card.label);
+        self.value.set_text(&card.value);
+        *self.card.borrow_mut() = (card.id.clone(), card.label.clone());
+    }
 }
 
 /// The selected card's history over the snapshot's window, ending at now. The
@@ -1364,11 +1421,12 @@ impl FeedGraph {
         self.refresh();
     }
 
-    fn set_snapshot(&self, snapshot: &FeedSnapshot) {
+    /// Takes the window and unit of `snapshot`, and the history of the
+    /// `shown` cards only: no other card can be selected.
+    fn set_snapshot(&self, snapshot: &FeedSnapshot, shown: &[FeedCard]) {
         {
             let mut data = self.data.borrow_mut();
-            data.history = snapshot
-                .cards
+            data.history = shown
                 .iter()
                 .map(|card| (card.id.clone(), card.history.clone()))
                 .collect();
@@ -1666,9 +1724,10 @@ impl Marquee {
     }
 
     /// Starts the frame callback unless it is already running. It stops on its
-    /// own once the text fits, and `set_text` starts it again.
+    /// own once the text fits, and `set_text` starts it again. An unmapped
+    /// viewport has no frames to animate; mapping it kicks the marquee.
     fn kick(self: &Rc<Self>) {
-        if self.tick.borrow().is_some() {
+        if !self.viewport.is_mapped() || self.tick.borrow().is_some() {
             return;
         }
         let weak = Rc::downgrade(self);
@@ -1778,7 +1837,9 @@ struct MediaView {
     art_url: RefCell<String>,
     /// The player identity. It decides whether the browser art fallback runs.
     identity: RefCell<String>,
-    /// The directory Firefox-family browsers write their artwork into.
+    /// The directory Firefox-family browsers write their artwork into. Only
+    /// a Firefox-family player sets it, so another player's art directory
+    /// never stands in for the browser's.
     art_dir: RefCell<Option<PathBuf>>,
     /// When the current track was first seen. Artwork older than this belongs
     /// to the previous track.
@@ -1787,7 +1848,14 @@ struct MediaView {
     /// the shell can start long after the browser wrote it.
     allow_any_art: Cell<bool>,
     art_loaded: Cell<bool>,
+    /// Whether a load for the current track is in flight.
+    art_loading: Cell<bool>,
+    /// Load attempts for the current track, every one counted against
+    /// `ART_RETRIES`.
     art_retries: Cell<u8>,
+    /// Bumped on every track change, so a load that finishes late for an
+    /// earlier track is dropped.
+    art_generation: Cell<u64>,
     marquee: Rc<Marquee>,
     artist: gtk::Label,
     previous: gtk::Button,
@@ -1795,9 +1863,17 @@ struct MediaView {
     play_icon: gtk::Image,
     next: gtk::Button,
     seek: gtk::Scale,
+    /// Whether the pointer holds the seek slider. Model updates leave a held
+    /// knob alone, and the seek is sent once on release.
+    seek_dragging: Rc<Cell<bool>>,
+    /// Where the held seek knob is, sent on release.
+    seek_pending: Cell<Option<f64>>,
     elapsed: gtk::Label,
     total: gtk::Label,
     volume: gtk::Scale,
+    /// Whether the pointer holds the volume slider. Model updates leave a
+    /// held knob alone, and follow external changes otherwise.
+    volume_dragging: Rc<Cell<bool>>,
     volume_icon: gtk::Image,
     volume_value: gtk::Label,
     core: Rc<Core>,
@@ -1916,7 +1992,9 @@ impl MediaView {
             track_started: Cell::new(None),
             allow_any_art: Cell::new(true),
             art_loaded: Cell::new(false),
+            art_loading: Cell::new(false),
             art_retries: Cell::new(0),
+            art_generation: Cell::new(0),
             marquee,
             artist,
             previous,
@@ -1924,9 +2002,12 @@ impl MediaView {
             play_icon,
             next,
             seek: progress,
+            seek_dragging: Rc::new(Cell::new(false)),
+            seek_pending: Cell::new(None),
             elapsed,
             total,
             volume: level,
+            volume_dragging: Rc::new(Cell::new(false)),
             volume_icon,
             volume_value: value,
             core,
@@ -1953,10 +2034,18 @@ impl MediaView {
             let weak = Rc::downgrade(&view);
             view.seek.connect_change_value(move |_, _, value| {
                 if let Some(view) = weak.upgrade() {
-                    let length = view.model.borrow().length;
-                    if let Some(length) = length {
-                        let millis = (length.as_secs_f64() * value * 1000.0).round() as u64;
-                        view.core.send(MediaCommand::Seek(millis));
+                    let value = value.clamp(0.0, 1.0);
+                    if view.seek_dragging.get() {
+                        // A drag sends one seek on release. Until then only
+                        // the time label follows the knob.
+                        view.seek_pending.set(Some(value));
+                        let length = view.model.borrow().length;
+                        if let Some(length) = length {
+                            view.elapsed
+                                .set_text(&format_duration(length.mul_f64(value)));
+                        }
+                    } else {
+                        view.send_seek(value);
                     }
                 }
                 glib::Propagation::Proceed
@@ -1964,18 +2053,47 @@ impl MediaView {
         }
         {
             let weak = Rc::downgrade(&view);
+            track_drag(&view.seek, &view.seek_dragging, move || {
+                if let Some(view) = weak.upgrade() {
+                    if let Some(value) = view.seek_pending.take() {
+                        view.send_seek(value);
+                    }
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(&view);
             view.volume.connect_change_value(move |_, _, value| {
                 if let Some(view) = weak.upgrade() {
-                    view.core.send(MediaCommand::SetVolume(value / 100.0));
+                    // The core keeps only the last of queued volume changes,
+                    // so a drag can follow the knob live.
+                    view.core
+                        .send(MediaCommand::SetVolume(value.clamp(0.0, 100.0) / 100.0));
                 }
                 glib::Propagation::Proceed
             });
         }
+        track_drag(&view.volume, &view.volume_dragging, || {});
         view
     }
 
     fn widget(&self) -> &gtk::Box {
         &self.root
+    }
+
+    /// Seeks to `progress` of the track. The shown position moves at once, so
+    /// the knob does not jump back before the player reports the new one.
+    fn send_seek(&self, progress: f64) {
+        let Some(length) = self.model.borrow().length else {
+            return;
+        };
+        let target = length.mul_f64(progress.clamp(0.0, 1.0));
+        self.model.borrow_mut().position = target;
+        self.updated.set(Instant::now());
+        self.elapsed.set_text(&format_duration(target));
+        self.core.send(MediaCommand::Seek(
+            target.as_millis().min(u64::MAX as u128) as u64
+        ));
     }
 
     /// Tells the core whether the media view is on screen. The service polls
@@ -1990,7 +2108,7 @@ impl MediaView {
     }
 
     /// Shows the player the core picked.
-    fn render(&self, model: &MediaModel) {
+    fn render(self: &Rc<Self>, model: &MediaModel) {
         let active = model.is_active();
         let (title, subtitle) = if active {
             (model.title.clone(), model.subtitle())
@@ -2023,29 +2141,36 @@ impl MediaView {
                 .map(format_duration)
                 .unwrap_or_else(|| "--:--".to_string()),
         );
-        self.elapsed.set_text(&format_duration(model.position));
-        self.seek.set_value(model.progress());
+        if !self.seek_dragging.get() {
+            self.elapsed.set_text(&format_duration(model.position));
+            self.seek.set_value(model.progress());
+        }
 
         let volume = (model.volume * 100.0).round().clamp(0.0, 100.0);
-        if !self.volume.has_focus() {
+        if !self.volume_dragging.get() {
             self.volume.set_value(volume);
         }
         self.volume_value.set_text(&format!("{}%", volume as i32));
         self.volume_icon
             .set_icon_name(Some(volume_icon_name(volume / 100.0)));
 
-        if *self.art_key.borrow() != art_key(model) {
+        // The art loads when the track changes. The panel tick retries a
+        // failed load, within the cap; a model update for the same track
+        // does not, since it arrives every poll.
+        let key = art_key(model);
+        if *self.art_key.borrow() != key {
             let first = self.art_key.borrow().is_empty();
-            *self.art_key.borrow_mut() = art_key(model);
+            *self.art_key.borrow_mut() = key;
             *self.art_url.borrow_mut() = model.art_url.clone();
             *self.identity.borrow_mut() = model.identity.clone();
             self.allow_any_art.set(first);
             self.track_started.set(Some(SystemTime::now()));
             self.art_loaded.set(false);
+            self.art_loading.set(false);
             self.art_retries.set(0);
-            self.refresh_art(false);
-        } else if !self.art_loaded.get() {
-            self.refresh_art(false);
+            self.art_generation
+                .set(self.art_generation.get().wrapping_add(1));
+            self.refresh_art();
         }
 
         *self.model.borrow_mut() = model.clone();
@@ -2058,37 +2183,95 @@ impl MediaView {
     /// Firefox-family browsers sometimes omit the URL entirely while still
     /// writing the image, so that case falls back to the newest file in their
     /// artwork directory.
-    fn refresh_art(&self, retry: bool) {
-        if self.art_loaded.get() {
+    ///
+    /// Every attempt counts against `ART_RETRIES`. Files are read and decoded
+    /// at the shown size on a worker thread, and remote URLs are fetched
+    /// asynchronously, so the UI thread never waits on a load.
+    fn refresh_art(self: &Rc<Self>) {
+        if self.art_loaded.get() || self.art_loading.get() {
             return;
         }
-        // The once-a-second retries give a browser time to write the file,
-        // then stop: each one decodes on the UI thread. A track change or a
-        // metadata update still tries again.
-        if retry {
-            let attempts = self.art_retries.get();
-            if attempts >= ART_RETRIES {
-                return;
-            }
-            self.art_retries.set(attempts + 1);
+        let attempts = self.art_retries.get();
+        if attempts >= ART_RETRIES {
+            return;
         }
+        self.art_retries.set(attempts + 1);
+        self.art_loading.set(true);
 
         let url = self.art_url.borrow().clone();
-        if let Some(path) = art_path(&url) {
-            if let Some(parent) = path.parent() {
+        let generation = self.art_generation.get();
+        let weak = Rc::downgrade(self);
+
+        if is_remote_url(&url) {
+            glib::spawn_future_local(async move {
+                let art = match gtk::gio::File::for_uri(&url).load_contents_future().await {
+                    Ok((bytes, _)) => {
+                        let bytes = bytes.to_vec();
+                        gtk::gio::spawn_blocking(move || decode_art(&bytes))
+                            .await
+                            .ok()
+                            .flatten()
+                    }
+                    Err(error) => {
+                        tracing::debug!(%url, %error, "remote cover art could not be fetched");
+                        None
+                    }
+                };
+                if let Some(view) = weak.upgrade() {
+                    // A failed fetch is not retried: the network or a missing
+                    // URI handler will not change within a few seconds.
+                    view.finish_art(generation, art, None, true);
+                }
+            });
+            return;
+        }
+
+        let path = art_path(&url);
+        let firefox = self.identity_is_firefox_family();
+        if firefox {
+            if let Some(parent) = path.as_deref().and_then(Path::parent) {
                 *self.art_dir.borrow_mut() = Some(parent.to_path_buf());
             }
         }
-
-        let pixbuf = local_art_pixbuf(&url).or_else(|| {
-            if self.identity_is_firefox_family() {
-                self.browser_art_pixbuf()
-            } else {
+        let browser = firefox.then(|| BrowserArt {
+            dir: self.art_dir.borrow().clone(),
+            since: if self.allow_any_art.get() {
                 None
+            } else {
+                self.track_started.get()
+            },
+        });
+
+        glib::spawn_future_local(async move {
+            let loaded = gtk::gio::spawn_blocking(move || load_local_art(path, browser))
+                .await
+                .unwrap_or((None, None));
+            if let Some(view) = weak.upgrade() {
+                view.finish_art(generation, loaded.0, loaded.1, false);
             }
         });
-        let Some(pixbuf) = pixbuf else {
-            if retry && self.art_retries.get() == ART_RETRIES {
+    }
+
+    /// Shows a finished load, unless the track changed meanwhile.
+    fn finish_art(
+        &self,
+        generation: u64,
+        art: Option<LoadedArt>,
+        dir: Option<PathBuf>,
+        remote: bool,
+    ) {
+        if generation != self.art_generation.get() {
+            return;
+        }
+        self.art_loading.set(false);
+        if let Some(dir) = dir {
+            *self.art_dir.borrow_mut() = Some(dir);
+        }
+        let Some(art) = art else {
+            if remote {
+                self.art_retries.set(ART_RETRIES);
+            }
+            if self.art_retries.get() >= ART_RETRIES {
                 tracing::debug!(
                     url = %self.art_url.borrow(),
                     "cover art could not be loaded"
@@ -2098,11 +2281,8 @@ impl MediaView {
             return;
         };
 
-        let (width, height) = art_size(pixbuf.width(), pixbuf.height());
-        let scaled = pixbuf.scale_simple(width, height, gtk::gdk_pixbuf::InterpType::Bilinear);
-        let texture = gdk::Texture::for_pixbuf(scaled.as_ref().unwrap_or(&pixbuf));
-        self.art.set_size_request(width, height);
-        self.art_image.set_paintable(Some(&texture));
+        self.art.set_size_request(art.width, art.height);
+        self.art_image.set_paintable(Some(&art.texture));
         self.art_image.set_visible(true);
         self.art_icon.set_visible(false);
         self.art_loaded.set(true);
@@ -2111,30 +2291,6 @@ impl MediaView {
     fn identity_is_firefox_family(&self) -> bool {
         let identity = self.identity.borrow().to_ascii_lowercase();
         identity.contains("firefox") || identity.contains("zen") || identity.contains("mozilla")
-    }
-
-    /// The newest image in the browser's artwork directory. The browser
-    /// deletes the previous image when the track changes, so this follows the
-    /// current track.
-    fn browser_art_pixbuf(&self) -> Option<gtk::gdk_pixbuf::Pixbuf> {
-        let known = self.art_dir.borrow().clone();
-        let dir = match known {
-            Some(dir) => dir,
-            None => {
-                let dir = find_browser_art_dir()?;
-                *self.art_dir.borrow_mut() = Some(dir.clone());
-                dir
-            }
-        };
-        let (modified, file) = newest_image(&dir)?;
-        if !self.allow_any_art.get() {
-            if let Some(started) = self.track_started.get() {
-                if modified + ART_STALE_TOLERANCE < started {
-                    return None;
-                }
-            }
-        }
-        gtk::gdk_pixbuf::Pixbuf::from_file(file).ok()
     }
 
     fn show_placeholder(&self) {
@@ -2147,7 +2303,7 @@ impl MediaView {
     /// Advances the elapsed label and slider between backend events. The
     /// backend model carries the position at the moment of its last read, so
     /// the time since then is added without changing the stored base.
-    fn advance(&self) {
+    fn advance(self: &Rc<Self>) {
         let (active, playing, length, position) = {
             let model = self.model.borrow();
             (
@@ -2161,7 +2317,7 @@ impl MediaView {
             return;
         }
 
-        self.refresh_art(true);
+        self.refresh_art();
 
         if !playing {
             return;
@@ -2173,13 +2329,51 @@ impl MediaView {
             return;
         }
 
+        if self.seek_dragging.get() {
+            return;
+        }
         let position = (position + self.updated.get().elapsed()).min(length);
         self.elapsed.set_text(&format_duration(position));
-        if !self.seek.has_focus() {
-            self.seek
-                .set_value(position.as_secs_f64() / length.as_secs_f64());
-        }
+        self.seek
+            .set_value(position.as_secs_f64() / length.as_secs_f64());
     }
+}
+
+/// Keeps `dragging` true while the pointer holds `scale`, and runs `released`
+/// when it lets go. The controller watches in the capture phase and never
+/// claims the events, so the slider's own drag handling is unchanged. An
+/// unmapped slider cannot be held, which also covers a release that never
+/// arrives because the panel closed mid-drag.
+fn track_drag(scale: &gtk::Scale, dragging: &Rc<Cell<bool>>, released: impl Fn() + 'static) {
+    let released = Rc::new(released);
+    let controller = gtk::EventControllerLegacy::new();
+    controller.set_propagation_phase(gtk::PropagationPhase::Capture);
+    {
+        let dragging = Rc::clone(dragging);
+        let released = Rc::clone(&released);
+        controller.connect_event(move |_, event| {
+            match event.event_type() {
+                gdk::EventType::ButtonPress | gdk::EventType::TouchBegin => dragging.set(true),
+                gdk::EventType::ButtonRelease
+                | gdk::EventType::TouchEnd
+                | gdk::EventType::TouchCancel
+                    if dragging.replace(false) =>
+                {
+                    released();
+                }
+                _ => {}
+            }
+            glib::Propagation::Proceed
+        });
+    }
+    scale.add_controller(controller);
+
+    let dragging = Rc::clone(dragging);
+    scale.connect_unmap(move |_| {
+        if dragging.replace(false) {
+            released();
+        }
+    });
 }
 
 /// Identifies the track, so a metadata update that drops the art URL still
@@ -2198,9 +2392,77 @@ fn art_path(url: &str) -> Option<PathBuf> {
     gtk::gio::File::for_uri(url).path()
 }
 
-/// Loads the cover art from a local file URL. Remote URLs are not fetched.
-fn local_art_pixbuf(url: &str) -> Option<gtk::gdk_pixbuf::Pixbuf> {
-    gtk::gdk_pixbuf::Pixbuf::from_file(art_path(url)?).ok()
+fn is_remote_url(url: &str) -> bool {
+    let lower = url.get(..8).unwrap_or(url).to_ascii_lowercase();
+    lower.starts_with("https://") || lower.starts_with("http://")
+}
+
+/// Decoded cover art, scaled to the size the panel shows it at.
+struct LoadedArt {
+    texture: gdk::Texture,
+    width: i32,
+    height: i32,
+}
+
+/// Where a Firefox-family browser's art may be, for a track without a usable
+/// art URL.
+struct BrowserArt {
+    /// The artwork directory, when already known.
+    dir: Option<PathBuf>,
+    /// Images older than this belong to an earlier track. `None` accepts any.
+    since: Option<SystemTime>,
+}
+
+/// Loads the art from a local file, then from the browser's artwork
+/// directory. Runs on a worker thread. Also returns the browser directory it
+/// found, so the next load does not search for it again.
+fn load_local_art(
+    path: Option<PathBuf>,
+    browser: Option<BrowserArt>,
+) -> (Option<LoadedArt>, Option<PathBuf>) {
+    if let Some(art) = path.and_then(|path| std::fs::read(path).ok()) {
+        if let Some(art) = decode_art(&art) {
+            return (Some(art), None);
+        }
+    }
+    let Some(browser) = browser else {
+        return (None, None);
+    };
+    let Some(dir) = browser.dir.or_else(find_browser_art_dir) else {
+        return (None, None);
+    };
+    let art = newest_image(&dir)
+        .filter(|(modified, _)| {
+            browser
+                .since
+                .is_none_or(|started| *modified + ART_STALE_TOLERANCE >= started)
+        })
+        .and_then(|(_, file)| std::fs::read(file).ok())
+        .and_then(|bytes| decode_art(&bytes));
+    (art, Some(dir))
+}
+
+/// Decodes an image straight to the size the art box shows it at, so a large
+/// cover is never held at full size.
+fn decode_art(bytes: &[u8]) -> Option<LoadedArt> {
+    use gtk::gdk_pixbuf::prelude::*;
+
+    let loader = gtk::gdk_pixbuf::PixbufLoader::new();
+    loader.connect_size_prepared(|loader, width, height| {
+        let (width, height) = art_size(width, height);
+        loader.set_size(width, height);
+    });
+    let written = loader.write(bytes);
+    // A loader must be closed even after a failed write.
+    let closed = loader.close();
+    written.ok()?;
+    closed.ok()?;
+    let pixbuf = loader.pixbuf()?;
+    Some(LoadedArt {
+        texture: gdk::Texture::for_pixbuf(&pixbuf),
+        width: pixbuf.width(),
+        height: pixbuf.height(),
+    })
 }
 
 /// The browser art directory for the Firefox family. Each browser keeps its
@@ -2329,17 +2591,19 @@ struct Month {
 }
 
 impl Month {
+    /// The month `offset` months from now. Without a usable clock the grid is
+    /// empty rather than showing a made-up month.
     fn for_offset(offset: i32) -> Self {
-        let Ok(now) = glib::DateTime::now_local() else {
-            return Self::fallback(offset);
-        };
+        let now = glib::DateTime::now_local().or_else(|_| glib::DateTime::now_utc());
+        now.ok()
+            .and_then(|now| Self::from_date(&now, offset))
+            .unwrap_or_else(Self::empty)
+    }
+
+    fn from_date(now: &glib::DateTime, offset: i32) -> Option<Self> {
         let today = now.day_of_month();
-        let Some(first) = now.add_days(1 - today).ok() else {
-            return Self::fallback(offset);
-        };
-        let Some(month) = first.add_months(offset).ok() else {
-            return Self::fallback(offset);
-        };
+        let first = now.add_days(1 - today).ok()?;
+        let month = first.add_months(offset).ok()?;
 
         let leading = month.day_of_week() - 1;
         let days = month
@@ -2353,26 +2617,20 @@ impl Month {
             .map(|text| text.to_string())
             .unwrap_or_else(|_| "This month".to_string());
 
-        Self {
+        Some(Self {
             label,
             leading,
             days,
             today: (offset == 0).then_some(today),
-        }
+        })
     }
 
-    fn fallback(offset: i32) -> Self {
-        let (label, leading, days, today) = match offset {
-            0 => ("October 2026", 3, 31, Some(24)),
-            -1 => ("September 2026", 1, 30, None),
-            1 => ("November 2026", 6, 30, None),
-            _ => ("Month", 0, 30, None),
-        };
+    fn empty() -> Self {
         Self {
-            label: label.to_string(),
-            leading,
-            days,
-            today,
+            label: String::new(),
+            leading: 0,
+            days: 0,
+            today: None,
         }
     }
 }
@@ -2404,5 +2662,30 @@ mod tests {
             data.points(now),
             vec![(1800.0, -1800.0), (3600.0, 0.0), (3600.0, 30.0)]
         );
+    }
+
+    #[test]
+    fn only_web_art_urls_are_fetched() {
+        assert!(is_remote_url("https://i.scdn.co/image/ab67"));
+        assert!(is_remote_url("HTTP://example.org/a.png"));
+        assert!(!is_remote_url("file:///tmp/art.png"));
+        assert!(!is_remote_url(""));
+        assert!(!is_remote_url("http"));
+    }
+
+    #[test]
+    fn undecodable_art_is_rejected() {
+        assert!(decode_art(b"not an image").is_none());
+        assert!(decode_art(b"").is_none());
+    }
+
+    #[test]
+    fn a_month_is_laid_out_from_its_first_day() {
+        let now = glib::DateTime::from_local(2026, 10, 24, 12, 0, 0.0).unwrap();
+        let month = Month::from_date(&now, 0).unwrap();
+        assert_eq!((month.leading, month.days, month.today), (3, 31, Some(24)));
+
+        let month = Month::from_date(&now, 1).unwrap();
+        assert_eq!((month.leading, month.days, month.today), (6, 30, None));
     }
 }

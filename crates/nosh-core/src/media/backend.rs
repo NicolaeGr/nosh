@@ -37,8 +37,15 @@ pub trait MediaBackend: Send + Sync {
 
     async fn previous(&self, player: &str) -> Result<(), BackendError>;
 
-    /// Seeks the track of `player` to an absolute position.
-    async fn seek(&self, player: &str, position: Duration) -> Result<(), BackendError>;
+    /// Seeks the track of `player` to an absolute position. `track_id` is the
+    /// `mpris:trackid` of the shown track, which the player needs to accept an
+    /// absolute position. It may be empty.
+    async fn seek(
+        &self,
+        player: &str,
+        track_id: &str,
+        position: Duration,
+    ) -> Result<(), BackendError>;
 
     async fn set_volume(&self, player: &str, volume: f64) -> Result<(), BackendError>;
 }
@@ -155,7 +162,12 @@ pub(crate) mod test_support {
             Ok(())
         }
 
-        async fn seek(&self, _player: &str, position: Duration) -> Result<(), BackendError> {
+        async fn seek(
+            &self,
+            _player: &str,
+            _track_id: &str,
+            position: Duration,
+        ) -> Result<(), BackendError> {
             self.writes.lock().await.push(FakeWrite::Seek(position));
             self.model.lock().await.position = position;
             Ok(())

@@ -31,23 +31,31 @@ impl Volume {
             available: Cell::new(false),
         });
 
-        let controller = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
+        // DISCRETE makes GTK accumulate touchpad and high-resolution wheel
+        // deltas into whole steps, so a touchpad swipe moves the volume in
+        // proportion to its length instead of one step per event.
+        let controller = gtk::EventControllerScroll::new(
+            gtk::EventControllerScrollFlags::VERTICAL | gtk::EventControllerScrollFlags::DISCRETE,
+        );
         let scroll_state = Rc::clone(&state);
         controller.connect_scroll(move |_, _, dy| {
             if !scroll_state.available.get() {
                 return gtk::glib::Propagation::Proceed;
             }
 
-            let delta = if dy < 0.0 {
-                VOLUME_STEP
-            } else if dy > 0.0 {
-                -VOLUME_STEP
-            } else {
+            let Some(delta) = scroll_delta(dy) else {
                 return gtk::glib::Propagation::Proceed;
             };
 
-            if bar_step_volume(scroll_state.volume.get(), delta).is_some() {
-                core.send(AudioCommand::StepVolume(delta));
+            let current = scroll_state.volume.get();
+            if let Some(target) = bar_step_volume(current, delta) {
+                let step = target - current;
+                if step.abs() > f64::EPSILON {
+                    core.send(AudioCommand::StepVolume(step));
+                    // Track the requested volume until the next render, so
+                    // fast scrolling stops at the bar maximum.
+                    scroll_state.volume.set(target);
+                }
             }
 
             gtk::glib::Propagation::Stop
@@ -83,13 +91,21 @@ impl Volume {
     }
 }
 
+/// Scrolling up raises the volume. A fast wheel may report several steps in
+/// one event.
+fn scroll_delta(dy: f64) -> Option<f64> {
+    let steps = dy.round();
+    (steps != 0.0).then_some(-steps * VOLUME_STEP)
+}
+
 fn percent(volume: f64) -> i64 {
     (volume * 100.0).floor() as i64
 }
 
 #[cfg(test)]
 mod tests {
-    use super::percent;
+    use super::{percent, scroll_delta};
+    use nosh_core::VOLUME_STEP;
 
     #[test]
     fn the_tooltip_floors_the_volume() {
@@ -97,5 +113,13 @@ mod tests {
         assert_eq!(percent(0.999), 99);
         assert_eq!(percent(1.0), 100);
         assert_eq!(percent(1.25), 125);
+    }
+
+    #[test]
+    fn each_whole_scroll_unit_is_one_step() {
+        assert_eq!(scroll_delta(0.0), None);
+        assert_eq!(scroll_delta(-1.0), Some(VOLUME_STEP));
+        assert_eq!(scroll_delta(1.0), Some(-VOLUME_STEP));
+        assert_eq!(scroll_delta(-3.0), Some(3.0 * VOLUME_STEP));
     }
 }

@@ -9,12 +9,12 @@ use serde::Deserialize;
 
 use super::{menu_entry_item, MenuSource, SourceEnv, SourceError};
 use crate::menu::model::{ActionDef, ItemState, LaunchMode, MenuIcon, MenuItem};
-use crate::menu::query::filter_and_sort_with;
+use crate::menu::query::SearchIndex;
 use crate::menu::usage::{self, Usage};
 
 pub struct AppsSource {
     env: Arc<SourceEnv>,
-    entries: tokio::sync::OnceCell<Vec<MenuItem>>,
+    entries: tokio::sync::OnceCell<SearchIndex>,
 }
 
 impl AppsSource {
@@ -29,38 +29,38 @@ impl AppsSource {
 #[async_trait]
 impl MenuSource for AppsSource {
     async fn query(&self, query: &str) -> Result<Vec<MenuItem>, SourceError> {
-        let items = self.entries.get_or_init(|| load_entries(&self.env)).await;
+        let index = self
+            .entries
+            .get_or_init(|| async { SearchIndex::new(load_entries(&self.env).await) })
+            .await;
         let query = query.trim();
         if query.is_empty() {
-            return Ok(order_by_usage(items, &self.env.usage));
+            return Ok(order_by_usage(index.items(), &self.env.usage));
         }
         let now = usage::now();
         let usage = &self.env.usage;
-        Ok(filter_and_sort_with(items, query, |item| {
+        Ok(index.search_with(query, usize::MAX, |item| {
             (usage.score(&item.id, now) * 4.0).round() as i32
         }))
     }
 
     fn record_use(&self, item: &MenuItem) {
         self.env.usage.record(&item.id, usage::now());
+        let usage = Arc::clone(&self.env.usage);
+        tokio::task::spawn_blocking(move || usage.save());
     }
 }
 
-/// Orders the full list by decayed launch score. Apps without history keep
-/// their alphabetical order behind the used ones.
+/// Orders the full list by decayed launch score. The sort is stable, so apps
+/// without history keep their alphabetical order behind the used ones.
 fn order_by_usage(items: &[MenuItem], usage: &Usage) -> Vec<MenuItem> {
     let now = usage::now();
-    let mut items: Vec<(f64, MenuItem)> = items
+    let mut scored: Vec<(f64, &MenuItem)> = items
         .iter()
-        .map(|item| (usage.score(&item.id, now), item.clone()))
+        .map(|item| (usage.score(&item.id, now), item))
         .collect();
-    items.sort_by(|(left_score, left), (right_score, right)| {
-        right_score
-            .total_cmp(left_score)
-            .then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase()))
-            .then_with(|| left.id.cmp(&right.id))
-    });
-    items.into_iter().map(|(_, item)| item).collect()
+    scored.sort_by(|(left, _), (right, _)| right.total_cmp(left));
+    scored.into_iter().map(|(_, item)| item.clone()).collect()
 }
 
 async fn load_entries(env: &SourceEnv) -> Vec<MenuItem> {
@@ -101,12 +101,7 @@ async fn load_entries(env: &SourceEnv) -> Vec<MenuItem> {
     items.extend(custom_entries(env));
     items.extend(menu_entries(env));
 
-    items.sort_by(|left, right| {
-        left.name
-            .to_lowercase()
-            .cmp(&right.name.to_lowercase())
-            .then_with(|| left.id.cmp(&right.id))
-    });
+    items.sort_by_cached_key(|item| (item.name.to_lowercase(), item.id.clone()));
     items
 }
 
@@ -329,7 +324,8 @@ fn parse_desktop_entry(text: &str, path: &Path, id: &str) -> Option<MenuItem> {
         let Some((key, value)) = line.split_once('=') else {
             continue;
         };
-        let value = value.trim();
+        let value = unescape_value(value.trim());
+        let value = value.as_str();
 
         match key.trim() {
             "Type" => entry_type = Some(value.to_string()),
@@ -354,7 +350,7 @@ fn parse_desktop_entry(text: &str, path: &Path, id: &str) -> Option<MenuItem> {
     }
 
     let mut item = MenuItem::new(id.to_string(), name);
-    item.description = comment.clone().filter(|comment| !comment.is_empty());
+    item.description = comment.filter(|comment| !comment.is_empty());
     item.icon = icon.and_then(|icon| {
         let icon = icon.trim();
         if icon.is_empty() {
@@ -385,11 +381,6 @@ fn parse_desktop_entry(text: &str, path: &Path, id: &str) -> Option<MenuItem> {
             "categories".to_string(),
             crate::menu::model::MenuValue::String(categories.to_string()),
         );
-    }
-    if let Some(comment) = comment.as_deref() {
-        if !comment.is_empty() {
-            keywords.push(comment.to_string());
-        }
     }
     item.keywords = keywords;
 
@@ -434,8 +425,37 @@ fn is_true(value: &str) -> bool {
     matches!(value.trim().to_ascii_lowercase().as_str(), "true" | "1")
 }
 
-/// Splits an `Exec` line into argv, honoring quotes and backslash escapes, and
-/// removing the field codes (`%f`, `%U`, and so on).
+/// Undoes the escapes of a key-file string (`\s`, `\n`, `\t`, `\r`, `\\`).
+/// They apply to the whole value, before the `Exec` quoting rules.
+fn unescape_value(value: &str) -> String {
+    let mut output = String::with_capacity(value.len());
+    let mut characters = value.chars();
+    while let Some(character) = characters.next() {
+        if character != '\\' {
+            output.push(character);
+            continue;
+        }
+        match characters.next() {
+            Some('s') => output.push(' '),
+            Some('n') => output.push('\n'),
+            Some('t') => output.push('\t'),
+            Some('r') => output.push('\r'),
+            Some('\\') => output.push('\\'),
+            // Not a key-file escape, so it is left for the `Exec` rules.
+            Some(other) => output.extend(['\\', other]),
+            None => output.push('\\'),
+        }
+    }
+    output
+}
+
+/// Splits an `Exec` value into argv and removes the field codes (`%f`, `%U`,
+/// and so on). Key-file escapes must already be undone.
+///
+/// In double quotes a backslash escapes only `"`, `` ` ``, `$`, and `\`, and
+/// is literal before anything else. The specification reserves single quotes,
+/// but GLib reads them as shell quotes and entries such as `sh -c '...'` rely
+/// on that, so they quote here too, without any escapes.
 fn split_exec(input: &str) -> Vec<String> {
     let mut arguments = Vec::new();
     let mut current = String::new();
@@ -446,12 +466,11 @@ fn split_exec(input: &str) -> Vec<String> {
     while let Some(character) = characters.next() {
         match quote {
             Some(quote_character) => {
-                if character == '\\' {
-                    if let Some(next) = characters.next() {
-                        current.push(next);
-                    }
-                } else if character == quote_character {
+                if character == quote_character {
                     quote = None;
+                } else if character == '\\' && quote_character == '"' {
+                    let escaped = characters.next_if(|next| matches!(next, '"' | '`' | '$' | '\\'));
+                    current.push(escaped.unwrap_or('\\'));
                 } else {
                     current.push(character);
                 }
@@ -611,13 +630,34 @@ Terminal=false
     }
 
     #[test]
+    fn only_special_characters_are_escaped_in_double_quotes() {
+        assert_eq!(split_exec(r#"app "a\nb""#), vec!["app", r"a\nb"]);
+        assert_eq!(
+            split_exec(r#"app "\$HOME \"x\" \\""#),
+            vec!["app", r#"$HOME "x" \"#]
+        );
+        assert_eq!(split_exec(r"sh -c 'a\b'"), vec!["sh", "-c", r"a\b"]);
+    }
+
+    #[test]
+    fn key_file_escapes_are_undone_before_the_exec_quotes() {
+        let exec = r#"Exec=app "a\\\\b" "c\sd" "\\$e""#;
+        let text = FIREFOX.replace("Exec=firefox %u", exec);
+        let item = parse_desktop_entry(&text, Path::new("/tmp/x.desktop"), "x").unwrap();
+        assert_eq!(
+            item.action.unwrap().command,
+            vec!["app", r"a\b", "c d", "$e"]
+        );
+    }
+
+    #[test]
     fn used_apps_come_first() {
         let usage = Usage::empty();
         usage.record("zulu", usage::now());
         let items = vec![
             MenuItem::new("alpha".to_string(), "Alpha"),
-            MenuItem::new("zulu".to_string(), "Zulu"),
             MenuItem::new("mike".to_string(), "Mike"),
+            MenuItem::new("zulu".to_string(), "Zulu"),
         ];
 
         let ordered = order_by_usage(&items, &usage);

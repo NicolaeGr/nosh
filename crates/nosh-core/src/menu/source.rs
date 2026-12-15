@@ -15,6 +15,7 @@ use super::model::{
     SourceDef, SourceKind, Template, MAX_LINE_BYTES, MAX_OUTPUT_BYTES,
 };
 use super::usage::{self, Usage};
+use crate::paths::NoshPaths;
 
 pub mod apps;
 pub mod files;
@@ -25,7 +26,8 @@ pub mod static_source;
 pub(crate) const MENU_ICON: &str = "view-app-grid-symbolic";
 
 /// Builds the item that opens a menu by id. The `menus` builtin and the
-/// `apps` builtin share it so both paths record usage under the same id.
+/// `apps` builtin share it, so a menu looks and opens the same from both. Only
+/// `apps` ranks by usage and records the launch.
 pub(crate) fn menu_entry_item(id: &str, def: &MenuDef) -> MenuItem {
     let mut item = MenuItem::new(format!("menu-{id}"), def.title.clone());
     item.description = def.description.clone().or_else(|| Some(id.to_string()));
@@ -65,6 +67,9 @@ pub struct SourceEnv {
 }
 
 impl SourceEnv {
+    /// Reads the directories from the process environment. The launch history
+    /// is in memory only, so nothing touches the user's file unless the caller
+    /// loads it: see [`SourceEnv::with_paths`].
     pub fn from_env() -> Self {
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
@@ -78,8 +83,6 @@ impl SourceEnv {
         let data_home = std::env::var_os("XDG_DATA_HOME")
             .map(PathBuf::from)
             .unwrap_or_else(|| home.join(".local").join("share"));
-
-        let usage_path = data_home.join("nosh").join("app_usage.json");
 
         let mut data_dirs = vec![data_home];
         match std::env::var_os("XDG_DATA_DIRS") {
@@ -98,8 +101,15 @@ impl SourceEnv {
             config_dir,
             data_dirs,
             menus: Arc::new(std::collections::BTreeMap::new()),
-            usage: Arc::new(Usage::load(usage_path, usage::now())),
+            usage: Arc::new(Usage::empty()),
         }
+    }
+
+    /// Reads the config and the launch history from `paths`.
+    pub fn with_paths(mut self, paths: &NoshPaths) -> Self {
+        self.config_dir = paths.config_dir.clone();
+        self.usage = Arc::new(Usage::load(paths.app_usage(), usage::now()));
+        self
     }
 }
 
@@ -125,8 +135,13 @@ pub trait MenuSource: Send + Sync {
     async fn query(&self, query: &str) -> Result<Vec<MenuItem>, SourceError>;
 
     /// Called after an item from this source launches. Sources that rank by
-    /// usage record the launch here. The default does nothing.
+    /// usage record the launch here. It runs on the service loop, so file IO
+    /// belongs on a blocking thread. The default does nothing.
     fn record_use(&self, _item: &MenuItem) {}
+
+    /// Drops anything the source cached, so the next query reads afresh.
+    /// The service calls it on a reload. The default does nothing.
+    fn reset(&self) {}
 }
 
 /// Resolves a source definition into a runnable source.

@@ -14,23 +14,22 @@ const POWER_MENU_STYLE: &str = include_str!("../../resources/power_menu.css");
 const LOCK_SCREEN_STYLE: &str = include_str!("../../resources/lock_screen.css");
 
 thread_local! {
-    static USER_STYLE_PROVIDER: RefCell<Option<gtk::CssProvider>> = const { RefCell::new(None) };
+    static USER_STYLE: RefCell<Option<UserStyle>> = const { RefCell::new(None) };
 }
 
-/// When this marker is present in the user stylesheet it is replaced with the
-/// complete built-in stylesheet at load time.
-const BUILTIN_MARKER: &str = "/* nosh:builtin-styles */";
+/// The user stylesheet's provider and the text it holds.
+struct UserStyle {
+    provider: gtk::CssProvider,
+    css: String,
+}
 
 const USER_STYLE_TEMPLATE: &str = "\
 /*
  * User stylesheet for nosh.
  *
- * The marker below is replaced with the built-in stylesheet at startup, so
- * everything here can extend or override the shell without copying it. Add
- * your own rules after the marker. Remove the marker to stop including the
- * built-in rules in this file.
+ * The built-in stylesheet is always loaded below this file, so everything
+ * here extends or overrides the shell without copying it.
  */
-/* nosh:builtin-styles */
 
 /* Examples:
  *
@@ -49,8 +48,11 @@ pub(super) fn install_css() {
         return;
     };
 
-    let builtin = builtin_style();
-    add_css(&display, &builtin, gtk::STYLE_PROVIDER_PRIORITY_USER);
+    gtk::style_context_add_provider_for_display(
+        &display,
+        &css_provider(&builtin_style(), "built-in"),
+        gtk::STYLE_PROVIDER_PRIORITY_USER,
+    );
 
     let Ok(paths) = nosh_core::NoshPaths::from_env() else {
         return;
@@ -64,7 +66,7 @@ pub(super) fn install_css() {
         );
     }
 
-    install_user_style(&display, &builtin);
+    refresh_user_style();
 }
 
 fn builtin_style() -> String {
@@ -73,9 +75,16 @@ fn builtin_style() -> String {
     )
 }
 
-/// Loads or updates the user stylesheet. The provider is reused so a reload
-/// replaces its rules instead of stacking another one.
-fn install_user_style(display: &gdk::Display, builtin: &str) {
+/// Re-reads the user stylesheet so a change reaches the next invocation. The
+/// file is loaded as written, so a parse error names its own line. A reload
+/// restyles every widget, so an unchanged file is left alone.
+///
+/// Older templates carry a `nosh:builtin-styles` marker. It is a plain CSS
+/// comment here, because the built-in provider stays installed either way.
+pub(super) fn refresh_user_style() {
+    let Some(display) = gdk::Display::default() else {
+        return;
+    };
     let Ok(paths) = nosh_core::NoshPaths::from_env() else {
         return;
     };
@@ -83,7 +92,7 @@ fn install_user_style(display: &gdk::Display, builtin: &str) {
     ensure_user_style(&path);
 
     let css = match std::fs::read_to_string(&path) {
-        Ok(text) => expand_user_style(&text, builtin),
+        Ok(css) => css,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(error) => {
             tracing::warn!(
@@ -95,30 +104,22 @@ fn install_user_style(display: &gdk::Display, builtin: &str) {
         }
     };
 
-    USER_STYLE_PROVIDER.with(|slot| {
-        let mut slot = slot.borrow_mut();
-        match slot.as_ref() {
-            Some(provider) => provider.load_from_data(&css),
-            None => {
-                let provider = make_css_provider(&css);
-                gtk::style_context_add_provider_for_display(
-                    display,
-                    &provider,
-                    gtk::STYLE_PROVIDER_PRIORITY_USER + 1,
-                );
-                *slot = Some(provider);
-            }
+    USER_STYLE.with_borrow_mut(|slot| match slot {
+        Some(style) if style.css == css => {}
+        Some(style) => {
+            style.provider.load_from_data(&css);
+            style.css = css;
+        }
+        None => {
+            let provider = css_provider(&css, &path.display().to_string());
+            gtk::style_context_add_provider_for_display(
+                &display,
+                &provider,
+                gtk::STYLE_PROVIDER_PRIORITY_USER + 1,
+            );
+            *slot = Some(UserStyle { provider, css });
         }
     });
-}
-
-/// Re-reads the user stylesheet so a change reaches the next invocation.
-pub(super) fn refresh_user_style() {
-    let Some(display) = gdk::Display::default() else {
-        return;
-    };
-    let builtin = builtin_style();
-    install_user_style(&display, &builtin);
 }
 
 fn ensure_user_style(path: &std::path::Path) {
@@ -141,16 +142,13 @@ fn ensure_user_style(path: &std::path::Path) {
     }
 }
 
-fn add_css(display: &gdk::Display, css: &str, priority: u32) -> gtk::CssProvider {
-    let provider = make_css_provider(css);
-    gtk::style_context_add_provider_for_display(display, &provider, priority);
-    provider
-}
-
-fn make_css_provider(css: &str) -> gtk::CssProvider {
+/// Builds a provider whose parse errors name `file`.
+pub(crate) fn css_provider(css: &str, file: &str) -> gtk::CssProvider {
     let provider = gtk::CssProvider::new();
-    provider.connect_parsing_error(|_, section, error| {
+    let file = file.to_string();
+    provider.connect_parsing_error(move |_, section, error| {
         tracing::warn!(
+            file,
             line = section.start_location().lines() + 1,
             %error,
             "CSS parse error"
@@ -160,23 +158,27 @@ fn make_css_provider(css: &str) -> gtk::CssProvider {
     provider
 }
 
-fn expand_user_style(text: &str, builtin: &str) -> String {
-    text.replace(BUILTIN_MARKER, builtin)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn the_builtin_marker_is_replaced() {
-        let text = "a\n/* nosh:builtin-styles */\nb";
-        assert_eq!(expand_user_style(text, "BUILTIN"), "a\nBUILTIN\nb");
+    fn the_user_template_holds_only_comments() {
+        let mut rest = USER_STYLE_TEMPLATE;
+        let mut rules = String::new();
+        while let Some((before, comment)) = rest.split_once("/*") {
+            rules.push_str(before);
+            rest = comment.split_once("*/").expect("a closed comment").1;
+        }
+        rules.push_str(rest);
+        assert_eq!(rules.trim(), "");
     }
 
     #[test]
-    fn a_stylesheet_without_the_marker_is_unchanged() {
-        let text = ".MenuItem { opacity: 0.5; }";
-        assert_eq!(expand_user_style(text, "BUILTIN"), text);
+    fn every_surface_is_in_the_builtin_style() {
+        let builtin = builtin_style();
+        for class in [".Bar", ".MenuRoot", ".LockCard", ".PowerCard"] {
+            assert!(builtin.contains(class), "{class} is missing");
+        }
     }
 }

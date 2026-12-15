@@ -224,6 +224,8 @@ height = 640
 
 Anchors are `top`, `bottom`, `left`, `right`, and `center`. Layers are `background`, `bottom`, `top`, and `overlay`. Keyboard modes are `none`, `on_demand`, and `exclusive`.
 
+A click outside an `exclusive` menu closes it. To receive that click its surface covers the output, and the panel sits at its anchors inside. Style the panel with `.MenuRoot`, not the window.
+
 ## Binding
 
 On Hyprland, a menu can write its own bind at startup:

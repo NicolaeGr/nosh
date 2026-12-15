@@ -728,6 +728,9 @@ pub enum MenuCommand {
     },
     Activate {
         id: String,
+        /// The generation of the result list the UI showed, from
+        /// `MenuEvent::Results`, or 0 before any list arrived.
+        generation: u64,
         index: usize,
         /// A named alternate action, or `None` for the default action.
         action: Option<String>,

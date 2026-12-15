@@ -339,8 +339,13 @@ impl Ui {
                     .borrow_mut()
                     .open(id, *menu, &self.app, Rc::clone(&self.core));
             }
-            MenuEvent::Results { id, items, .. } => {
-                self.menus.borrow_mut().set_results(&id, items);
+            MenuEvent::Results {
+                id,
+                generation,
+                items,
+                ..
+            } => {
+                self.menus.borrow_mut().set_results(&id, generation, items);
             }
             MenuEvent::Failed { id, message } | MenuEvent::ActionFailed { id, message } => {
                 self.menus.borrow_mut().show_error(&id, &message);
@@ -350,8 +355,11 @@ impl Ui {
             }
             MenuEvent::ActionDone { id, after } => match after {
                 nosh_core::After::Close => self.core.send(MenuCommand::Close(id)),
-                nosh_core::After::Reload => self.core.send(MenuCommand::Reload(id)),
-                nosh_core::After::None => {}
+                nosh_core::After::Reload => {
+                    self.menus.borrow_mut().finish_action(&id);
+                    self.core.send(MenuCommand::Reload(id));
+                }
+                nosh_core::After::None => self.menus.borrow_mut().finish_action(&id),
             },
         }
     }

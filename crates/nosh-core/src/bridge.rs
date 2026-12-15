@@ -90,7 +90,7 @@ impl Core {
         match crate::paths::NoshPaths::from_env() {
             Ok(paths) => {
                 match crate::menu::load_menu_config(&paths.config_dir) {
-                    Ok(config) => settings.menu.menus = config.menus,
+                    Ok(config) => settings.menu.menus = Some(config.menus),
                     Err(error) => tracing::error!(%error, "the menu config could not be loaded"),
                 }
                 match load_panel_feed_config(&paths.config_dir) {
@@ -109,7 +109,7 @@ impl Core {
     }
 
     pub fn start_with(settings: CoreSettings) -> Result<Self, CoreError> {
-        let menu_map = settings.menu.menus.clone();
+        let menu_map = settings.menu.menus.clone().unwrap_or_default();
 
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()

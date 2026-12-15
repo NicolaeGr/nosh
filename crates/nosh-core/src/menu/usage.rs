@@ -6,8 +6,9 @@
 //! need thousands of launches to pass an old one.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
-use std::sync::RwLock;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -39,6 +40,9 @@ struct UsageFile {
 pub struct Usage {
     path: Option<PathBuf>,
     apps: RwLock<BTreeMap<String, Vec<i64>>>,
+    /// Held while the file is replaced, so overlapping saves cannot mix their
+    /// temporary files or leave the older history on disk.
+    saving: Mutex<()>,
 }
 
 impl Usage {
@@ -71,6 +75,7 @@ impl Usage {
         Self {
             path: Some(path),
             apps: RwLock::new(apps),
+            saving: Mutex::new(()),
         }
     }
 
@@ -79,29 +84,26 @@ impl Usage {
         Self {
             path: None,
             apps: RwLock::new(BTreeMap::new()),
+            saving: Mutex::new(()),
         }
     }
 
-    /// Records one launch and writes the file back.
+    /// Records one launch in memory. [`Usage::save`] writes it to the file.
     pub fn record(&self, id: &str, now: i64) {
         if id.is_empty() {
             return;
         }
 
-        {
-            let Ok(mut apps) = self.apps.write() else {
-                return;
-            };
-            let times = apps.entry(id.to_string()).or_default();
-            times.push(now);
-            times.sort_unstable();
-            let excess = times.len().saturating_sub(LOG_LEN);
-            if excess > 0 {
-                times.drain(..excess);
-            }
+        let Ok(mut apps) = self.apps.write() else {
+            return;
+        };
+        let times = apps.entry(id.to_string()).or_default();
+        times.push(now);
+        times.sort_unstable();
+        let excess = times.len().saturating_sub(LOG_LEN);
+        if excess > 0 {
+            times.drain(..excess);
         }
-
-        self.persist();
     }
 
     /// The decayed launch score. Zero means the app has no usable history.
@@ -115,10 +117,13 @@ impl Usage {
         score_times(times, now)
     }
 
-    fn persist(&self) {
+    /// Writes the history back to its file and waits for the disk, so call it
+    /// on a blocking thread. An in-memory store does nothing.
+    pub fn save(&self) {
         let Some(path) = self.path.as_deref() else {
             return;
         };
+        let _saving = self.saving.lock().unwrap_or_else(PoisonError::into_inner);
 
         let Ok(apps) = self.apps.read() else {
             return;
@@ -146,7 +151,7 @@ impl Usage {
         };
 
         let temporary = path.with_extension("json.tmp");
-        if let Err(error) = std::fs::write(&temporary, text) {
+        if let Err(error) = write_synced(&temporary, text.as_bytes()) {
             tracing::warn!(%error, path = %temporary.display(), "cannot write the usage file");
             return;
         }
@@ -158,6 +163,15 @@ impl Usage {
             );
         }
     }
+}
+
+/// Writes the file and waits until its data is on disk. A rename over the old
+/// file is then safe: a power loss leaves the old or the new history, never an
+/// empty file.
+fn write_synced(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    let mut file = std::fs::File::create(path)?;
+    file.write_all(data)?;
+    file.sync_all()
 }
 
 fn score_times(times: &[i64], now: i64) -> f64 {
@@ -255,6 +269,7 @@ mod tests {
         usage.record("firefox", NOW - 10);
         usage.record("firefox", NOW - 5);
         usage.record("firefox", NOW);
+        usage.save();
 
         let reloaded = Usage::load(path, NOW);
         assert!(reloaded.score("firefox", NOW) > 2.5);

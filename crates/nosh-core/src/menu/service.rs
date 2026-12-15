@@ -12,9 +12,8 @@ use crate::event::Emitter;
 use crate::menu::action::{expand_argv, spawn_action};
 use crate::menu::config::{default_menus, load_menu_config};
 use crate::menu::model::{dedupe_ids, After, ItemState, MenuDef, MenuItem, SearchMode};
-use crate::menu::query::filter_and_sort;
+use crate::menu::query::SearchIndex;
 use crate::menu::source::{menu_source, MenuSource, SourceEnv, SourceError};
-use crate::menu::usage::{self, Usage};
 use crate::menu::MenuCommand;
 use crate::paths::NoshPaths;
 
@@ -54,7 +53,11 @@ pub enum MenuEvent {
 
 #[derive(Debug, Clone, Default)]
 pub struct MenuServiceConfig {
-    pub menus: BTreeMap<String, MenuDef>,
+    /// The loaded menus. `None` uses the built-in ones. An empty map is a
+    /// config that defines no menus.
+    pub menus: Option<BTreeMap<String, MenuDef>>,
+    /// Where the config and the launch history live. `None` touches no files
+    /// of either.
     pub paths: Option<NoshPaths>,
 }
 
@@ -70,18 +73,51 @@ pub struct MenuService {
 struct Session {
     def: MenuDef,
     source: Arc<dyn MenuSource>,
-    client_cache: Option<Vec<MenuItem>>,
+    client_cache: Option<SearchIndex>,
+    /// The generation of the running client-search load, if one runs.
+    loading: Option<u64>,
+    /// The list last sent to the UI and its generation.
     last_results: Vec<MenuItem>,
-    results_generation: u64,
+    shown_generation: u64,
     query: String,
+    /// The newest request.
     generation: u64,
+    /// The newest request that was answered, with results or a failure.
+    settled_generation: u64,
+    /// An activation of the top item that waits for the newest results.
+    pending: Option<PendingActivation>,
     task: Option<JoinHandle<()>>,
+}
+
+impl Session {
+    fn settled(&self) -> bool {
+        self.settled_generation == self.generation
+    }
+
+    /// Records a list as shown and answers the newest request with it.
+    fn show(&mut self, id: String, items: Vec<MenuItem>, events: &Emitter<MenuEvent>) {
+        self.last_results = items.clone();
+        self.shown_generation = self.generation;
+        self.settled_generation = self.generation;
+        emit(
+            events,
+            MenuEvent::Results {
+                id,
+                query: self.query.clone(),
+                generation: self.generation,
+                items,
+            },
+        );
+    }
+}
+
+struct PendingActivation {
+    action: Option<String>,
 }
 
 struct Completion {
     id: String,
     generation: u64,
-    query: String,
     result: Result<Vec<MenuItem>, SourceError>,
 }
 
@@ -99,16 +135,11 @@ impl MenuService {
     pub fn new(config: MenuServiceConfig) -> Self {
         let config_dir = config.paths.as_ref().map(|paths| paths.config_dir.clone());
 
-        let menus = if config.menus.is_empty() {
-            default_menus().menus
-        } else {
-            config.menus
-        };
+        let menus = config.menus.unwrap_or_else(|| default_menus().menus);
 
         let mut env = SourceEnv::from_env();
         if let Some(paths) = &config.paths {
-            env.config_dir = paths.config_dir.clone();
-            env.usage = Arc::new(Usage::load(paths.app_usage(), usage::now()));
+            env = env.with_paths(paths);
         }
         env.menus = Arc::new(menus.clone());
 
@@ -121,13 +152,20 @@ impl MenuService {
     }
 
     /// Re-reads the menu files so a change reaches the next invocation. An open
-    /// session keeps the definition it started with.
-    fn refresh_menus(&mut self) {
-        let Some(config_dir) = self.config_dir.as_ref() else {
+    /// session keeps the definition it started with. The files are read on a
+    /// blocking thread; commands wait so they keep their order.
+    async fn refresh_menus(&mut self) {
+        let Some(config_dir) = self.config_dir.clone() else {
             return;
         };
 
-        match load_menu_config(config_dir) {
+        let directory = config_dir.clone();
+        let loaded = tokio::task::spawn_blocking(move || load_menu_config(&directory)).await;
+        let Ok(loaded) = loaded else {
+            tracing::warn!("the menu config reload was interrupted");
+            return;
+        };
+        match loaded {
             Ok(config) => {
                 if self.menus != config.menus {
                     self.menus = config.menus;
@@ -155,13 +193,13 @@ impl MenuService {
             tokio::select! {
                 command = commands.recv() => {
                     match command {
-                        Ok(command) => self.handle(command, &events, &completions, &activations),
+                        Ok(command) => self.handle(command, &events, &completions, &activations).await,
                         Err(_) => break,
                     }
                 }
                 completion = completion_events.recv() => {
                     match completion {
-                        Ok(completion) => self.complete(completion, &events),
+                        Ok(completion) => self.complete(completion, &events, &activations),
                         Err(_) => break,
                     }
                 }
@@ -175,7 +213,7 @@ impl MenuService {
         }
     }
 
-    fn handle(
+    async fn handle(
         &mut self,
         command: MenuCommand,
         events: &Emitter<MenuEvent>,
@@ -183,18 +221,26 @@ impl MenuService {
         activations: &Sender<Activation>,
     ) {
         match command {
-            MenuCommand::Open(id) => self.open(id, events, completions),
+            MenuCommand::Open(id) => self.open(id, events, completions).await,
             MenuCommand::Query { id, query } => self.query(id, query, events, completions),
-            MenuCommand::Activate { id, index, action } => {
-                self.activate(id, index, action, events, activations)
-            }
+            MenuCommand::Activate {
+                id,
+                generation,
+                index,
+                action,
+            } => self.activate(id, generation, index, action, events, activations),
             MenuCommand::Reload(id) => self.reload(id, events, completions),
             MenuCommand::Close(id) => self.close(id, events),
         }
     }
 
-    fn open(&mut self, id: String, events: &Emitter<MenuEvent>, completions: &Sender<Completion>) {
-        self.refresh_menus();
+    async fn open(
+        &mut self,
+        id: String,
+        events: &Emitter<MenuEvent>,
+        completions: &Sender<Completion>,
+    ) {
+        self.refresh_menus().await;
         self.remove_session(&id);
 
         let Some(def) = self.menus.get(&id).cloned() else {
@@ -228,6 +274,7 @@ impl MenuService {
         };
 
         let generation = 1;
+        let loading = (def.source.resolved_search() == SearchMode::Client).then_some(generation);
         let task = spawn_task(
             &id,
             generation,
@@ -243,10 +290,13 @@ impl MenuService {
                 def: def.clone(),
                 source,
                 client_cache: None,
+                loading,
                 last_results: Vec::new(),
-                results_generation: 0,
+                shown_generation: 0,
                 query: String::new(),
                 generation,
+                settled_generation: 0,
+                pending: None,
                 task: Some(task),
             },
         );
@@ -283,19 +333,8 @@ impl MenuService {
                     return;
                 };
                 let limit = session.def.source.resolved_limit();
-                let mut items = filter_and_sort(cache, &query);
-                items.truncate(limit);
-                session.last_results = items.clone();
-                session.results_generation = generation;
-                emit(
-                    events,
-                    MenuEvent::Results {
-                        id,
-                        query,
-                        generation,
-                        items,
-                    },
-                );
+                let items = cache.search(&query, limit);
+                session.show(id, items, events);
             }
             SearchMode::Source => {
                 if let Some(task) = session.task.take() {
@@ -313,65 +352,67 @@ impl MenuService {
         }
     }
 
-    fn complete(&mut self, completion: Completion, events: &Emitter<MenuEvent>) {
+    fn complete(
+        &mut self,
+        completion: Completion,
+        events: &Emitter<MenuEvent>,
+        activations: &Sender<Activation>,
+    ) {
         let Some(session) = self.sessions.get_mut(&completion.id) else {
             return;
         };
 
-        let mut items = match completion.result {
-            Ok(items) => items,
+        // A client-search load answers every query typed while it ran. A
+        // source search only answers its own query.
+        let client = session.def.source.resolved_search() == SearchMode::Client;
+        let current = if client {
+            session.loading == Some(completion.generation)
+        } else {
+            completion.generation == session.generation
+        };
+        if !current {
+            return;
+        }
+        session.loading = None;
+
+        let id = completion.id;
+        match completion.result {
+            Ok(mut items) => {
+                let limit = session.def.source.resolved_limit();
+                dedupe_ids(&mut items);
+                let items = if client {
+                    // The cache keeps every item so a search can reach past
+                    // the limit. Only the filtered list sent to the UI is
+                    // capped.
+                    let index = SearchIndex::new(items);
+                    let found = index.search(&session.query, limit);
+                    session.client_cache = Some(index);
+                    found
+                } else {
+                    items.truncate(limit);
+                    items
+                };
+                session.show(id.clone(), items, events);
+            }
             Err(error) => {
+                // The previous results stay on screen and stay valid.
+                session.settled_generation = session.generation;
                 emit(
                     events,
                     MenuEvent::Failed {
-                        id: completion.id,
+                        id: id.clone(),
                         message: error.to_string(),
                     },
                 );
-                return;
+                if session.last_results.is_empty() {
+                    // Nothing to launch. The failure already told the UI.
+                    session.pending = None;
+                }
             }
-        };
-
-        let limit = session.def.source.resolved_limit();
-        items.truncate(limit);
-        dedupe_ids(&mut items);
-
-        let is_initial_client_load = session.def.source.resolved_search() == SearchMode::Client
-            && completion.query.is_empty();
-
-        if is_initial_client_load {
-            session.client_cache = Some(items);
-            let mut filtered = filter_and_sort(
-                session.client_cache.as_ref().expect("cache was just set"),
-                &session.query,
-            );
-            filtered.truncate(limit);
-            session.last_results = filtered.clone();
-            session.results_generation = session.generation;
-            emit(
-                events,
-                MenuEvent::Results {
-                    id: completion.id,
-                    query: session.query.clone(),
-                    generation: session.generation,
-                    items: filtered,
-                },
-            );
-            return;
         }
 
-        if completion.generation == session.generation {
-            session.last_results = items.clone();
-            session.results_generation = completion.generation;
-            emit(
-                events,
-                MenuEvent::Results {
-                    id: completion.id,
-                    query: completion.query,
-                    generation: completion.generation,
-                    items,
-                },
-            );
+        if let Some(pending) = session.pending.take() {
+            self.launch(id, 0, pending.action, events, activations);
         }
     }
 
@@ -390,10 +431,14 @@ impl MenuService {
         }
         session.generation += 1;
         session.client_cache = None;
+        session.source.reset();
 
         let generation = session.generation;
         let query = match session.def.source.resolved_search() {
-            SearchMode::Client => String::new(),
+            SearchMode::Client => {
+                session.loading = Some(generation);
+                String::new()
+            }
             SearchMode::Source => session.query.clone(),
         };
         session.task = Some(spawn_task(
@@ -406,7 +451,46 @@ impl MenuService {
         ));
     }
 
+    /// Activates the item at `index` of the list the UI showed as
+    /// `generation`.
+    ///
+    /// While a newer query runs, the top item waits for its results: Enter
+    /// right after typing means the best match for the full query, and the UI
+    /// selects the top item of every new list. Any other row is the item the
+    /// user saw, so it runs at once. A list the UI no longer shows is refused,
+    /// because its index would point at another item.
     fn activate(
+        &mut self,
+        id: String,
+        generation: u64,
+        index: usize,
+        action: Option<String>,
+        events: &Emitter<MenuEvent>,
+        activations: &Sender<Activation>,
+    ) {
+        let Some(session) = self.sessions.get_mut(&id) else {
+            return;
+        };
+
+        if !session.settled() && index == 0 {
+            session.pending = Some(PendingActivation { action });
+            return;
+        }
+        if generation != session.shown_generation {
+            emit(
+                events,
+                MenuEvent::ActionFailed {
+                    id,
+                    message: "the results changed before the item was chosen".to_string(),
+                },
+            );
+            return;
+        }
+
+        self.launch(id, index, action, events, activations);
+    }
+
+    fn launch(
         &mut self,
         id: String,
         index: usize,
@@ -418,14 +502,15 @@ impl MenuService {
             return;
         };
         let Some(item) = session.last_results.get(index).cloned() else {
+            emit(
+                events,
+                MenuEvent::ActionFailed {
+                    id,
+                    message: "there is no item to activate".to_string(),
+                },
+            );
             return;
         };
-
-        // A query is still in flight. The visible list belongs to the previous
-        // query, so the index would point at the wrong item.
-        if session.results_generation != session.generation {
-            return;
-        }
 
         if let ItemState::Disabled { reason } = &item.state {
             emit(
@@ -543,7 +628,6 @@ fn spawn_task(
             .send(Completion {
                 id,
                 generation,
-                query,
                 result,
             })
             .await;
@@ -614,7 +698,10 @@ mod tests {
     fn service() -> MenuService {
         let mut menus = BTreeMap::new();
         menus.insert("power".to_string(), static_menu());
-        MenuService::new(MenuServiceConfig { menus, paths: None })
+        MenuService::new(MenuServiceConfig {
+            menus: Some(menus),
+            paths: None,
+        })
     }
 
     fn menu_file(title: &str, id: &str) -> String {
@@ -642,13 +729,13 @@ name = "static"
             runtime_dir: None,
         };
         MenuService::new(MenuServiceConfig {
-            menus: BTreeMap::new(),
+            menus: None,
             paths: Some(paths),
         })
     }
 
-    #[test]
-    fn opening_reloads_the_menu_file() {
+    #[tokio::test]
+    async fn opening_reloads_the_menu_file() {
         let directory = tempfile::tempdir().unwrap();
         let config_dir = directory.path().join("nosh");
         std::fs::create_dir_all(&config_dir).unwrap();
@@ -657,29 +744,48 @@ name = "static"
         let mut service = service_with_paths(config_dir.clone());
         assert!(!service.menus.contains_key("first"));
 
-        service.refresh_menus();
+        service.refresh_menus().await;
         assert!(service.menus.contains_key("first"));
 
         std::fs::write(config_dir.join("menus.toml"), menu_file("Second", "second")).unwrap();
-        service.refresh_menus();
+        service.refresh_menus().await;
         assert!(service.menus.contains_key("second"));
         assert!(!service.menus.contains_key("first"));
     }
 
-    #[test]
-    fn a_broken_menu_file_keeps_the_previous_menus() {
+    #[tokio::test]
+    async fn a_broken_menu_file_keeps_the_previous_menus() {
         let directory = tempfile::tempdir().unwrap();
         let config_dir = directory.path().join("nosh");
         std::fs::create_dir_all(&config_dir).unwrap();
         std::fs::write(config_dir.join("menus.toml"), menu_file("First", "first")).unwrap();
 
         let mut service = service_with_paths(config_dir.clone());
-        service.refresh_menus();
+        service.refresh_menus().await;
         assert!(service.menus.contains_key("first"));
 
         std::fs::write(config_dir.join("menus.toml"), "not toml").unwrap();
-        service.refresh_menus();
+        service.refresh_menus().await;
         assert!(service.menus.contains_key("first"));
+    }
+
+    #[tokio::test]
+    async fn a_config_without_menus_stays_empty() {
+        let directory = tempfile::tempdir().unwrap();
+        let config_dir = directory.path().join("nosh");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::write(config_dir.join("menus.toml"), "schema = 1\n").unwrap();
+
+        let menus = load_menu_config(&config_dir).unwrap().menus;
+        let mut service = MenuService::new(MenuServiceConfig {
+            menus: Some(menus),
+            paths: None,
+        });
+        assert!(service.menus.is_empty());
+
+        service.config_dir = Some(config_dir);
+        service.refresh_menus().await;
+        assert!(service.menus.is_empty());
     }
 
     #[test]
@@ -786,6 +892,137 @@ name = "static"
             }
             other => panic!("expected results, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn client_search_reaches_items_past_the_limit() {
+        let menu: MenuDef = toml::from_str(
+            r#"
+            title = "Many"
+
+            [source]
+            type = "builtin"
+            name = "static"
+            search = "client"
+            limit = 2
+
+            [[source.options.items]]
+            id = "alpha"
+            name = "Alpha"
+
+            [[source.options.items]]
+            id = "beta"
+            name = "Beta"
+
+            [[source.options.items]]
+            id = "gamma"
+            name = "Gamma"
+            "#,
+        )
+        .unwrap();
+        let mut menus = BTreeMap::new();
+        menus.insert("many".to_string(), menu);
+        let service = MenuService::new(MenuServiceConfig {
+            menus: Some(menus),
+            paths: None,
+        });
+
+        let (command_sender, command_receiver) = async_channel::unbounded();
+        let (event_sender, event_receiver) = async_channel::unbounded();
+        tokio::spawn(service.run(command_receiver, event_sender));
+        command_sender
+            .send(MenuCommand::Open("many".to_string()))
+            .await
+            .unwrap();
+        let _ = event_receiver.recv().await.unwrap();
+        match event_receiver.recv().await.unwrap() {
+            Event::Menu(MenuEvent::Results { items, .. }) => assert_eq!(items.len(), 2),
+            other => panic!("expected results, got {other:?}"),
+        }
+
+        command_sender
+            .send(MenuCommand::Query {
+                id: "many".to_string(),
+                query: "gamma".to_string(),
+            })
+            .await
+            .unwrap();
+        match event_receiver.recv().await.unwrap() {
+            Event::Menu(MenuEvent::Results { items, .. }) => {
+                assert_eq!(items.len(), 1);
+                assert_eq!(items[0].name, "Gamma");
+            }
+            other => panic!("expected results, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn enter_before_the_first_results_waits_for_them() {
+        let (command_sender, command_receiver) = async_channel::unbounded();
+        let (event_sender, event_receiver) = async_channel::unbounded();
+
+        tokio::spawn(service().run(command_receiver, event_sender));
+        command_sender
+            .send(MenuCommand::Open("power".to_string()))
+            .await
+            .unwrap();
+        command_sender
+            .send(MenuCommand::Activate {
+                id: "power".to_string(),
+                generation: 0,
+                index: 0,
+                action: None,
+            })
+            .await
+            .unwrap();
+
+        let mut saw_results = false;
+        loop {
+            match event_receiver.recv().await.unwrap() {
+                Event::Menu(MenuEvent::Opened { .. }) => {}
+                Event::Menu(MenuEvent::Results { .. }) => saw_results = true,
+                Event::Menu(MenuEvent::ActionDone { .. }) => break,
+                other => panic!("expected the action to run, got {other:?}"),
+            }
+        }
+        assert!(saw_results);
+    }
+
+    #[tokio::test]
+    async fn a_row_of_an_older_list_is_refused() {
+        let (command_sender, command_receiver) = async_channel::unbounded();
+        let (event_sender, event_receiver) = async_channel::unbounded();
+
+        tokio::spawn(service().run(command_receiver, event_sender));
+        command_sender
+            .send(MenuCommand::Open("power".to_string()))
+            .await
+            .unwrap();
+        let _ = event_receiver.recv().await.unwrap();
+        let _ = event_receiver.recv().await.unwrap();
+        command_sender
+            .send(MenuCommand::Query {
+                id: "power".to_string(),
+                query: "reb".to_string(),
+            })
+            .await
+            .unwrap();
+        let _ = event_receiver.recv().await.unwrap();
+
+        // Generation 1 is the unfiltered list, which the UI no longer shows.
+        command_sender
+            .send(MenuCommand::Activate {
+                id: "power".to_string(),
+                generation: 1,
+                index: 1,
+                action: None,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            event_receiver.recv().await.unwrap(),
+            Event::Menu(MenuEvent::ActionFailed { .. })
+        ));
     }
 
     #[tokio::test]

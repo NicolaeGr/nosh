@@ -1,22 +1,30 @@
 //! The `menus` builtin. It lists every menu that is not hidden.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 
 use super::{menu_entry_item, MenuSource, SourceEnv, SourceError};
 use crate::menu::model::{MenuDef, MenuItem};
-use crate::menu::query::filter_and_sort;
+use crate::menu::query::SearchIndex;
 
 pub struct MenusSource {
-    menus: Arc<BTreeMap<String, MenuDef>>,
+    index: SearchIndex,
 }
 
 impl MenusSource {
     pub fn new(env: Arc<SourceEnv>) -> Self {
+        let mut entries: Vec<(&String, &MenuDef)> =
+            env.menus.iter().filter(|(_, def)| !def.hidden).collect();
+        // The map is in id order, which settles equal titles.
+        entries.sort_by_cached_key(|(_, def)| def.title.to_lowercase());
+
+        let items = entries
+            .into_iter()
+            .map(|(id, def)| menu_entry_item(id, def))
+            .collect();
         Self {
-            menus: Arc::clone(&env.menus),
+            index: SearchIndex::new(items),
         }
     }
 }
@@ -24,20 +32,7 @@ impl MenusSource {
 #[async_trait]
 impl MenuSource for MenusSource {
     async fn query(&self, query: &str) -> Result<Vec<MenuItem>, SourceError> {
-        let mut entries: Vec<(&String, &MenuDef)> =
-            self.menus.iter().filter(|(_, def)| !def.hidden).collect();
-        entries.sort_by(|(left_id, left), (right_id, right)| {
-            left.title
-                .to_lowercase()
-                .cmp(&right.title.to_lowercase())
-                .then_with(|| left_id.cmp(right_id))
-        });
-
-        let items: Vec<MenuItem> = entries
-            .into_iter()
-            .map(|(id, def)| menu_entry_item(id, def))
-            .collect();
-        Ok(filter_and_sort(&items, query))
+        Ok(self.index.search(query, usize::MAX))
     }
 }
 

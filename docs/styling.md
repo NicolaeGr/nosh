@@ -4,17 +4,9 @@ nosh loads its built-in stylesheet first, then the user stylesheet at `$XDG_CONF
 
 ## The user stylesheet
 
-The file is created on first start and begins with this marker:
+The file is created on first start and holds only comments. The built-in stylesheet always stays loaded below it, so write only the rules you want to add or change:
 
 ```css
-/* nosh:builtin-styles */
-```
-
-At load time nosh replaces the marker with the complete built-in stylesheet, so those rules are also part of your provider. Remove the marker and the built-in stylesheet still loads from nosh; your file then contains only the rules you wrote.
-
-```css
-/* nosh:builtin-styles */
-
 .Bar {
   background: rgba(0, 0, 0, 0.55);
 }
@@ -23,6 +15,12 @@ At load time nosh replaces the marker with the complete built-in stylesheet, so 
   border-radius: 6px;
 }
 ```
+
+Your rules win over every built-in rule for the same property, also when the built-in selector is more specific. Keep selectors narrow: a bare `button` rule changes every button in the shell.
+
+Files from older versions begin with a `/* nosh:builtin-styles */` marker. It is now an ordinary comment and you can delete it.
+
+The file is checked each time a menu opens and loaded again when it changed. Parse errors are logged with the file name and line.
 
 The built-in rules use GTK named colors such as `@theme_bg_color` and `@accent_bg_color`. You can redefine those colors in the same file:
 

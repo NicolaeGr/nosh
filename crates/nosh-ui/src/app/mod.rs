@@ -16,6 +16,7 @@ use gtk4 as gtk;
 use nosh_core::Core;
 
 use cli::{startup_action, StartupAction};
+pub(crate) use style::css_provider;
 use style::install_css;
 use ui::Ui;
 

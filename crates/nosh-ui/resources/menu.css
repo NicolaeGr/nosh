@@ -4,9 +4,6 @@
  * Opacity rule: every surface is opaque. Controls inherit the panel colour
  * instead of stacking alpha on top of it, and normal items have no background
  * so they show the panel.
- *
- * The user stylesheet can include this file by keeping the marker
- * `/* nosh:builtin-styles *\/`.
  */
 
 @define-color menu_surface @theme_bg_color;

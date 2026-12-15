@@ -15,7 +15,7 @@
 </p>
 
 > [!NOTE]
-> nosh is at 0.2.14. I use it every day, but parts of it still need work. If something breaks, open an issue with your compositor, monitor layout, and the steps that led to it.
+> nosh is at 0.2.15. I use it every day, but parts of it still need work. If something breaks, open an issue with your compositor, monitor layout, and the steps that led to it.
 
 ## Why I built it
 
@@ -364,17 +364,9 @@ The protocol is in [docs/panel-feed.md](docs/panel-feed.md), and [docs/examples/
 
 ### Styling
 
-nosh installs its built-in stylesheet first, then loads `$XDG_CONFIG_HOME/nosh/style.css` one priority step above it. The file starts with this marker:
+nosh installs its built-in stylesheet first, then loads `$XDG_CONFIG_HOME/nosh/style.css` one priority step above it. Your file holds only the rules you want to add or change, and they win over the built-in ones:
 
 ```css
-/* nosh:builtin-styles */
-```
-
-At load time nosh replaces the marker with the full built-in stylesheet, so those rules are also part of your provider. Remove the marker and the built-in stylesheet still loads from nosh; your file then holds only the rules you wrote.
-
-```css
-/* nosh:builtin-styles */
-
 .Bar {
   background: rgba(0, 0, 0, 0.55);
 }

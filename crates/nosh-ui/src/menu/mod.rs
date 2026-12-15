@@ -1,7 +1,7 @@
 //! One layer-shell window per open menu, with a virtualized item list.
 
+use std::cell::Cell;
 use std::collections::HashMap;
-use std::path::Path;
 use std::rc::Rc;
 
 use gtk::gdk;
@@ -12,11 +12,25 @@ use gtk4 as gtk;
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use nosh_core::menu::model::{Anchor, Keyboard, Layer as CoreLayer};
 use nosh_core::MenuCommand;
-use nosh_core::{Core, ItemLayout, MenuDef, MenuIcon, MenuItem, MenuKey, MenuPreview, ViewKind};
+use nosh_core::{Core, MenuDef, MenuItem, MenuKey, ViewKind};
+
+use crate::app::css_provider;
+
+mod preview;
+mod row;
+
+use preview::PreviewCache;
+use row::MenuRow;
 
 pub struct MenuManager {
     windows: HashMap<String, MenuWindow>,
-    styles: HashMap<String, gtk::CssProvider>,
+    styles: HashMap<String, MenuStyle>,
+}
+
+/// A per-menu stylesheet and the text its provider holds.
+struct MenuStyle {
+    provider: gtk::CssProvider,
+    css: String,
 }
 
 impl MenuManager {
@@ -36,6 +50,7 @@ impl MenuManager {
     }
 
     /// Re-reads `menus.d/<id>.css` so a change reaches the next invocation.
+    /// Rules should be scoped with `.menu-<id>` to avoid changing other menus.
     fn refresh_style(&mut self, id: &str) {
         let Ok(paths) = nosh_core::NoshPaths::from_env() else {
             return;
@@ -44,7 +59,7 @@ impl MenuManager {
         let css = match std::fs::read_to_string(&path) {
             Ok(css) => css,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                if let Some(provider) = self.styles.remove(id) {
+                if let Some(MenuStyle { provider, .. }) = self.styles.remove(id) {
                     if let Some(display) = gdk::Display::default() {
                         gtk::style_context_remove_provider_for_display(&display, &provider);
                     }
@@ -57,32 +72,48 @@ impl MenuManager {
             }
         };
 
-        if let Some(provider) = self.styles.get(id) {
-            provider.load_from_data(&css);
+        if let Some(style) = self.styles.get_mut(id) {
+            // A reload restyles every widget, so an unchanged file is left.
+            if style.css != css {
+                style.provider.load_from_data(&css);
+                style.css = css;
+            }
             return;
         }
 
         let Some(display) = gdk::Display::default() else {
             return;
         };
-        let provider = style_provider(&css);
+        let provider = css_provider(&css, &path.display().to_string());
         gtk::style_context_add_provider_for_display(
             &display,
             &provider,
             gtk::STYLE_PROVIDER_PRIORITY_USER + 2,
         );
-        self.styles.insert(id.to_string(), provider);
+        self.styles
+            .insert(id.to_string(), MenuStyle { provider, css });
     }
 
-    pub fn set_results(&mut self, id: &str, items: Vec<MenuItem>) {
+    pub fn set_results(&mut self, id: &str, generation: u64, items: Vec<MenuItem>) {
         if let Some(window) = self.windows.get_mut(id) {
-            window.set_results(items);
+            window.set_results(generation, items);
         }
     }
 
     pub fn show_error(&mut self, id: &str, message: &str) {
         if let Some(window) = self.windows.get_mut(id) {
             window.show_error(message);
+            window.activating.set(false);
+        } else {
+            // A menu that fails before it opens has no window to show it in.
+            tracing::warn!(menu = id, message, "a menu without a window failed");
+        }
+    }
+
+    /// Accepts the next activation after one that kept the menu open.
+    pub fn finish_action(&mut self, id: &str) {
+        if let Some(window) = self.windows.get(id) {
+            window.activating.set(false);
         }
     }
 
@@ -111,27 +142,30 @@ struct MenuWindow {
     selection: gtk::SingleSelection,
     entry: gtk::Entry,
     error: gtk::Label,
+    /// The generation of the list in `store`, sent back with an activation
+    /// so the core can tell which list an index belongs to.
+    generation: Rc<Cell<u64>>,
+    /// Set while the core answers an activation, so a repeated Enter or a
+    /// second click does not launch the item again.
+    activating: Rc<Cell<bool>>,
 }
 
 impl MenuWindow {
     fn new(app: &gtk::Application, id: &str, def: MenuDef, core: Rc<Core>) -> Self {
+        // An exclusive menu holds the keyboard, so a click beside it has to
+        // close it. Its surface covers the output to receive that click, like
+        // the power menu, and the panel takes the configured place inside.
+        let full_screen = def.window.keyboard == Keyboard::Exclusive;
+
         let window = gtk::ApplicationWindow::new(app);
         window.set_decorated(false);
         window.init_layer_shell();
         window.set_namespace(Some(&def.namespace(id)));
         window.set_layer(map_layer(def.window.layer));
-        for anchor in &def.window.anchors {
-            match anchor {
-                Anchor::Top => window.set_anchor(Edge::Top, true),
-                Anchor::Bottom => window.set_anchor(Edge::Bottom, true),
-                Anchor::Left => window.set_anchor(Edge::Left, true),
-                Anchor::Right => window.set_anchor(Edge::Right, true),
-                // No anchors centers the surface on the output.
-                Anchor::Center => {}
-            }
+        for edge in [Edge::Top, Edge::Bottom, Edge::Left, Edge::Right] {
+            window.set_anchor(edge, full_screen || is_anchored(&def, edge));
         }
         window.set_keyboard_mode(map_keyboard(def.window.keyboard));
-        window.set_size_request(def.width() as i32, def.window.height.unwrap_or(600) as i32);
         window.add_css_class("Menu");
         window.add_css_class(&format!("menu-{id}"));
         window.add_css_class(match def.view.kind {
@@ -141,7 +175,18 @@ impl MenuWindow {
 
         let root = gtk::Box::new(gtk::Orientation::Vertical, 8);
         root.add_css_class("MenuRoot");
-        window.set_child(Some(&root));
+        root.set_hexpand(true);
+        root.set_vexpand(true);
+
+        let panel = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        panel.set_size_request(def.width() as i32, def.window.height.unwrap_or(600) as i32);
+        panel.append(&root);
+        if full_screen {
+            panel.set_halign(panel_align(&def, Edge::Left, Edge::Right));
+            panel.set_valign(panel_align(&def, Edge::Top, Edge::Bottom));
+            close_on_outside_click(&window, &panel, &core, id);
+        }
+        window.set_child(Some(&panel));
 
         let entry = gtk::Entry::new();
         entry.add_css_class("MenuSearch");
@@ -156,12 +201,20 @@ impl MenuWindow {
         selection.set_autoselect(false);
         selection.set_can_unselect(true);
 
+        let generation = Rc::new(Cell::new(0));
+        let activating = Rc::new(Cell::new(false));
         let send = {
             let core = Rc::clone(&core);
             let id = id.to_string();
+            let generation = Rc::clone(&generation);
+            let activating = Rc::clone(&activating);
             move |index: usize, action: Option<String>| {
+                if activating.replace(true) {
+                    return;
+                }
                 core.send(MenuCommand::Activate {
                     id: id.clone(),
+                    generation: generation.get(),
                     index,
                     action,
                 });
@@ -178,15 +231,45 @@ impl MenuWindow {
         };
 
         let layout = def.view.item.layout;
+        let columns = match def.view.kind {
+            ViewKind::List => 1,
+            ViewKind::Grid => def.view.resolved_columns(),
+        };
+        let cell_width = (def.width() / columns.max(1)) as i32;
+        let previews = Rc::new(PreviewCache::default());
         let factory = gtk::SignalListItemFactory::new();
-        factory.connect_bind({
+        factory.connect_setup({
             let send = send.clone();
             let selection = selection.clone();
             move |_, object| {
                 let Some(list_item) = object.downcast_ref::<gtk::ListItem>() else {
                     return;
                 };
-                bind_row(list_item, layout, &send, &selection);
+                let row = MenuRow::new(layout, cell_width, Rc::clone(&previews));
+                attach_row_click(&row, list_item, &send);
+                attach_row_focus(&row, list_item, &selection);
+                list_item.set_child(Some(&row));
+            }
+        });
+        factory.connect_bind(|_, object| {
+            let Some(list_item) = object.downcast_ref::<gtk::ListItem>() else {
+                return;
+            };
+            let Some(row) = list_item.child().and_downcast::<MenuRow>() else {
+                return;
+            };
+            let Some(item) = list_item.item().and_downcast::<glib::BoxedAnyObject>() else {
+                return;
+            };
+            row.bind(&item.borrow::<MenuItem>());
+        });
+        factory.connect_unbind(|_, object| {
+            let row = object
+                .downcast_ref::<gtk::ListItem>()
+                .and_then(|list_item| list_item.child())
+                .and_downcast::<MenuRow>();
+            if let Some(row) = row {
+                row.unbind();
             }
         });
 
@@ -272,6 +355,8 @@ impl MenuWindow {
             selection,
             entry,
             error,
+            generation,
+            activating,
         }
     }
 
@@ -287,11 +372,12 @@ impl MenuWindow {
         self.window.destroy();
     }
 
-    fn set_results(&mut self, items: Vec<MenuItem>) {
-        self.store.remove_all();
-        for item in items {
-            self.store.append(&glib::BoxedAnyObject::new(item));
-        }
+    fn set_results(&mut self, generation: u64, items: Vec<MenuItem>) {
+        self.generation.set(generation);
+        let items: Vec<glib::BoxedAnyObject> =
+            items.into_iter().map(glib::BoxedAnyObject::new).collect();
+        // One splice is one change for the view, however long the list is.
+        self.store.splice(0, self.store.n_items(), &items);
         if self.store.n_items() > 0 {
             self.selection.set_selected(0);
         }
@@ -349,6 +435,7 @@ fn resolve_keys(name: &str) -> Vec<gdk::Key> {
         _ => gdk::Key::from_name(name)
             .or_else(|| gdk::Key::from_name(capitalize(name)))
             .or_else(|| gdk::Key::from_name(name.to_ascii_uppercase()))
+            .map(normalize_key)
             .into_iter()
             .collect(),
     }
@@ -368,6 +455,15 @@ fn capitalize(name: &str) -> String {
         .join("_")
 }
 
+/// Undoes what Shift and Caps Lock do to a key, so `shift+j` matches the `J`
+/// GTK reports and `shift+tab` its `ISO_Left_Tab`.
+fn normalize_key(key: gdk::Key) -> gdk::Key {
+    match key {
+        gdk::Key::ISO_Left_Tab => gdk::Key::Tab,
+        key => key.to_lower(),
+    }
+}
+
 fn matches_binding(binding: &KeyBinding, key: gdk::Key, state: gdk::ModifierType) -> bool {
     let relevant = gdk::ModifierType::CONTROL_MASK
         | gdk::ModifierType::SHIFT_MASK
@@ -375,6 +471,7 @@ fn matches_binding(binding: &KeyBinding, key: gdk::Key, state: gdk::ModifierType
         | gdk::ModifierType::SUPER_MASK;
     let held = state & relevant;
 
+    let key = normalize_key(key);
     binding.keys.contains(&key)
         && binding.menu.ctrl == held.contains(gdk::ModifierType::CONTROL_MASK)
         && binding.menu.shift == held.contains(gdk::ModifierType::SHIFT_MASK)
@@ -458,79 +555,59 @@ fn handle_key(
     glib::Propagation::Proceed
 }
 
-fn bind_row(
-    list_item: &gtk::ListItem,
-    layout: ItemLayout,
-    send: &(impl Fn(usize, Option<String>) + Clone + 'static),
-    selection: &gtk::SingleSelection,
-) {
-    let Some(boxed) = list_item.item().and_downcast::<glib::BoxedAnyObject>() else {
-        return;
-    };
-    let item = boxed.borrow::<MenuItem>();
-    let child = build_item(&item, layout);
-    attach_row_click(&child, list_item, send);
-    list_item.set_child(Some(&child));
-    if let Some(row) = child.parent() {
-        attach_row_focus(&row, list_item, selection);
-    }
-}
-
-/// Keeps the selection on the row that has keyboard focus.
-fn attach_row_focus(
-    row: &gtk::Widget,
-    list_item: &gtk::ListItem,
-    selection: &gtk::SingleSelection,
-) {
-    // Adding a controller to a row inside the factory's bind handler crashes
-    // GTK's row bookkeeping, so install it after bind returns.
-    let row = row.clone();
-    let list_item = list_item.clone();
+/// Keeps the selection on the row that has keyboard focus. The view's own cell
+/// around `row` takes the focus, so the controller goes there.
+fn attach_row_focus(row: &MenuRow, list_item: &gtk::ListItem, selection: &gtk::SingleSelection) {
+    let row = row.downgrade();
+    let list_item = list_item.downgrade();
     let selection = selection.clone();
+    // Inside the factory's handlers a new cell is not in the view yet and its
+    // reference is still floating. Asking for the parent there would take that
+    // reference and destroy the cell, so wait until the view owns it.
     glib::idle_add_local_once(move || {
-        if has_focus_controller(&row) {
+        let Some(cell) = row.upgrade().and_then(|row| row.parent()) else {
             return;
-        }
+        };
         let focus = gtk::EventControllerFocus::new();
         focus.connect_enter(move |_| {
+            let Some(list_item) = list_item.upgrade() else {
+                return;
+            };
             let position = list_item.position();
-            if position != u32::MAX {
+            if position != gtk::INVALID_LIST_POSITION {
                 selection.set_selected(position);
             }
         });
-        row.add_controller(focus);
+        cell.add_controller(focus);
     });
-}
-
-fn has_focus_controller(row: &gtk::Widget) -> bool {
-    let controllers = row.observe_controllers();
-    (0..controllers.n_items())
-        .filter_map(|index| controllers.item(index))
-        .any(|object| object.downcast_ref::<gtk::EventControllerFocus>().is_some())
 }
 
 /// Activates a row on a single click. The views' own single-click mode also
 /// selects on hover, so clicks are handled here instead.
 fn attach_row_click(
-    child: &gtk::Box,
+    row: &MenuRow,
     list_item: &gtk::ListItem,
     send: &(impl Fn(usize, Option<String>) + Clone + 'static),
 ) {
     let click = gtk::GestureClick::new();
     click.set_button(gdk::BUTTON_PRIMARY);
-    let list_item = list_item.clone();
+    // The list item owns the row, so a strong reference would be a cycle.
+    let list_item = list_item.downgrade();
     let send = send.clone();
     click.connect_released(move |gesture, presses, _, _| {
         if presses != 1 {
             return;
         }
+        let Some(list_item) = list_item.upgrade() else {
+            return;
+        };
         gesture.set_state(gtk::EventSequenceState::Claimed);
         let position = list_item.position();
-        if position != u32::MAX {
+        if position != gtk::INVALID_LIST_POSITION {
             send(position as usize, None);
         }
     });
-    child.add_controller(click);
+    row.add_controller(click);
 }
 
 fn insert_at_cursor(entry: &gtk::Entry, character: char) {
@@ -559,140 +636,61 @@ fn delete_before_cursor(entry: &gtk::Entry) {
     }
 }
 
-fn build_item(item: &MenuItem, layout: ItemLayout) -> gtk::Box {
-    let row = layout == ItemLayout::Row;
-    let root = gtk::Box::new(
-        if row {
-            gtk::Orientation::Horizontal
-        } else {
-            gtk::Orientation::Vertical
-        },
-        if row { 10 } else { 4 },
-    );
-    root.add_css_class("MenuItem");
-    root.add_css_class(match layout {
-        ItemLayout::Row => "MenuItemRow",
-        ItemLayout::Tile => "MenuItemTile",
-        ItemLayout::Card => "MenuItemCard",
+/// No anchors, or only `center`, centers the surface on the output.
+fn is_anchored(def: &MenuDef, edge: Edge) -> bool {
+    def.window.anchors.iter().any(|anchor| {
+        matches!(
+            (anchor, edge),
+            (Anchor::Top, Edge::Top)
+                | (Anchor::Bottom, Edge::Bottom)
+                | (Anchor::Left, Edge::Left)
+                | (Anchor::Right, Edge::Right)
+        )
+    })
+}
+
+/// Places the panel where layer-shell would put a surface with the same
+/// anchors: at one edge, stretched between two, or centered.
+fn panel_align(def: &MenuDef, start: Edge, end: Edge) -> gtk::Align {
+    match (is_anchored(def, start), is_anchored(def, end)) {
+        (true, true) => gtk::Align::Fill,
+        (true, false) => gtk::Align::Start,
+        (false, true) => gtk::Align::End,
+        (false, false) => gtk::Align::Center,
+    }
+}
+
+fn close_on_outside_click(
+    window: &gtk::ApplicationWindow,
+    panel: &gtk::Box,
+    core: &Rc<Core>,
+    id: &str,
+) {
+    let click = gtk::GestureClick::new();
+    click.set_button(0);
+    click.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let panel = panel.downgrade();
+    let core = Rc::clone(core);
+    let id = id.to_string();
+    click.connect_pressed(move |gesture, _, x, y| {
+        let (Some(panel), Some(window)) = (panel.upgrade(), gesture.widget()) else {
+            return;
+        };
+        // A click in a popover, such as the context menu of the search entry,
+        // also passes here. Its surface may reach past the panel.
+        let surface = gesture.current_event().and_then(|event| event.surface());
+        if surface != window.native().and_then(|native| native.surface()) {
+            return;
+        }
+        let inside = panel.compute_bounds(&window).is_some_and(|bounds| {
+            bounds.contains_point(&gtk::graphene::Point::new(x as f32, y as f32))
+        });
+        if !inside {
+            gesture.set_state(gtk::EventSequenceState::Claimed);
+            core.send(MenuCommand::Close(id.clone()));
+        }
     });
-    if let nosh_core::ItemState::Disabled { reason } = &item.state {
-        root.add_css_class("MenuItemDisabled");
-        root.set_tooltip_text(Some(reason));
-    }
-    if !row {
-        root.set_size_request(160, -1);
-    }
-
-    if let Some(media) = media_widget(item, layout) {
-        root.append(&media);
-    }
-
-    let title = gtk::Label::new(Some(&item.name));
-    title.add_css_class("MenuItemTitle");
-    title.set_xalign(0.0);
-    title.set_hexpand(true);
-    title.set_ellipsize(gtk::pango::EllipsizeMode::End);
-
-    if row {
-        let text = gtk::Box::new(gtk::Orientation::Vertical, 2);
-        text.set_hexpand(true);
-        text.set_valign(gtk::Align::Center);
-        text.append(&title);
-        if let Some(description) = &item.description {
-            text.append(&description_label(description));
-        }
-        root.append(&text);
-        if let Some(badge) = &item.badge {
-            root.append(&badge_label(badge));
-        }
-    } else {
-        root.append(&title);
-        if layout == ItemLayout::Card {
-            if let Some(description) = &item.description {
-                root.append(&description_label(description));
-            }
-        }
-        if let Some(badge) = &item.badge {
-            root.append(&badge_label(badge));
-        }
-    }
-
-    root
-}
-
-fn media_widget(item: &MenuItem, layout: ItemLayout) -> Option<gtk::Widget> {
-    let (width, height) = if layout == ItemLayout::Row {
-        (36, 36)
-    } else {
-        (180, 110)
-    };
-
-    match &item.preview {
-        Some(MenuPreview::Image { image }) => Some(picture(image, width, height)),
-        Some(MenuPreview::Text { .. }) => None,
-        None => match &item.icon {
-            Some(MenuIcon::Image { image }) => Some(picture(image, width, height)),
-            Some(MenuIcon::Named(name)) => {
-                Some(icon(name, if layout == ItemLayout::Row { 36 } else { 40 }))
-            }
-            None => None,
-        },
-    }
-}
-
-fn picture(path: &Path, width: i32, height: i32) -> gtk::Widget {
-    let picture = gtk::Picture::for_filename(path);
-    picture.set_content_fit(gtk::ContentFit::Cover);
-    picture.set_can_shrink(true);
-    picture.set_size_request(width, height);
-    picture.set_halign(gtk::Align::Center);
-    picture.set_valign(gtk::Align::Center);
-    picture.add_css_class("MenuItemMedia");
-    picture.upcast()
-}
-
-fn icon(name: &str, size: i32) -> gtk::Widget {
-    let image = gtk::Image::from_icon_name(&resolve_icon_name(name));
-    image.set_pixel_size(size);
-    image.set_halign(gtk::Align::Center);
-    image.set_valign(gtk::Align::Center);
-
-    let frame = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    frame.set_size_request(size, size);
-    frame.set_halign(gtk::Align::Center);
-    frame.set_valign(gtk::Align::Center);
-    frame.append(&image);
-    frame.upcast()
-}
-
-/// GTK renders an unknown icon name as `image-missing`. Use a generic
-/// executable icon instead when the theme has no entry for the name.
-fn resolve_icon_name(name: &str) -> String {
-    const FALLBACK: &str = "application-x-executable";
-    let Some(display) = gdk::Display::default() else {
-        return name.to_string();
-    };
-    let theme = gtk::IconTheme::for_display(&display);
-    if theme.has_icon(name) {
-        name.to_string()
-    } else {
-        FALLBACK.to_string()
-    }
-}
-
-fn description_label(text: &str) -> gtk::Label {
-    let label = gtk::Label::new(Some(text));
-    label.add_css_class("MenuItemDescription");
-    label.set_xalign(0.0);
-    label.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    label
-}
-
-fn badge_label(text: &str) -> gtk::Label {
-    let label = gtk::Label::new(Some(text));
-    label.add_css_class("MenuItemBadge");
-    label.set_valign(gtk::Align::Center);
-    label
+    window.add_controller(click);
 }
 
 fn map_layer(layer: CoreLayer) -> Layer {
@@ -712,17 +710,43 @@ fn map_keyboard(keyboard: Keyboard) -> KeyboardMode {
     }
 }
 
-/// Builds a provider for the per-menu stylesheet. Rules should be scoped with
-/// `.menu-<id>` to avoid changing other menus.
-fn style_provider(css: &str) -> gtk::CssProvider {
-    let provider = gtk::CssProvider::new();
-    provider.connect_parsing_error(|_, section, error| {
-        tracing::warn!(
-            line = section.start_location().lines() + 1,
-            %error,
-            "per-menu CSS parse error"
-        );
-    });
-    provider.load_from_data(css);
-    provider
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn matches(chord: &str, key: gdk::Key, state: gdk::ModifierType) -> bool {
+        let menu = MenuKey::parse(chord).unwrap();
+        let binding = KeyBinding {
+            keys: resolve_keys(&menu.key),
+            menu,
+            action: String::new(),
+        };
+        matches_binding(&binding, key, state)
+    }
+
+    #[test]
+    fn shift_and_caps_lock_do_not_hide_a_letter_binding() {
+        let ctrl = gdk::ModifierType::CONTROL_MASK;
+        let shift = gdk::ModifierType::SHIFT_MASK;
+        let caps = gdk::ModifierType::LOCK_MASK;
+
+        assert!(matches("ctrl+j", gdk::Key::j, ctrl));
+        assert!(matches("ctrl+j", gdk::Key::J, ctrl | caps));
+        assert!(matches("ctrl+shift+j", gdk::Key::J, ctrl | shift));
+        assert!(!matches("ctrl+j", gdk::Key::J, ctrl | shift));
+        assert!(!matches("ctrl+shift+j", gdk::Key::j, ctrl));
+    }
+
+    #[test]
+    fn named_keys_match() {
+        let shift = gdk::ModifierType::SHIFT_MASK;
+        assert!(matches("shift+tab", gdk::Key::ISO_Left_Tab, shift));
+        assert!(matches("f5", gdk::Key::F5, gdk::ModifierType::empty()));
+        assert!(matches("shift+page_up", gdk::Key::Page_Up, shift));
+        assert!(matches(
+            "enter",
+            gdk::Key::KP_Enter,
+            gdk::ModifierType::empty()
+        ));
+    }
 }

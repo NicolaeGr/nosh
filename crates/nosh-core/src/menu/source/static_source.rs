@@ -5,7 +5,7 @@ use serde::Deserialize;
 
 use super::{MenuSource, SourceError};
 use crate::menu::model::MenuItem;
-use crate::menu::query::filter_and_sort;
+use crate::menu::query::SearchIndex;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -15,13 +15,15 @@ struct StaticOptions {
 }
 
 pub struct StaticSource {
-    items: Vec<MenuItem>,
+    index: SearchIndex,
 }
 
 impl StaticSource {
     pub fn from_options(options: Option<&toml::Value>) -> Result<Self, SourceError> {
         let Some(value) = options else {
-            return Ok(Self { items: Vec::new() });
+            return Ok(Self {
+                index: SearchIndex::default(),
+            });
         };
         let options: StaticOptions =
             value
@@ -32,7 +34,7 @@ impl StaticSource {
                     message: error.to_string(),
                 })?;
         Ok(Self {
-            items: options.items,
+            index: SearchIndex::new(options.items),
         })
     }
 }
@@ -40,7 +42,7 @@ impl StaticSource {
 #[async_trait]
 impl MenuSource for StaticSource {
     async fn query(&self, query: &str) -> Result<Vec<MenuItem>, SourceError> {
-        Ok(filter_and_sort(&self.items, query))
+        Ok(self.index.search(query, usize::MAX))
     }
 }
 
@@ -70,15 +72,18 @@ mod tests {
         .unwrap();
 
         let source = StaticSource::from_options(Some(&value)).unwrap();
-        assert_eq!(source.items.len(), 2);
-        assert_eq!(source.items[0].name, "Lock");
+        assert_eq!(source.index.items().len(), 2);
+        assert_eq!(source.index.items()[0].name, "Lock");
         assert_eq!(
-            source.items[0].preview,
+            source.index.items()[0].preview,
             Some(MenuPreview::Text {
                 text: "A short note".to_string(),
             })
         );
-        assert_eq!(source.items[1].action.as_ref().unwrap().after, After::None);
+        assert_eq!(
+            source.index.items()[1].action.as_ref().unwrap().after,
+            After::None
+        );
     }
 
     #[test]
@@ -95,7 +100,7 @@ mod tests {
         .unwrap();
         let source = StaticSource::from_options(Some(&value)).unwrap();
         assert_eq!(
-            source.items[0].fields.get("path"),
+            source.index.items()[0].fields.get("path"),
             Some(&MenuValue::String("/tmp/a.png".to_string()))
         );
     }

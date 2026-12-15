@@ -26,7 +26,7 @@ pub use model::{
     ViewDef, ViewKind, WindowDef, DEFAULT_DEBOUNCE_MS, DEFAULT_LIMIT, DEFAULT_TIMEOUT_MS,
     MAX_LINE_BYTES, MAX_OUTPUT_BYTES, SCHEMA_VERSION,
 };
-pub use query::{filter_and_sort, fuzzy_score};
+pub use query::{filter_and_sort, fuzzy_score, SearchIndex};
 pub use service::{MenuEvent, MenuService, MenuServiceConfig};
 pub use source::{builtin_source, menu_source, run_external, MenuSource, SourceEnv, SourceError};
 pub use usage::Usage;

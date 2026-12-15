@@ -12,25 +12,34 @@ const MAX_QUERY_CHARS: usize = 256;
 ///
 /// 1. A contiguous substring. An exact match in the middle of a word still
 ///    beats every loose match.
-/// 2. A misspelling within a word, up to one edit for short queries and two
-///    for long ones. `shatdown` finds `Shutdown`.
-/// 3. A subsequence that starts at a word boundary. This is how `vscode` finds
+/// 2. A subsequence that starts at a word boundary. This is how `vscode` finds
 ///    `Visual Studio Code`. A subsequence that starts in the middle of a word
 ///    is rejected, because it matches almost anything: `audio` would otherwise
 ///    match `Visual Studio Code` on the `u`, `d`, `i`, `o` of `Studio`.
+/// 3. A misspelling within a word, up to one edit for short queries and two
+///    for long ones. `shatdown` finds `Shutdown`. This is the costly pass, so
+///    it only runs when nothing else matched.
 pub fn fuzzy_score(query: &str, haystack: &str) -> Option<i32> {
-    let query = truncate(query);
+    score(
+        &lowercase(truncate(query)),
+        &lowercase(haystack),
+        &mut Rows::default(),
+    )
+}
+
+/// Scores two texts that are already lowercase.
+fn score(query: &[char], haystack: &[char], rows: &mut Rows) -> Option<i32> {
     if query.is_empty() {
         return Some(0);
     }
-    let query: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
-    let haystack: Vec<char> = haystack.chars().flat_map(char::to_lowercase).collect();
-
-    if let Some(position) = find_substring(&haystack, &query) {
-        return Some(substring_score(&query, &haystack, position));
+    if let Some(position) = find_substring(haystack, query) {
+        return Some(substring_score(query, haystack, position));
     }
+    subsequence_score(query, haystack).or_else(|| approximate_score(query, haystack, rows))
+}
 
-    approximate_score(&query, &haystack).max(subsequence_score(&query, &haystack))
+fn lowercase(text: &str) -> Vec<char> {
+    text.chars().flat_map(char::to_lowercase).collect()
 }
 
 fn substring_score(query: &[char], haystack: &[char], position: usize) -> i32 {
@@ -53,7 +62,7 @@ fn max_typos(length: usize) -> usize {
     }
 }
 
-fn approximate_score(query: &[char], haystack: &[char]) -> Option<i32> {
+fn approximate_score(query: &[char], haystack: &[char], rows: &mut Rows) -> Option<i32> {
     let max_distance = max_typos(query.len());
     if max_distance == 0 || haystack.is_empty() || query.len() > haystack.len() + max_distance {
         return None;
@@ -72,7 +81,7 @@ fn approximate_score(query: &[char], haystack: &[char]) -> Option<i32> {
         }
         let end_limit = (start + max_length).min(haystack.len());
         for end in (start + min_length)..=end_limit {
-            let distance = edit_distance(query, &haystack[start..end]);
+            let distance = edit_distance(query, &haystack[start..end], rows);
             if distance > max_distance {
                 continue;
             }
@@ -158,17 +167,33 @@ fn find_substring(haystack: &[char], needle: &[char]) -> Option<usize> {
         .position(|window| window == needle)
 }
 
+/// The last three rows of the [`edit_distance`] table. One search reuses them
+/// for every word it compares.
+#[derive(Default)]
+struct Rows {
+    before_previous: Vec<usize>,
+    previous: Vec<usize>,
+    current: Vec<usize>,
+}
+
 /// Optimal string alignment distance: Levenshtein plus adjacent swaps.
-fn edit_distance(left: &[char], right: &[char]) -> usize {
-    let mut before_previous: Vec<usize> = Vec::new();
-    let mut previous: Vec<usize> = (0..=right.len()).collect();
+fn edit_distance(left: &[char], right: &[char], rows: &mut Rows) -> usize {
+    let width = right.len() + 1;
+    rows.before_previous.clear();
+    rows.before_previous.resize(width, 0);
+    rows.previous.clear();
+    rows.previous.extend(0..width);
+    rows.current.clear();
+    rows.current.resize(width, 0);
 
     for (index, &left_character) in left.iter().enumerate() {
-        let mut current = vec![index + 1; right.len() + 1];
+        let current = &mut rows.current;
+        current[0] = index + 1;
         for (column, &right_character) in right.iter().enumerate() {
-            let substitution = previous[column] + usize::from(left_character != right_character);
+            let substitution =
+                rows.previous[column] + usize::from(left_character != right_character);
             current[column + 1] = substitution
-                .min(previous[column + 1] + 1)
+                .min(rows.previous[column + 1] + 1)
                 .min(current[column] + 1);
 
             if index > 0
@@ -176,73 +201,129 @@ fn edit_distance(left: &[char], right: &[char]) -> usize {
                 && left_character == right[column - 1]
                 && left[index - 1] == right_character
             {
-                current[column + 1] = current[column + 1].min(before_previous[column - 1] + 1);
+                current[column + 1] = current[column + 1].min(rows.before_previous[column - 1] + 1);
             }
         }
-        before_previous = previous;
-        previous = current;
+        std::mem::swap(&mut rows.before_previous, &mut rows.previous);
+        std::mem::swap(&mut rows.previous, &mut rows.current);
     }
 
-    previous[right.len()]
+    rows.previous[right.len()]
 }
 
-fn truncate(query: &str) -> String {
-    query.chars().take(MAX_QUERY_CHARS).collect()
+fn truncate(query: &str) -> &str {
+    match query.char_indices().nth(MAX_QUERY_CHARS) {
+        Some((end, _)) => &query[..end],
+        None => query,
+    }
 }
 
 fn is_boundary(haystack: &[char], position: usize) -> bool {
     position > 0 && !haystack[position - 1].is_alphanumeric()
 }
 
-/// Filters and orders items for a client-search source. An empty query keeps
-/// the source order.
-pub fn filter_and_sort(items: &[MenuItem], query: &str) -> Vec<MenuItem> {
-    filter_and_sort_with(items, query, |_| 0)
+/// The lowercase search texts of one item.
+struct ItemText {
+    name: Vec<char>,
+    keywords: Vec<Vec<char>>,
+    description: Option<Vec<char>>,
 }
 
-/// Like [`filter_and_sort`], with a per-item bonus added to every match score.
-/// Sources use it to break near-ties with launch history.
-pub fn filter_and_sort_with(
-    items: &[MenuItem],
-    query: &str,
-    bonus: impl Fn(&MenuItem) -> i32,
-) -> Vec<MenuItem> {
-    let query = truncate(query);
-    let query = query.trim();
-    if query.is_empty() {
-        return items.to_vec();
+impl ItemText {
+    fn new(item: &MenuItem) -> Self {
+        Self {
+            name: lowercase(&item.name),
+            keywords: item.keywords.iter().map(|text| lowercase(text)).collect(),
+            description: item.description.as_deref().map(lowercase),
+        }
     }
 
-    let mut scored: Vec<(i32, &MenuItem)> = items
-        .iter()
-        .filter_map(|item| {
-            let name = fuzzy_score(query, &item.name).map(|score| score * 2 + 50);
-            let keyword = item
-                .keywords
-                .iter()
-                .filter_map(|keyword| fuzzy_score(query, keyword))
-                .max()
-                .map(|score| score + 20);
-            let description = item
-                .description
-                .as_deref()
-                .and_then(|description| fuzzy_score(query, description))
-                .map(|score| score + 10);
+    fn score(&self, query: &[char], rows: &mut Rows) -> Option<i32> {
+        let name = score(query, &self.name, rows).map(|score| score * 2 + 50);
+        let keyword = self
+            .keywords
+            .iter()
+            .filter_map(|keyword| score(query, keyword, rows))
+            .max()
+            .map(|score| score + 20);
+        let description = self
+            .description
+            .as_deref()
+            .and_then(|description| score(query, description, rows))
+            .map(|score| score + 10);
+        name.max(keyword).max(description)
+    }
+}
 
-            name.max(keyword)
-                .max(description)
-                .map(|score| (score + bonus(item), item))
-        })
-        .collect();
+/// Items with their search texts lowercased up front, so a search per
+/// keystroke only lowercases the query.
+#[derive(Default)]
+pub struct SearchIndex {
+    items: Vec<MenuItem>,
+    texts: Vec<ItemText>,
+}
 
-    scored.sort_by(|(left_score, left), (right_score, right)| {
-        right_score
-            .cmp(left_score)
-            .then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase()))
-            .then_with(|| left.id.cmp(&right.id))
-    });
+impl SearchIndex {
+    pub fn new(items: Vec<MenuItem>) -> Self {
+        let texts = items.iter().map(ItemText::new).collect();
+        Self { items, texts }
+    }
 
-    scored.into_iter().map(|(_, item)| item.clone()).collect()
+    pub fn items(&self) -> &[MenuItem] {
+        &self.items
+    }
+
+    /// Returns the best `limit` matches in order. An empty query keeps the
+    /// source order.
+    pub fn search(&self, query: &str, limit: usize) -> Vec<MenuItem> {
+        self.search_with(query, limit, |_| 0)
+    }
+
+    /// Like [`SearchIndex::search`], with a per-item bonus added to every
+    /// match score. Sources use it to break near-ties with launch history.
+    pub fn search_with(
+        &self,
+        query: &str,
+        limit: usize,
+        bonus: impl Fn(&MenuItem) -> i32,
+    ) -> Vec<MenuItem> {
+        let query = truncate(query).trim();
+        if query.is_empty() {
+            return self.items.iter().take(limit).cloned().collect();
+        }
+
+        let query = lowercase(query);
+        let mut rows = Rows::default();
+        let mut scored: Vec<(i32, &ItemText, &MenuItem)> = self
+            .texts
+            .iter()
+            .zip(&self.items)
+            .filter_map(|(text, item)| {
+                let score = text.score(&query, &mut rows)?;
+                Some((score + bonus(item), text, item))
+            })
+            .collect();
+
+        scored.sort_by(
+            |(left_score, left_text, left), (right_score, right_text, right)| {
+                right_score
+                    .cmp(left_score)
+                    .then_with(|| left_text.name.cmp(&right_text.name))
+                    .then_with(|| left.id.cmp(&right.id))
+            },
+        );
+        scored
+            .into_iter()
+            .take(limit)
+            .map(|(_, _, item)| item.clone())
+            .collect()
+    }
+}
+
+/// Filters and orders a list that is searched once. Keep a [`SearchIndex`] to
+/// search the same list again.
+pub fn filter_and_sort(items: &[MenuItem], query: &str) -> Vec<MenuItem> {
+    SearchIndex::new(items.to_vec()).search(query, usize::MAX)
 }
 
 #[cfg(test)]
@@ -373,7 +454,7 @@ mod tests {
         let plain = filter_and_sort(&items, "file");
         assert_eq!(plain[0].name, "Files");
 
-        let boosted = filter_and_sort_with(&items, "file", |item| {
+        let boosted = SearchIndex::new(items).search_with("file", usize::MAX, |item| {
             if item.name == "File Manager" {
                 40
             } else {
@@ -381,5 +462,31 @@ mod tests {
             }
         });
         assert_eq!(boosted[0].name, "File Manager");
+    }
+
+    #[test]
+    fn the_edit_distance_rows_are_reusable() {
+        let mut rows = Rows::default();
+        let mut distance =
+            |left: &str, right: &str| edit_distance(&lowercase(left), &lowercase(right), &mut rows);
+        assert_eq!(distance("shatdown", "shutdown"), 1);
+        assert_eq!(distance("ab", "ba"), 1);
+        assert_eq!(distance("", "abc"), 3);
+        assert_eq!(distance("abc", ""), 3);
+        assert_eq!(distance("fierfox", "firefox"), 1);
+        assert_eq!(distance("firfx", "firefox"), 2);
+        assert_eq!(distance("same", "same"), 0);
+    }
+
+    #[test]
+    fn a_search_returns_the_best_matches_up_to_the_limit() {
+        let index = SearchIndex::new(vec![item("Campfire"), item("Fire"), item("Firefox")]);
+        let names: Vec<String> = index
+            .search("FIRE", 2)
+            .into_iter()
+            .map(|item| item.name)
+            .collect();
+        assert_eq!(names, vec!["Fire", "Firefox"]);
+        assert_eq!(index.search("", 1)[0].name, "Campfire");
     }
 }

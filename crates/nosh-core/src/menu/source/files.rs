@@ -1,16 +1,22 @@
 //! The `files` builtin. It lists files in one directory, optionally recursing.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
 use serde::Deserialize;
 
 use super::{MenuSource, SourceEnv, SourceError};
 use crate::menu::model::{MenuIcon, MenuItem, MenuPreview, MenuValue};
-use crate::menu::query::filter_and_sort;
+use crate::menu::query::SearchIndex;
 
 const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "gif", "avif", "bmp"];
+
+/// How many directory levels below the root a recursive scan enters.
+const MAX_DEPTH: usize = 32;
+/// How many files a scan lists at most.
+const MAX_ITEMS: usize = 50_000;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -25,6 +31,22 @@ struct FilesOptions {
 }
 
 pub struct FilesSource {
+    shared: Arc<Shared>,
+}
+
+/// Shared with the blocking thread that walks the tree. A source search is
+/// aborted by the next keystroke, but the walk runs on and fills the cache.
+struct Shared {
+    scan: Scan,
+    cache: Mutex<Option<Arc<SearchIndex>>>,
+    /// Held for a whole walk, so overlapping searches share one.
+    walking: Mutex<()>,
+    /// Bumped by `reset`, so a walk that started before it is not cached.
+    epoch: AtomicU64,
+}
+
+/// What to scan.
+struct Scan {
     root: PathBuf,
     extensions: Vec<String>,
     recursive: bool,
@@ -58,7 +80,7 @@ impl FilesSource {
             });
         }
 
-        Ok(Self {
+        let scan = Scan {
             root: expand_tilde(&options.path, &env.home),
             extensions: options
                 .extensions
@@ -73,16 +95,75 @@ impl FilesSource {
                 .collect(),
             recursive: options.recursive,
             hidden: options.hidden,
+        };
+        Ok(Self {
+            shared: Arc::new(Shared {
+                scan,
+                cache: Mutex::new(None),
+                walking: Mutex::new(()),
+                epoch: AtomicU64::new(0),
+            }),
         })
     }
 
-    async fn scan(&self) -> Result<Vec<MenuItem>, SourceError> {
+    /// Returns the scanned items, walking the tree only on the first call
+    /// after creation or [`MenuSource::reset`]. A search per keystroke then
+    /// filters the same list.
+    async fn items(&self) -> Result<Arc<SearchIndex>, SourceError> {
+        if let Some(items) = lock(&self.shared.cache).clone() {
+            return Ok(items);
+        }
+        let shared = Arc::clone(&self.shared);
+        tokio::task::spawn_blocking(move || shared.load())
+            .await
+            .map_err(|error| SourceError::Io {
+                path: self.shared.scan.root.display().to_string(),
+                message: error.to_string(),
+            })?
+    }
+}
+
+impl Shared {
+    fn load(&self) -> Result<Arc<SearchIndex>, SourceError> {
+        let _walking = lock(&self.walking);
+        if let Some(items) = lock(&self.cache).clone() {
+            return Ok(items);
+        }
+        let epoch = self.epoch.load(Ordering::Acquire);
+        let items = Arc::new(SearchIndex::new(self.scan.run()?));
+        let mut cache = lock(&self.cache);
+        if self.epoch.load(Ordering::Acquire) == epoch {
+            *cache = Some(Arc::clone(&items));
+        }
+        Ok(items)
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Scan {
+    /// Walks the tree on a blocking thread. Symlinks are followed, a
+    /// directory reached twice is walked once, and the walk stops at
+    /// [`MAX_DEPTH`] levels and [`MAX_ITEMS`] items. An unreadable entry or
+    /// subdirectory is skipped; only an unreadable root is an error.
+    fn run(&self) -> Result<Vec<MenuItem>, SourceError> {
+        use std::os::unix::fs::MetadataExt;
+
+        let root_metadata = std::fs::metadata(&self.root).map_err(|error| SourceError::Io {
+            path: self.root.display().to_string(),
+            message: error.to_string(),
+        })?;
+        let mut visited = std::collections::HashSet::new();
+        visited.insert((root_metadata.dev(), root_metadata.ino()));
+
         let mut items = Vec::new();
-        let mut stack = vec![self.root.clone()];
+        let mut stack = vec![(self.root.clone(), 0usize)];
         let mut first = true;
 
-        while let Some(directory) = stack.pop() {
-            let mut entries = match tokio::fs::read_dir(&directory).await {
+        'walk: while let Some((directory, depth)) = stack.pop() {
+            let entries = match std::fs::read_dir(&directory) {
                 Ok(entries) => entries,
                 Err(error) if first => {
                     return Err(SourceError::Io {
@@ -94,16 +175,10 @@ impl FilesSource {
             };
             first = false;
 
-            loop {
-                let entry = match entries.next_entry().await {
-                    Ok(Some(entry)) => entry,
-                    Ok(None) => break,
-                    Err(error) => {
-                        return Err(SourceError::Io {
-                            path: directory.display().to_string(),
-                            message: error.to_string(),
-                        });
-                    }
+            for entry in entries {
+                let Ok(entry) = entry else {
+                    // One bad entry does not hide the rest of the directory.
+                    continue;
                 };
 
                 let file_name = entry.file_name().to_string_lossy().to_string();
@@ -112,18 +187,23 @@ impl FilesSource {
                 }
 
                 let path = entry.path();
-                let file_type = match entry.file_type().await {
-                    Ok(file_type) => file_type,
-                    Err(_) => continue,
+                // `metadata` follows symlinks, so a linked wallpaper or
+                // folder counts as what it points at. A dangling link fails
+                // and is skipped.
+                let Ok(metadata) = std::fs::metadata(&path) else {
+                    continue;
                 };
 
-                if file_type.is_dir() {
-                    if self.recursive {
-                        stack.push(path);
+                if metadata.is_dir() {
+                    if self.recursive
+                        && depth < MAX_DEPTH
+                        && visited.insert((metadata.dev(), metadata.ino()))
+                    {
+                        stack.push((path, depth + 1));
                     }
                     continue;
                 }
-                if !file_type.is_file() {
+                if !metadata.is_file() {
                     continue;
                 }
 
@@ -136,20 +216,21 @@ impl FilesSource {
                     continue;
                 }
 
-                let Some(item) = self.item_for(&path, &extension, entry.metadata().await.ok())
-                else {
-                    continue;
-                };
-                items.push(item);
+                if let Some(item) = self.item_for(&path, &extension, Some(metadata)) {
+                    items.push(item);
+                    if items.len() >= MAX_ITEMS {
+                        tracing::warn!(
+                            path = %self.root.display(),
+                            limit = MAX_ITEMS,
+                            "the files source stopped at its item limit"
+                        );
+                        break 'walk;
+                    }
+                }
             }
         }
 
-        items.sort_by(|left, right| {
-            left.name
-                .to_lowercase()
-                .cmp(&right.name.to_lowercase())
-                .then_with(|| left.id.cmp(&right.id))
-        });
+        items.sort_by_cached_key(|item| (item.name.to_lowercase(), item.id.clone()));
         Ok(items)
     }
 
@@ -212,8 +293,13 @@ impl FilesSource {
 #[async_trait]
 impl MenuSource for FilesSource {
     async fn query(&self, query: &str) -> Result<Vec<MenuItem>, SourceError> {
-        let items = self.scan().await?;
-        Ok(filter_and_sort(&items, query))
+        Ok(self.items().await?.search(query, usize::MAX))
+    }
+
+    fn reset(&self) {
+        let mut cache = lock(&self.shared.cache);
+        self.shared.epoch.fetch_add(1, Ordering::AcqRel);
+        *cache = None;
     }
 }
 
@@ -314,6 +400,64 @@ mod tests {
             source.query("").await.unwrap_err(),
             SourceError::Io { .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn symlinked_files_and_folders_are_followed_once() {
+        let directory = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::fs::write(elsewhere.path().join("linked.png"), b"x").unwrap();
+        std::os::unix::fs::symlink(
+            elsewhere.path().join("linked.png"),
+            directory.path().join("wall.png"),
+        )
+        .unwrap();
+        let nested = directory.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        std::fs::write(nested.join("deep.png"), b"x").unwrap();
+        // A loop back to the root must not be walked again.
+        std::os::unix::fs::symlink(directory.path(), nested.join("loop")).unwrap();
+        std::os::unix::fs::symlink(
+            directory.path().join("gone.png"),
+            directory.path().join("dangling.png"),
+        )
+        .unwrap();
+
+        let source = FilesSource::from_options(
+            Some(&options(&format!(
+                "path = {:?}\nrecursive = true",
+                directory.path()
+            ))),
+            env(directory.path()),
+        )
+        .unwrap();
+        let mut names: Vec<String> = source
+            .query("")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|item| item.name)
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["deep", "wall"]);
+    }
+
+    #[tokio::test]
+    async fn the_scan_is_kept_until_a_reset() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("a.png"), b"x").unwrap();
+        let source = FilesSource::from_options(
+            Some(&options(&format!("path = {:?}", directory.path()))),
+            env(directory.path()),
+        )
+        .unwrap();
+        assert_eq!(source.query("").await.unwrap().len(), 1);
+
+        std::fs::write(directory.path().join("b.png"), b"x").unwrap();
+        assert_eq!(source.query("").await.unwrap().len(), 1);
+
+        source.reset();
+        assert_eq!(source.query("").await.unwrap().len(), 2);
     }
 
     #[test]

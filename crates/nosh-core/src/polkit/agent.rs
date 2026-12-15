@@ -9,9 +9,10 @@ use std::collections::HashMap;
 
 use async_channel::{Receiver, Sender};
 use async_trait::async_trait;
-use tokio::sync::OnceCell;
+use tokio::sync::{oneshot, OnceCell};
 use zbus::fdo::DBusProxy;
 use zbus::message::Header;
+use zbus::names::{UniqueName, WellKnownName};
 use zbus::{interface, OwnedVariant, Proxy, Variant};
 
 use crate::auth::model::Secret;
@@ -182,6 +183,19 @@ struct AuthenticationAgentInterface {
     requests: Sender<AgentRequest>,
 }
 
+/// The errors the agent returns to polkitd.
+#[derive(Debug, zbus::DBusError)]
+#[zbus(prefix = "org.freedesktop.PolicyKit1.Error")]
+enum AgentError {
+    #[zbus(error)]
+    ZBus(zbus::Error),
+    /// The request was refused before a prompt was shown.
+    Failed(String),
+    /// The user dismissed the prompt. polkitd records the request as
+    /// dismissed rather than as a failed attempt.
+    Cancelled(String),
+}
+
 #[interface(name = "org.freedesktop.PolicyKit1.AuthenticationAgent")]
 impl AuthenticationAgentInterface {
     // The arguments are the D-Bus method signature and cannot be grouped.
@@ -195,13 +209,18 @@ impl AuthenticationAgentInterface {
         cookie: String,
         identities: Vec<(String, HashMap<String, OwnedVariant>)>,
         #[zbus(header)] header: Header<'_>,
-    ) {
+    ) -> Result<(), AgentError> {
         // Only polkitd may ask for a password. Without this check any process
         // on the system bus could pop the card and feed a cookie of its choice
-        // to the privileged helper.
-        if !sender_is_root(&self.connection, &header).await {
-            tracing::warn!("ignoring a polkit authentication request from a non-root sender");
-            return;
+        // to the privileged helper. polkitd does not run as root, so the
+        // caller is compared with the owner of the polkit bus name.
+        if !sender_is_polkit(&self.connection, &header).await {
+            tracing::warn!(
+                "ignoring a polkit authentication request from a sender other than polkitd"
+            );
+            return Err(AgentError::Failed(
+                "Only polkitd may begin an authentication".to_string(),
+            ));
         }
 
         let identities: Vec<Identity> = identities
@@ -213,18 +232,7 @@ impl AuthenticationAgentInterface {
                 kind,
             })
             .collect();
-        let Some(username) = identity_username(&identities) else {
-            tracing::warn!("the polkit request named no resolvable user");
-            let _ = self
-                .requests
-                .send(AgentRequest::End {
-                    cookie,
-                    success: false,
-                    message: Some("The requested user is not known".to_string()),
-                })
-                .await;
-            return;
-        };
+        let username = identity_username(&identities);
 
         let mut details: Vec<(String, String)> = details.into_iter().collect();
         details.sort();
@@ -235,39 +243,39 @@ impl AuthenticationAgentInterface {
             message,
             icon_name,
             details,
+            username: username.clone().unwrap_or_default(),
         };
 
-        let mut helper = match HelperSession::start(&username, &cookie).await {
-            Ok(helper) => helper,
-            Err(error) => {
-                tracing::warn!(%error, "the polkit helper could not be started");
-                let _ = self
-                    .requests
-                    .send(AgentRequest::End {
-                        cookie,
-                        success: false,
-                        message: Some("The authentication helper is not available".to_string()),
-                    })
-                    .await;
-                return;
-            }
-        };
-
+        // Register the request before anything else, so a cancel that arrives
+        // while the helper starts finds it.
         let (responses, passwords) = async_channel::bounded(1);
+        let (start, started) = oneshot::channel();
         if self
             .requests
             .send(AgentRequest::Begin {
                 prompt,
                 identities,
                 responses,
+                start,
             })
             .await
             .is_err()
         {
-            return;
+            return Err(AgentError::Cancelled(
+                "The authentication agent is stopping".to_string(),
+            ));
         }
 
-        let (success, message) = drive(&mut helper, &passwords).await;
+        let outcome = authenticate(&self.requests, &cookie, username, &passwords, started).await;
+        let (success, message) = match outcome {
+            Outcome::Cancelled => {
+                return Err(AgentError::Cancelled(
+                    "The authentication was dismissed".to_string(),
+                ));
+            }
+            Outcome::Success => (true, None),
+            Outcome::Failed(message) => (false, Some(message)),
+        };
         let _ = self
             .requests
             .send(AgentRequest::End {
@@ -276,54 +284,160 @@ impl AuthenticationAgentInterface {
                 message,
             })
             .await;
+        // polkitd reads the result from the helper, so a failed attempt is
+        // not an error of the call.
+        Ok(())
     }
 
-    async fn cancel_authentication(&self, cookie: String) {
+    async fn cancel_authentication(
+        &self,
+        cookie: String,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<(), AgentError> {
+        if !sender_is_polkit(&self.connection, &header).await {
+            tracing::warn!("ignoring a polkit cancel from a sender other than polkitd");
+            return Err(AgentError::Failed(
+                "Only polkitd may cancel an authentication".to_string(),
+            ));
+        }
         let _ = self.requests.send(AgentRequest::Cancel { cookie }).await;
+        Ok(())
     }
 }
 
-/// Feeds the helper until it reports a result or the UI stops answering.
-async fn drive(helper: &mut HelperSession, passwords: &Receiver<Secret>) -> (bool, Option<String>) {
+/// How one helper session ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Outcome {
+    Success,
+    Failed(String),
+    /// polkitd or the user cancelled. The helper is dropped and killed.
+    Cancelled,
+}
+
+const HELPER_STOPPED: &str = "The authentication helper stopped";
+
+/// Waits until the card shows the request, then runs one helper session.
+async fn authenticate(
+    requests: &Sender<AgentRequest>,
+    cookie: &str,
+    username: Option<String>,
+    passwords: &Receiver<Secret>,
+    started: oneshot::Receiver<()>,
+) -> Outcome {
+    // The service drops the start sender when the request is cancelled while
+    // it waits in the queue.
+    if started.await.is_err() {
+        return Outcome::Cancelled;
+    }
+    let Some(username) = username else {
+        tracing::warn!("the polkit request named no resolvable user");
+        return Outcome::Failed("The requested user is not known".to_string());
+    };
+    let mut helper = match HelperSession::start(&username, cookie).await {
+        Ok(helper) => helper,
+        Err(error) => {
+            tracing::warn!(%error, "the polkit helper could not be started");
+            return Outcome::Failed("The authentication helper is not available".to_string());
+        }
+    };
+    // The helper is dropped on return, which kills a spawned helper and closes
+    // the socket of a socket-activated one.
+    drive(&mut helper, cookie, requests, passwords).await
+}
+
+/// Feeds the helper until it reports a result or the request is cancelled.
+///
+/// Every read from the helper races the password channel, whose closing means
+/// the request was cancelled. A PAM module such as pam_fprintd can succeed
+/// without any answer from the agent, so a cancel must end the session at any
+/// point, not only while a password is awaited.
+async fn drive(
+    helper: &mut HelperSession,
+    cookie: &str,
+    requests: &Sender<AgentRequest>,
+    passwords: &Receiver<Secret>,
+) -> Outcome {
+    // The card takes input as soon as it opens, which can be before PAM asks.
+    // Such a password waits for the first secret prompt.
+    let mut early: Option<Secret> = None;
     loop {
-        let message = match helper.next().await {
-            Some(message) => message,
-            None => return (false, Some("The authentication helper stopped".to_string())),
+        let message = tokio::select! {
+            biased;
+            answer = passwords.recv() => {
+                match answer {
+                    Ok(password) => {
+                        early = Some(password);
+                        continue;
+                    }
+                    Err(_) => return Outcome::Cancelled,
+                }
+            }
+            message = helper.next() => message,
         };
+        let Some(message) = message else {
+            return Outcome::Failed(HELPER_STOPPED.to_string());
+        };
+        let error = matches!(message, HelperMessage::Error(_));
         match message {
-            HelperMessage::Prompt { .. } => {
-                // Wait for the password, but notice a helper that dies before
-                // the user answers. PAM blocks for the answer, so a message
-                // here means the session is already over.
-                let password = tokio::select! {
-                    answer = passwords.recv() => match answer {
-                        Ok(password) => password,
-                        // The service closed the channel because the user cancelled.
-                        Err(_) => return (false, None),
-                    },
-                    message = helper.next() => {
-                        return match message {
-                            Some(HelperMessage::Success) => (true, None),
-                            Some(HelperMessage::Failure) => {
-                                (false, Some("Authentication failed".to_string()))
-                            }
-                            _ => (false, Some("The authentication helper stopped".to_string())),
+            HelperMessage::Prompt { text, echo } => {
+                // A visible prompt asks for something other than a password.
+                let waiting = if echo { None } else { early.take() };
+                early = None;
+                let password = match waiting {
+                    Some(password) => password,
+                    None => {
+                        let question = AgentRequest::Question {
+                            cookie: cookie.to_string(),
+                            text,
+                            echo,
                         };
+                        if requests.send(question).await.is_err() {
+                            return Outcome::Cancelled;
+                        }
+                        // PAM blocks for the answer, so a message from the
+                        // helper here means the session is already over.
+                        tokio::select! {
+                            biased;
+                            answer = passwords.recv() => match answer {
+                                Ok(password) => password,
+                                Err(_) => return Outcome::Cancelled,
+                            },
+                            message = helper.next() => return finished(message),
+                        }
                     }
                 };
                 if helper.respond(password.as_bytes()).await.is_err() {
-                    return (false, Some("The authentication helper stopped".to_string()));
+                    return Outcome::Failed(HELPER_STOPPED.to_string());
                 }
             }
-            HelperMessage::Info(_) | HelperMessage::Error(_) => {}
-            HelperMessage::Success => return (true, None),
-            HelperMessage::Failure => return (false, Some("Authentication failed".to_string())),
+            HelperMessage::Info(text) | HelperMessage::Error(text) => {
+                let request = AgentRequest::Message {
+                    cookie: cookie.to_string(),
+                    text,
+                    error,
+                };
+                if requests.send(request).await.is_err() {
+                    return Outcome::Cancelled;
+                }
+            }
+            HelperMessage::Success => return Outcome::Success,
+            HelperMessage::Failure => return Outcome::Failed("Authentication failed".to_string()),
         }
     }
 }
 
-/// Whether the caller of a D-Bus method is the root user.
-async fn sender_is_root(connection: &zbus::Connection, header: &Header<'_>) -> bool {
+/// The outcome of a helper that spoke while it should have been waiting.
+fn finished(message: Option<HelperMessage>) -> Outcome {
+    match message {
+        Some(HelperMessage::Success) => Outcome::Success,
+        Some(HelperMessage::Failure) => Outcome::Failed("Authentication failed".to_string()),
+        _ => Outcome::Failed(HELPER_STOPPED.to_string()),
+    }
+}
+
+/// Whether the caller of a D-Bus method is polkitd, the current owner of the
+/// `org.freedesktop.PolicyKit1` bus name.
+async fn sender_is_polkit(connection: &zbus::Connection, header: &Header<'_>) -> bool {
     let Some(sender) = header.sender() else {
         return false;
     };
@@ -334,13 +448,20 @@ async fn sender_is_root(connection: &zbus::Connection, header: &Header<'_>) -> b
             return false;
         }
     };
-    match bus.get_connection_unix_user(sender.clone().into()).await {
-        Ok(uid) => uid == 0,
+    let name = WellKnownName::from_static_str_unchecked(POLKIT_SERVICE);
+    match bus.get_name_owner(name.into()).await {
+        Ok(owner) => is_owner(sender, &owner),
         Err(error) => {
-            tracing::warn!(%error, "the uid of the polkit caller could not be read");
+            tracing::warn!(%error, "the owner of the polkit bus name could not be read");
             false
         }
     }
+}
+
+/// Unique names are never reused on a bus, so a match means the caller is the
+/// process that owns the name right now.
+fn is_owner(sender: &UniqueName<'_>, owner: &UniqueName<'_>) -> bool {
+    sender == owner
 }
 
 /// The name PAM authenticates for an identity list.
@@ -382,6 +503,194 @@ fn dbus_error(error: zbus::Error) -> BackendError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, ReadHalf, WriteHalf};
+
+    /// The helper's end of a fake helper session.
+    struct FakeHelper {
+        lines: BufReader<ReadHalf<DuplexStream>>,
+        writer: WriteHalf<DuplexStream>,
+    }
+
+    impl FakeHelper {
+        async fn say(&mut self, line: &str) {
+            self.writer.write_all(line.as_bytes()).await.unwrap();
+            self.writer.write_all(b"\n").await.unwrap();
+            self.writer.flush().await.unwrap();
+        }
+
+        async fn hear(&mut self) -> String {
+            let mut line = String::new();
+            self.lines.read_line(&mut line).await.unwrap();
+            line.trim_end_matches('\n').to_string()
+        }
+    }
+
+    struct Harness {
+        helper: FakeHelper,
+        answers: Sender<Secret>,
+        requests: Receiver<AgentRequest>,
+        outcome: tokio::task::JoinHandle<Outcome>,
+    }
+
+    fn harness() -> Harness {
+        let (agent_side, helper_side) = tokio::io::duplex(4096);
+        let (reader, writer) = tokio::io::split(agent_side);
+        let mut session = HelperSession::from_streams(reader, writer);
+        let (helper_reader, helper_writer) = tokio::io::split(helper_side);
+        let (answers, passwords) = async_channel::bounded(1);
+        let (requests_tx, requests) = async_channel::unbounded();
+        let outcome =
+            tokio::spawn(
+                async move { drive(&mut session, "cookie", &requests_tx, &passwords).await },
+            );
+        Harness {
+            helper: FakeHelper {
+                lines: BufReader::new(helper_reader),
+                writer: helper_writer,
+            },
+            answers,
+            requests,
+            outcome,
+        }
+    }
+
+    async fn expect_question(requests: &Receiver<AgentRequest>) -> (String, bool) {
+        match requests.recv().await.unwrap() {
+            AgentRequest::Question { cookie, text, echo } => {
+                assert_eq!(cookie, "cookie");
+                (text, echo)
+            }
+            other => panic!("expected a question, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_password_prompt_is_answered_and_succeeds() {
+        let mut h = harness();
+        h.helper.say("PAM_PROMPT_ECHO_OFF Password: ").await;
+        assert_eq!(
+            expect_question(&h.requests).await,
+            ("Password: ".to_string(), false)
+        );
+        h.answers.send(Secret::new("hunter2")).await.unwrap();
+        assert_eq!(h.helper.hear().await, "hunter2");
+        h.helper.say("SUCCESS").await;
+        assert_eq!(h.outcome.await.unwrap(), Outcome::Success);
+    }
+
+    #[tokio::test]
+    async fn a_second_prompt_is_forwarded_with_its_text_and_echo() {
+        let mut h = harness();
+        h.helper.say("PAM_PROMPT_ECHO_OFF Password: ").await;
+        let _ = expect_question(&h.requests).await;
+        h.answers.send(Secret::new("hunter2")).await.unwrap();
+        assert_eq!(h.helper.hear().await, "hunter2");
+
+        h.helper.say("PAM_ERROR_MSG Code required").await;
+        h.helper.say("PAM_PROMPT_ECHO_ON Verification code: ").await;
+        match h.requests.recv().await.unwrap() {
+            AgentRequest::Message { text, error, .. } => {
+                assert_eq!(text, "Code required");
+                assert!(error);
+            }
+            other => panic!("expected a message, got {other:?}"),
+        }
+        assert_eq!(
+            expect_question(&h.requests).await,
+            ("Verification code: ".to_string(), true)
+        );
+        h.answers.send(Secret::new("123456")).await.unwrap();
+        assert_eq!(h.helper.hear().await, "123456");
+        h.helper.say("SUCCESS").await;
+        assert_eq!(h.outcome.await.unwrap(), Outcome::Success);
+    }
+
+    #[tokio::test]
+    async fn a_password_typed_before_the_prompt_answers_it() {
+        let mut h = harness();
+        h.answers.send(Secret::new("early")).await.unwrap();
+        // Let drive take the early answer before PAM asks.
+        while !h.answers.is_empty() {
+            tokio::task::yield_now().await;
+        }
+        h.helper.say("PAM_PROMPT_ECHO_OFF Password: ").await;
+        assert_eq!(h.helper.hear().await, "early");
+        h.helper.say("SUCCESS").await;
+        assert_eq!(h.outcome.await.unwrap(), Outcome::Success);
+        // No question was needed.
+        assert!(h.requests.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_cancel_while_a_fingerprint_is_awaited_ends_the_session() {
+        let mut h = harness();
+        h.helper
+            .say("PAM_TEXT_INFO Place your finger on the reader")
+            .await;
+        match h.requests.recv().await.unwrap() {
+            AgentRequest::Message { text, error, .. } => {
+                assert_eq!(text, "Place your finger on the reader");
+                assert!(!error);
+            }
+            other => panic!("expected a message, got {other:?}"),
+        }
+        // The user cancels, and the finger lands at the same moment.
+        h.answers.close();
+        h.helper.say("SUCCESS").await;
+        assert_eq!(h.outcome.await.unwrap(), Outcome::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn a_cancel_after_the_password_was_sent_ends_the_session() {
+        let mut h = harness();
+        h.helper.say("PAM_PROMPT_ECHO_OFF Password: ").await;
+        let _ = expect_question(&h.requests).await;
+        h.answers.send(Secret::new("hunter2")).await.unwrap();
+        assert_eq!(h.helper.hear().await, "hunter2");
+        h.answers.close();
+        assert_eq!(h.outcome.await.unwrap(), Outcome::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn a_cancel_while_a_password_is_awaited_ends_the_session() {
+        let mut h = harness();
+        h.helper.say("PAM_PROMPT_ECHO_OFF Password: ").await;
+        let _ = expect_question(&h.requests).await;
+        h.answers.close();
+        assert_eq!(h.outcome.await.unwrap(), Outcome::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn a_rejected_password_fails() {
+        let mut h = harness();
+        h.helper.say("PAM_PROMPT_ECHO_OFF Password: ").await;
+        let _ = expect_question(&h.requests).await;
+        h.answers.send(Secret::new("wrong")).await.unwrap();
+        assert_eq!(h.helper.hear().await, "wrong");
+        h.helper.say("FAILURE").await;
+        assert_eq!(
+            h.outcome.await.unwrap(),
+            Outcome::Failed("Authentication failed".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_helper_that_closes_the_stream_fails() {
+        let h = harness();
+        drop(h.helper);
+        assert_eq!(
+            h.outcome.await.unwrap(),
+            Outcome::Failed(HELPER_STOPPED.to_string())
+        );
+    }
+
+    #[test]
+    fn only_the_owner_of_the_polkit_name_is_polkitd() {
+        let polkitd = UniqueName::try_from(":1.7").unwrap();
+        let other = UniqueName::try_from(":1.42").unwrap();
+        assert!(is_owner(&polkitd, &polkitd));
+        assert!(!is_owner(&other, &polkitd));
+    }
 
     #[test]
     fn the_process_start_time_is_read_for_the_subject_fallback() {

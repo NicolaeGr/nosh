@@ -39,6 +39,7 @@ use crate::power::service::{PowerService, PowerServiceConfig};
 use crate::power_profiles::service::{PowerProfilesService, PowerProfilesServiceConfig};
 use crate::power_profiles::PowerProfileCommand;
 use crate::session_lock::service::SessionLockService;
+use crate::session_lock::SessionLockCommand;
 use crate::stats::service::{SystemStatsService, SystemStatsServiceConfig};
 use crate::tray::service::{TrayService, TrayServiceConfig};
 use crate::tray::TrayCommand;
@@ -135,6 +136,7 @@ impl Core {
         let (auth_commands, auth_receiver) = queue();
         let (polkit_commands, polkit_receiver) = queue();
         let (power_commands, power_receiver) = queue();
+        let (session_lock_commands, session_lock_receiver) = queue();
 
         let commands = ServiceSenders {
             workspaces: workspace_commands,
@@ -152,6 +154,7 @@ impl Core {
             polkit: polkit_commands,
             power: power_commands,
             panel_feed: panel_feed_commands,
+            session_lock: session_lock_commands,
             passive: [battery_commands, stats_commands],
         };
 
@@ -251,7 +254,8 @@ impl Core {
                         ),
                         spawn_service(
                             "session_lock",
-                            SessionLockService::from_env().run(events.clone()),
+                            SessionLockService::from_env()
+                                .run(session_lock_receiver, events.clone()),
                         ),
                     ];
                     // The services own a clone. Dropping the original closes the
@@ -343,6 +347,7 @@ struct ServiceSenders {
     polkit: Sender<PolkitCommand>,
     power: Sender<PowerAction>,
     panel_feed: Sender<PanelFeedCommand>,
+    session_lock: Sender<SessionLockCommand>,
     passive: [Sender<Infallible>; 2],
 }
 
@@ -387,6 +392,7 @@ impl ServiceSenders {
             Command::Polkit(command) => enqueue(&self.polkit, "polkit", command),
             Command::Power(action) => enqueue(&self.power, "power", action),
             Command::PanelFeed(command) => enqueue(&self.panel_feed, "panel_feed", command),
+            Command::SessionLock(command) => enqueue(&self.session_lock, "session_lock", command),
         }
     }
 
@@ -407,6 +413,7 @@ impl ServiceSenders {
         self.polkit.close();
         self.power.close();
         self.panel_feed.close();
+        self.session_lock.close();
         for sender in &self.passive {
             sender.close();
         }
@@ -454,6 +461,7 @@ mod tests {
             polkit: channel!(),
             power,
             panel_feed: channel!(),
+            session_lock: channel!(),
             passive: [channel!(), channel!()],
         };
         (senders, workspace_rx, audio_rx, power_rx, keep)

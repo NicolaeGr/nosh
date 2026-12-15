@@ -51,9 +51,9 @@ impl PowerAction {
         }
     }
 
-    /// Whether the action ends the session or loses work without a restart.
+    /// Whether the action ends the session, which loses unsaved work.
     pub fn is_destructive(self) -> bool {
-        matches!(self, Self::Shutdown | Self::Reboot)
+        matches!(self, Self::Shutdown | Self::Reboot | Self::Logout)
     }
 
     pub fn as_str(self) -> &'static str {
@@ -77,8 +77,8 @@ impl PowerAction {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PowerModel {
     pub supported: Vec<PowerAction>,
-    /// Actions logind answers with `challenge`, so the shell must ask for a
-    /// password before sending them.
+    /// Actions logind answers with `challenge`: polkit asks for a password
+    /// when the action is sent.
     pub requires_auth: Vec<PowerAction>,
 }
 
@@ -101,7 +101,7 @@ impl PowerModel {
 pub enum PowerEvent {
     /// Which actions logind accepts on this machine.
     Snapshot(PowerModel),
-    /// An authenticated action was sent to logind.
+    /// An action was sent to logind.
     ActionStarted(PowerAction),
     /// logind accepted the action. The session may end before the UI sees it.
     ActionCompleted(PowerAction),
@@ -142,6 +142,7 @@ mod tests {
     fn destructive_actions_are_marked() {
         assert!(PowerAction::Shutdown.is_destructive());
         assert!(PowerAction::Reboot.is_destructive());
+        assert!(PowerAction::Logout.is_destructive());
         assert!(!PowerAction::Suspend.is_destructive());
     }
 }

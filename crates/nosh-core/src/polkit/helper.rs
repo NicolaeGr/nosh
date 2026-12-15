@@ -52,18 +52,36 @@ impl HelperSession {
     /// Starts a session for one polkit cookie.
     pub async fn start(username: &str, cookie: &str) -> Result<Self, BackendError> {
         let (reader, writer, child, over_socket) = connect(username).await?;
-        let mut session = Self {
-            reader: BufReader::new(reader),
-            writer,
-            _child: child,
-            line: String::new(),
-        };
+        let mut session = Self::from_parts(reader, writer, child);
 
         if over_socket {
             session.write_line(username).await?;
         }
         session.write_line(cookie).await?;
         Ok(session)
+    }
+
+    fn from_parts(
+        reader: Box<dyn AsyncRead + Unpin + Send>,
+        writer: Box<dyn AsyncWrite + Unpin + Send>,
+        child: Option<Child>,
+    ) -> Self {
+        Self {
+            reader: BufReader::new(reader),
+            writer,
+            _child: child,
+            line: String::new(),
+        }
+    }
+
+    /// A session over streams that are already connected, without the
+    /// handshake. Tests drive the agent through it with a fake helper.
+    #[cfg(test)]
+    pub(crate) fn from_streams(
+        reader: impl AsyncRead + Unpin + Send + 'static,
+        writer: impl AsyncWrite + Unpin + Send + 'static,
+    ) -> Self {
+        Self::from_parts(Box::new(reader), Box::new(writer), None)
     }
 
     /// Reads the next meaningful line from the helper.
@@ -183,20 +201,27 @@ fn parse_line(line: &str) -> Option<HelperMessage> {
 }
 
 /// Reverses the C escaping the helper applies to PAM messages.
+///
+/// Octal escapes stand for single bytes, so a multi-byte UTF-8 character
+/// arrives as several escapes. The bytes are collected first and decoded once.
 fn unescape(value: &str) -> String {
-    let mut output = String::with_capacity(value.len());
+    let mut output: Vec<u8> = Vec::with_capacity(value.len());
     let mut chars = value.chars();
+    let push = |output: &mut Vec<u8>, character: char| {
+        let mut buffer = [0u8; 4];
+        output.extend_from_slice(character.encode_utf8(&mut buffer).as_bytes());
+    };
     while let Some(character) = chars.next() {
         if character != '\\' {
-            output.push(character);
+            push(&mut output, character);
             continue;
         }
         match chars.next() {
-            Some('n') => output.push('\n'),
-            Some('r') => output.push('\r'),
-            Some('t') => output.push('\t'),
-            Some('"') => output.push('"'),
-            Some('\\') => output.push('\\'),
+            Some('n') => output.push(b'\n'),
+            Some('r') => output.push(b'\r'),
+            Some('t') => output.push(b'\t'),
+            Some('"') => output.push(b'"'),
+            Some('\\') => output.push(b'\\'),
             Some(digit @ '0'..='7') => {
                 let mut octal = String::from(digit);
                 for _ in 0..2 {
@@ -209,14 +234,14 @@ fn unescape(value: &str) -> String {
                     }
                 }
                 if let Ok(byte) = u8::from_str_radix(&octal, 8) {
-                    output.push(byte as char);
+                    output.push(byte);
                 }
             }
-            Some(other) => output.push(other),
-            None => output.push('\\'),
+            Some(other) => push(&mut output, other),
+            None => output.push(b'\\'),
         }
     }
-    output
+    String::from_utf8_lossy(&output).into_owned()
 }
 
 /// The name the helper passes to PAM, resolved the way polkit does it.
@@ -295,6 +320,16 @@ mod tests {
     fn c_escapes_are_reversed() {
         assert_eq!(unescape("a\\nb\\tc\\\\d"), "a\nb\tc\\d");
         assert_eq!(unescape("\\120assword"), "Password");
+    }
+
+    #[test]
+    fn octal_escapes_are_decoded_as_utf8() {
+        // "Contraseña" with the ñ (U+00F1) escaped byte by byte.
+        assert_eq!(unescape("Contrase\\303\\261a"), "Contraseña");
+        // Unescaped multi-byte text passes through.
+        assert_eq!(unescape("Mot de passe é"), "Mot de passe é");
+        // A broken sequence is replaced rather than dropped.
+        assert_eq!(unescape("a\\377b"), "a\u{FFFD}b");
     }
 
     #[test]

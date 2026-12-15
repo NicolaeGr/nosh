@@ -1,9 +1,10 @@
 //! The power menu overlay.
 //!
-//! The flow is one action, one confirmation, then the logind command. logind
-//! decides whether the action also needs a PAM check: a `challenge` answer
-//! shows the password field, a `yes` answer sends the action after the
-//! confirmation.
+//! The flow is one action, one confirmation, then the logind command. The
+//! menu hides as soon as the command is sent. When logind answers `challenge`
+//! for the action, polkit asks for the password through the shell's polkit
+//! prompt, which needs the keyboard the menu would otherwise hold. A failure
+//! of the action the menu sent brings the menu back with the message.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -15,22 +16,36 @@ use gtk4 as gtk;
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use nosh_core::{Command, Core, PowerAction, PowerModel};
 
-use crate::auth_request::{next_request_id, secret_from_text};
-use nosh_core::AuthCommand;
-
 const ACTIONS_PAGE: &str = "actions";
 const CONFIRM_PAGE: &str = "confirm";
+
+/// What the menu knows about the logind actions.
+enum Availability {
+    /// logind has not answered yet. Every action stays clickable and logind
+    /// decides when it is sent.
+    Unknown,
+    Known(PowerModel),
+    /// logind or the system bus is missing. Only Log out is still tried.
+    Unavailable,
+}
+
+impl Availability {
+    fn allows(&self, action: PowerAction) -> bool {
+        match self {
+            Self::Unknown => true,
+            Self::Known(model) => model.supports(action),
+            Self::Unavailable => action == PowerAction::Logout,
+        }
+    }
+
+    fn requires_auth(&self, action: PowerAction) -> bool {
+        matches!(self, Self::Known(model) if model.requires_auth(action))
+    }
+}
 
 pub struct PowerMenuWindow {
     window: gtk::ApplicationWindow,
     inner: Rc<Inner>,
-}
-
-/// The action waiting for confirmation.
-#[derive(Clone, Copy)]
-struct Pending {
-    action: PowerAction,
-    requires_auth: bool,
 }
 
 struct Inner {
@@ -38,18 +53,21 @@ struct Inner {
     window: gtk::ApplicationWindow,
     background: gtk::Box,
     stack: gtk::Stack,
+    lock: gtk::Button,
     actions: Vec<(PowerAction, gtk::Button)>,
+    status: gtk::Label,
     action_label: gtk::Label,
     hint: gtk::Label,
-    password_row: gtk::Box,
-    password: gtk::PasswordEntry,
     error: gtk::Label,
     confirm: gtk::Button,
-    pending: RefCell<Option<Pending>>,
-    request: Cell<u64>,
-    model: RefCell<PowerModel>,
+    cancel: gtk::Button,
+    /// The action on the confirmation page.
+    pending: Cell<Option<PowerAction>>,
+    /// The action sent to logind while the menu is hidden. Only its failure
+    /// brings the menu back; opening or closing the menu forgets it.
+    sent: Cell<Option<PowerAction>>,
+    availability: RefCell<Availability>,
     lock_handler: RefCell<Option<Rc<dyn Fn()>>>,
-    open: Cell<bool>,
 }
 
 impl PowerMenuWindow {
@@ -89,6 +107,12 @@ impl PowerMenuWindow {
         card.append(&subtitle);
 
         let (actions_page, actions, lock_button) = build_actions();
+        let status = gtk::Label::new(Some("Session actions are unavailable"));
+        status.add_css_class("PowerStatus");
+        status.set_xalign(0.0);
+        status.set_wrap(true);
+        status.set_visible(false);
+        actions_page.append(&status);
         let confirm = build_confirm();
         let stack = gtk::Stack::new();
         stack.set_transition_type(gtk::StackTransitionType::Crossfade);
@@ -120,23 +144,24 @@ impl PowerMenuWindow {
             window: window.clone(),
             background: background.clone(),
             stack,
+            lock: lock_button,
             actions,
+            status,
             action_label: confirm.action_label,
             hint: confirm.hint,
-            password_row: confirm.password_row,
-            password: confirm.password,
             error: confirm.error,
             confirm: confirm.confirm,
-            pending: RefCell::new(None),
-            request: Cell::new(0),
-            model: RefCell::new(PowerModel::default()),
+            cancel: confirm.cancel,
+            pending: Cell::new(None),
+            sent: Cell::new(None),
+            availability: RefCell::new(Availability::Unknown),
             lock_handler: RefCell::new(None),
-            open: Cell::new(false),
         });
 
         {
             let inner = Rc::clone(&inner);
-            lock_button.connect_clicked(move |_| {
+            let lock = inner.lock.clone();
+            lock.connect_clicked(move |_| {
                 let handler = inner.lock_handler.borrow().clone();
                 if let Some(handler) = handler {
                     handler();
@@ -157,14 +182,8 @@ impl PowerMenuWindow {
         }
         {
             let inner = Rc::clone(&inner);
-            confirm
-                .cancel
-                .connect_clicked(move |_| show_actions(&inner));
-        }
-        {
-            let inner = Rc::clone(&inner);
-            let password = inner.password.clone();
-            password.connect_activate(move |_| submit(&inner));
+            let cancel = inner.cancel.clone();
+            cancel.connect_clicked(move |_| show_actions(&inner));
         }
 
         let click = gtk::GestureClick::new();
@@ -218,19 +237,28 @@ impl PowerMenuWindow {
             self.window.set_monitor(Some(monitor));
         }
 
-        self.inner.open.set(true);
+        self.inner.sent.set(None);
         show_actions(&self.inner);
         self.window.present();
         focus_first(&self.inner);
     }
 
+    /// Hides the menu and forgets a sent action, so a late failure of it does
+    /// not bring the menu back, for example over the lock screen.
     pub fn close(&self) {
+        self.inner.sent.set(None);
         close(&self.inner);
     }
 
     /// Applies the actions that logind accepts on this machine.
     pub fn set_power(&self, model: &PowerModel) {
-        *self.inner.model.borrow_mut() = model.clone();
+        *self.inner.availability.borrow_mut() = Availability::Known(model.clone());
+        self.render_actions();
+    }
+
+    /// Disables the logind actions after logind turned out to be missing.
+    pub fn set_unavailable(&self) {
+        *self.inner.availability.borrow_mut() = Availability::Unavailable;
         self.render_actions();
     }
 
@@ -239,69 +267,37 @@ impl PowerMenuWindow {
         *self.inner.lock_handler.borrow_mut() = Some(handler);
     }
 
-    pub fn handle_auth(&self, result: &nosh_core::AuthResult) {
+    /// A logind failure of the action the menu sent reopens the menu on its
+    /// confirmation page, so the user can try again. A failure of any other
+    /// action is not shown on a page it does not belong to; the caller logs it.
+    pub fn show_failure(&self, action: PowerAction, message: &str) {
         let inner = &self.inner;
-        if !inner.open.get() || result.request_id != inner.request.get() {
+        if inner.sent.get() != Some(action) {
+            tracing::debug!(
+                action = action.as_str(),
+                "the power menu no longer shows this action, not showing its failure"
+            );
             return;
         }
-
-        inner.confirm.set_sensitive(true);
-        match &result.error {
-            Some(message) => {
-                inner.error.set_text(message);
-                inner.password.set_text("");
-                inner.password.grab_focus();
-            }
-            None => {
-                inner.error.set_text("");
-                if let Some(pending) = inner.pending.borrow().as_ref().copied() {
-                    send_action(inner, pending.action);
-                }
-            }
-        }
-    }
-
-    /// A logind failure keeps the dialog open so the user can try again.
-    pub fn show_failure(&self, message: &str) {
-        let inner = &self.inner;
-        if !inner.open.get() {
-            return;
-        }
-        let requires_auth = inner
-            .pending
-            .borrow()
-            .as_ref()
-            .is_some_and(|pending| pending.requires_auth);
+        inner.sent.set(None);
+        show_confirm(inner, action);
         inner.error.set_text(message);
-        inner.password_row.set_visible(requires_auth);
-        inner.stack.set_visible_child_name(CONFIRM_PAGE);
-        inner.confirm.set_sensitive(true);
-        inner.password.set_text("");
-        if requires_auth {
-            inner.password.grab_focus();
-        } else {
-            inner.confirm.grab_focus();
-        }
+        self.window.present();
+        inner.cancel.grab_focus();
     }
 
     fn render_actions(&self) {
-        let model = self.inner.model.borrow();
         let inner = &self.inner;
+        let availability = inner.availability.borrow();
 
         for (action, button) in &inner.actions {
-            let supported = model.supports(*action);
-            button.set_sensitive(supported);
-            button.set_tooltip_text((!supported).then_some("Not available on this system"));
+            let allowed = availability.allows(*action);
+            button.set_sensitive(allowed);
+            button.set_tooltip_text((!allowed).then_some("Not available on this system"));
         }
-
-        // An empty model means logind has not answered yet. Keeping the
-        // buttons sensitive lets the menu open before the core replies.
-        if !model.any() {
-            for (_, button) in &inner.actions {
-                button.set_sensitive(true);
-                button.set_tooltip_text(None);
-            }
-        }
+        inner
+            .status
+            .set_visible(matches!(*availability, Availability::Unavailable));
     }
 }
 
@@ -365,8 +361,6 @@ struct ConfirmWidgets {
     root: gtk::Box,
     action_label: gtk::Label,
     hint: gtk::Label,
-    password_row: gtk::Box,
-    password: gtk::PasswordEntry,
     error: gtk::Label,
     confirm: gtk::Button,
     cancel: gtk::Button,
@@ -386,16 +380,6 @@ fn build_confirm() -> ConfirmWidgets {
     hint.set_xalign(0.0);
     hint.set_wrap(true);
     root.append(&hint);
-
-    let password_row = gtk::Box::new(gtk::Orientation::Vertical, 4);
-    password_row.add_css_class("PowerPasswordRow");
-    let password = gtk::PasswordEntry::new();
-    password.add_css_class("PowerPassword");
-    password.set_show_peek_icon(true);
-    password.set_placeholder_text(Some("Password"));
-    password_row.append(&password);
-    password_row.set_visible(false);
-    root.append(&password_row);
 
     let error = gtk::Label::new(None);
     error.add_css_class("PowerError");
@@ -419,8 +403,6 @@ fn build_confirm() -> ConfirmWidgets {
         root,
         action_label,
         hint,
-        password_row,
-        password,
         error,
         confirm,
         cancel,
@@ -428,96 +410,53 @@ fn build_confirm() -> ConfirmWidgets {
 }
 
 fn begin_confirm(inner: &Rc<Inner>, action: PowerAction) {
-    let requires_auth = inner.model.borrow().requires_auth(action);
-    if !inner.model.borrow().supports(action) {
+    if !inner.availability.borrow().allows(action) {
         return;
     }
+    show_confirm(inner, action);
+    // Cancel takes the focus, so a second Enter never runs the action.
+    inner.cancel.grab_focus();
+}
 
-    *inner.pending.borrow_mut() = Some(Pending {
-        action,
-        requires_auth,
-    });
+/// Fills the confirmation page for the action and shows it.
+fn show_confirm(inner: &Rc<Inner>, action: PowerAction) {
+    inner.pending.set(Some(action));
     inner.action_label.set_text(action.label());
-    inner.hint.set_text(if requires_auth {
-        "This action needs your password."
+    let hint = if inner.availability.borrow().requires_auth(action) {
+        "The system will ask for your password."
     } else {
         action.hint()
-    });
-    inner.password_row.set_visible(requires_auth);
+    };
+    inner.hint.set_text(hint);
     inner.error.set_text("");
-    inner.password.set_text("");
-    inner.confirm.set_sensitive(true);
     inner.stack.set_visible_child_name(CONFIRM_PAGE);
-    if requires_auth {
-        inner.password.grab_focus();
-    } else {
-        inner.confirm.grab_focus();
-    }
 }
 
 fn submit(inner: &Rc<Inner>) {
-    let Some(pending) = inner.pending.borrow().as_ref().copied() else {
+    let Some(action) = inner.pending.get() else {
         return;
     };
-
-    inner.error.set_text("");
-    inner.confirm.set_sensitive(false);
-
-    if !pending.requires_auth {
-        send_action(inner, pending.action);
-        return;
-    }
-
-    let password = inner.password.text();
-    if password.is_empty() {
-        inner.error.set_text("Enter your password");
-        inner.confirm.set_sensitive(true);
-        return;
-    }
-
-    let request_id = next_request_id();
-    inner.request.set(request_id);
-    inner.password.set_text("");
-    inner
-        .action_label
-        .set_text(&format!("{} · waiting", pending.action.label()));
-
-    inner.core.send(AuthCommand::Authenticate {
-        request_id,
-        username: glib::user_name().to_string_lossy().into_owned(),
-        password: secret_from_text(&password),
-    });
-}
-
-fn send_action(inner: &Rc<Inner>, action: PowerAction) {
-    inner
-        .action_label
-        .set_text(&format!("{} · working", action.label()));
-    inner.confirm.set_sensitive(false);
+    // The menu gets out of the way so a polkit prompt for the action can take
+    // the keyboard. A failure brings it back through `show_failure`.
+    close(inner);
+    inner.sent.set(Some(action));
     inner.core.send(Command::Power(action));
 }
 
 fn show_actions(inner: &Rc<Inner>) {
-    *inner.pending.borrow_mut() = None;
+    inner.pending.set(None);
     inner.error.set_text("");
-    inner.password.set_text("");
-    inner.password_row.set_visible(false);
-    inner.confirm.set_sensitive(true);
     inner.stack.set_visible_child_name(ACTIONS_PAGE);
     focus_first(inner);
 }
 
+/// Focuses Lock, the one entry that loses nothing when Enter is pressed.
 fn focus_first(inner: &Rc<Inner>) {
-    if let Some((_, button)) = inner.actions.first() {
-        button.grab_focus();
-    }
+    inner.lock.grab_focus();
 }
 
 fn close(inner: &Rc<Inner>) {
-    inner.open.set(false);
-    *inner.pending.borrow_mut() = None;
-    inner.password.set_text("");
-    inner.password_row.set_visible(false);
+    inner.pending.set(None);
     inner.error.set_text("");
     gtk::prelude::GtkWindowExt::set_focus(&inner.window, None::<&gtk::Widget>);
     inner.window.set_visible(false);

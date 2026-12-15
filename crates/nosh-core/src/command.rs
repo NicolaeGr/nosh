@@ -17,6 +17,7 @@ use crate::panel_feed::PanelFeedCommand;
 use crate::polkit::PolkitCommand;
 use crate::power::PowerAction;
 use crate::power_profiles::PowerProfileCommand;
+use crate::session_lock::SessionLockCommand;
 use crate::tray::TrayCommand;
 use crate::workspaces::WorkspaceCommand;
 
@@ -42,6 +43,8 @@ pub enum Command {
     /// Run a session action after the UI has authenticated the user.
     Power(PowerAction),
     PanelFeed(PanelFeedCommand),
+    /// The UI's lock state, for sleep handling and logind's `LockedHint`.
+    SessionLock(SessionLockCommand),
 }
 
 macro_rules! from_service_command {
@@ -72,4 +75,5 @@ from_service_command!(
     Polkit(PolkitCommand),
     Power(PowerAction),
     PanelFeed(PanelFeedCommand),
+    SessionLock(SessionLockCommand),
 );

@@ -5,6 +5,11 @@
 //! is a method alias and does not carry the signals of the real session. A
 //! shell started by the systemd user manager is outside the session cgroup, so
 //! `XDG_SESSION_ID` and the user's display session are the fallbacks.
+//!
+//! `PrepareForSleep` comes from the manager, and the sleep inhibitor is a file
+//! descriptor logind hands out: closing it releases the inhibitor.
+
+use std::sync::Mutex;
 
 use async_channel::Sender;
 use futures_util::StreamExt;
@@ -15,18 +20,27 @@ use crate::error::BackendError;
 use crate::power::logind::{
     display_session, LOGIND_MANAGER, LOGIND_PATH, LOGIND_SERVICE, LOGIND_SESSION_INTERFACE,
 };
-use crate::session_lock::backend::SessionLockBackend;
-use crate::session_lock::SessionLockEvent;
+use crate::session_lock::backend::{SessionLockBackend, SessionLockSignal, SleepInhibitor};
 
 pub struct LogindSessionLockBackend {
     connection: OnceCell<zbus::Connection>,
+    /// The session the watch resolved, reused for `SetLockedHint`.
+    session: Mutex<Option<OwnedObjectPath>>,
 }
 
 impl LogindSessionLockBackend {
     pub fn new() -> Self {
         Self {
             connection: OnceCell::new(),
+            session: Mutex::new(None),
         }
+    }
+
+    async fn manager(&self) -> Result<zbus::Proxy<'static>, BackendError> {
+        let connection = self.connection().await?;
+        zbus::Proxy::new(connection, LOGIND_SERVICE, LOGIND_PATH, LOGIND_MANAGER)
+            .await
+            .map_err(dbus_error)
     }
 
     async fn connection(&self) -> Result<&zbus::Connection, BackendError> {
@@ -41,9 +55,7 @@ impl LogindSessionLockBackend {
 
     async fn session_path(&self) -> Result<OwnedObjectPath, BackendError> {
         let connection = self.connection().await?;
-        let manager = zbus::Proxy::new(connection, LOGIND_SERVICE, LOGIND_PATH, LOGIND_MANAGER)
-            .await
-            .map_err(dbus_error)?;
+        let manager = self.manager().await?;
 
         // logind resolves the pid through the session cgroup. A shell started
         // outside the session (a transient unit, for example) still has
@@ -71,7 +83,7 @@ impl LogindSessionLockBackend {
         }
     }
 
-    async fn watch_session(&self, events: &Sender<SessionLockEvent>) -> Result<(), BackendError> {
+    async fn watch_session(&self, signals: &Sender<SessionLockSignal>) -> Result<(), BackendError> {
         let connection = self.connection().await?;
         let path = self.session_path().await?;
         let session = zbus::Proxy::new(
@@ -82,28 +94,41 @@ impl LogindSessionLockBackend {
         )
         .await
         .map_err(dbus_error)?;
+        *self
+            .session
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some(path.clone());
+        let manager = self.manager().await?;
 
         let mut lock = session.receive_signal("Lock").await.map_err(dbus_error)?;
         let mut unlock = session.receive_signal("Unlock").await.map_err(dbus_error)?;
+        let mut sleep = manager
+            .receive_signal("PrepareForSleep")
+            .await
+            .map_err(dbus_error)?;
 
         loop {
-            tokio::select! {
-                signal = lock.next() => {
-                    if signal.is_none() {
-                        return Ok(());
-                    }
-                    if events.send(SessionLockEvent::Lock).await.is_err() {
-                        return Ok(());
-                    }
-                }
-                signal = unlock.next() => {
-                    if signal.is_none() {
-                        return Ok(());
-                    }
-                    if events.send(SessionLockEvent::Unlock).await.is_err() {
-                        return Ok(());
-                    }
-                }
+            let signal = tokio::select! {
+                signal = lock.next() => signal.map(|_| SessionLockSignal::Lock),
+                signal = unlock.next() => signal.map(|_| SessionLockSignal::Unlock),
+                signal = sleep.next() => match signal {
+                    Some(message) => match message.body().deserialize::<bool>() {
+                        Ok(start) => Some(SessionLockSignal::PrepareForSleep(start)),
+                        Err(error) => {
+                            tracing::debug!(%error, "ignoring a malformed PrepareForSleep");
+                            continue;
+                        }
+                    },
+                    None => None,
+                },
+            };
+            let Some(signal) = signal else {
+                return Err(BackendError::Unavailable(
+                    "the logind signal stream ended".to_string(),
+                ));
+            };
+            if signals.send(signal).await.is_err() {
+                return Ok(());
             }
         }
     }
@@ -125,12 +150,45 @@ impl SessionLockBackend for LogindSessionLockBackend {
         self.session_path().await.map(|_| ())
     }
 
-    async fn watch(&self, events: Sender<SessionLockEvent>) -> Result<(), BackendError> {
-        let result = self.watch_session(&events).await;
-        if result.is_err() {
-            let _ = events.send(SessionLockEvent::Unavailable).await;
-        }
-        result
+    async fn watch(&self, signals: Sender<SessionLockSignal>) -> Result<(), BackendError> {
+        self.watch_session(&signals).await
+    }
+
+    async fn inhibit_sleep(&self) -> Result<SleepInhibitor, BackendError> {
+        let manager = self.manager().await?;
+        let fd: zbus::OwnedFd = manager
+            .call(
+                "Inhibit",
+                &("sleep", "nosh", "Lock the screen before sleep", "delay"),
+            )
+            .await
+            .map_err(dbus_error)?;
+        Ok(Box::new(fd))
+    }
+
+    async fn set_locked_hint(&self, locked: bool) -> Result<(), BackendError> {
+        let path = self
+            .session
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone();
+        let path = match path {
+            Some(path) => path,
+            None => self.session_path().await?,
+        };
+        let connection = self.connection().await?;
+        let session = zbus::Proxy::new(
+            connection,
+            LOGIND_SERVICE,
+            path.as_str(),
+            LOGIND_SESSION_INTERFACE,
+        )
+        .await
+        .map_err(dbus_error)?;
+        session
+            .call::<_, _, ()>("SetLockedHint", &(locked,))
+            .await
+            .map_err(dbus_error)
     }
 }
 

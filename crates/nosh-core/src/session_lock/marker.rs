@@ -4,8 +4,10 @@
 //! compositor never tells a restarted client that a lock is still active, and
 //! Hyprland does not update logind's `LockedHint` either. nosh writes a marker
 //! in the runtime directory before it asks for the lock, so a restart can
-//! reacquire it. The runtime directory is cleared at logout, which keeps a
-//! stale marker from locking a session that was never locked.
+//! reacquire it. The runtime directory survives logout with `loginctl
+//! enable-linger` or while another session of the user is open, so the marker
+//! records the compositor instance it belongs to, and a marker from another
+//! instance is ignored.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -18,6 +20,21 @@ pub const LOCK_MARKER_FILE: &str = "session-lock";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LockMarker {
     path: PathBuf,
+    /// The compositor instance the lock belongs to.
+    instance: String,
+}
+
+/// Names the running compositor instance: Hyprland's signature, else the
+/// Wayland display plus the logind session.
+fn current_instance() -> String {
+    if let Ok(signature) = std::env::var("HYPRLAND_INSTANCE_SIGNATURE") {
+        if !signature.is_empty() {
+            return signature;
+        }
+    }
+    let display = std::env::var("WAYLAND_DISPLAY").unwrap_or_default();
+    let session = std::env::var("XDG_SESSION_ID").unwrap_or_default();
+    format!("{display}:{session}")
 }
 
 impl LockMarker {
@@ -43,15 +60,28 @@ impl LockMarker {
     }
 
     pub fn at(path: PathBuf) -> Self {
-        Self { path }
+        Self::for_instance(path, current_instance())
+    }
+
+    pub fn for_instance(path: PathBuf, instance: String) -> Self {
+        Self { path, instance }
     }
 
     pub fn path(&self) -> &Path {
         &self.path
     }
 
+    /// True when a marker of this compositor instance exists. An empty file,
+    /// written by an older nosh, also counts, so an upgrade while locked still
+    /// re-locks.
     pub fn exists(&self) -> bool {
-        self.path.exists()
+        match std::fs::read_to_string(&self.path) {
+            Ok(content) => {
+                let content = content.trim();
+                content.is_empty() || content == self.instance
+            }
+            Err(_) => false,
+        }
     }
 
     /// Records that a lock is wanted. The parent directory is created when the
@@ -60,7 +90,7 @@ impl LockMarker {
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(&self.path, b"")
+        std::fs::write(&self.path, self.instance.as_bytes())
     }
 
     /// Removes the marker. A missing file is not an error, so every teardown
@@ -120,5 +150,20 @@ mod tests {
         // Clearing twice is not an error.
         marker.clear();
         assert!(!marker.exists());
+    }
+
+    #[test]
+    fn a_marker_of_another_compositor_instance_is_ignored() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("session-lock");
+        LockMarker::for_instance(path.clone(), "old".to_string())
+            .set()
+            .unwrap();
+
+        assert!(!LockMarker::for_instance(path.clone(), "new".to_string()).exists());
+        assert!(LockMarker::for_instance(path.clone(), "old".to_string()).exists());
+
+        std::fs::write(&path, b"").unwrap();
+        assert!(LockMarker::for_instance(path, "new".to_string()).exists());
     }
 }

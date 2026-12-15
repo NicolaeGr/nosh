@@ -4,6 +4,7 @@
 //! polkit's privileged helper, which runs PAM and reports success to polkitd.
 
 use async_channel::Sender;
+use tokio::sync::oneshot;
 
 use crate::auth::model::Secret;
 
@@ -35,6 +36,9 @@ pub struct PolkitPrompt {
     pub icon_name: String,
     /// Extra action fields. Display only.
     pub details: Vec<(String, String)>,
+    /// The user whose password PAM asks for. Empty when polkit named a user
+    /// that does not resolve, and the request fails right away.
+    pub username: String,
 }
 
 /// The agent interface talks to the service through this enum.
@@ -43,11 +47,29 @@ pub struct PolkitPrompt {
 /// the authentication result when the method returns.
 #[derive(Debug)]
 pub enum AgentRequest {
+    /// A new request. It is registered before the helper starts, so a cancel
+    /// that follows right away is never lost.
     Begin {
         prompt: PolkitPrompt,
         identities: Vec<Identity>,
         /// Passwords from the UI. Closing the channel cancels the session.
         responses: Sender<Secret>,
+        /// Fired when the card shows this request. The agent starts the helper
+        /// only then, so a queued request does not hold the fingerprint reader
+        /// or another PAM device. Dropping it cancels the session.
+        start: oneshot::Sender<()>,
+    },
+    /// PAM asks for a value. The card takes input again.
+    Question {
+        cookie: String,
+        text: String,
+        echo: bool,
+    },
+    /// Text from PAM that needs no answer.
+    Message {
+        cookie: String,
+        text: String,
+        error: bool,
     },
     End {
         cookie: String,
@@ -62,8 +84,21 @@ pub enum AgentRequest {
 /// What the UI shows and hears about a prompt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PolkitEvent {
-    /// A password is needed.
+    /// A password is needed. The card opens for this request.
     Prompt(PolkitPrompt),
+    /// PAM asks for a value, such as a password or a one-time code. `text` is
+    /// PAM's own prompt and `echo` is true when the input is not secret.
+    Question {
+        cookie: String,
+        text: String,
+        echo: bool,
+    },
+    /// Text from PAM to show on the card, such as "Place your finger".
+    Message {
+        cookie: String,
+        text: String,
+        error: bool,
+    },
     /// The password was rejected. The session is over.
     Failed { cookie: String, message: String },
     /// The password was accepted and polkitd was told.

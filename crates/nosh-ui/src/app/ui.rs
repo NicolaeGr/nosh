@@ -9,7 +9,7 @@ use gtk::prelude::*;
 use gtk4 as gtk;
 use nosh_core::{
     AuthEvent, Core, Event, MediaEvent, MenuEvent, MonitorEvent, NetworkEvent, NotificationEvent,
-    PanelFeedEvent, PolkitEvent, PowerEvent, PowerModel, SessionLockEvent,
+    PanelFeedEvent, PolkitEvent, PowerEvent, SessionLockCommand, SessionLockEvent,
 };
 
 use super::cli::StartupAction;
@@ -59,19 +59,6 @@ impl Ui {
         let lock_screen = Rc::new(LockScreen::new(&app, Rc::clone(&core)));
         let notifications = Rc::new(NotificationsWindow::new(&app, Rc::clone(&core)));
         let power_menu = Rc::new(PowerMenuWindow::new(&app, Rc::clone(&core)));
-        {
-            let screen = Rc::clone(&lock_screen);
-            let weak_menu = Rc::downgrade(&power_menu);
-            let notifications = Rc::clone(&notifications);
-            let indicator = Rc::clone(&indicator);
-            power_menu.set_lock_handler(Rc::new(move || {
-                if let Some(menu) = weak_menu.upgrade() {
-                    menu.close();
-                }
-                screen.lock();
-                set_passive_overlays_locked(&notifications, &indicator, screen.is_locked());
-            }));
-        }
         let polkit_prompt = Rc::new(PolkitPromptWindow::new(&app, Rc::clone(&core)));
         let quick_settings = Rc::new(QuickSettingsWindow::new(&app, Rc::clone(&core)));
         {
@@ -273,7 +260,6 @@ impl Ui {
             }
             Event::PanelFeed(PanelFeedEvent::Unavailable) => self.center_panel.set_feed(None),
             Event::Auth(AuthEvent::Finished(result)) => {
-                self.power_menu.handle_auth(&result);
                 self.lock_screen.handle_auth(&result);
             }
             Event::Polkit(event) => self.apply_polkit_event(event),
@@ -402,6 +388,19 @@ impl Ui {
         self.quick_settings.toggle(monitor.as_ref());
     }
 
+    /// Connects the handlers that need the whole `Ui`. Call once, right after
+    /// it is wrapped in an `Rc`.
+    pub(super) fn connect_handlers(self: &Rc<Self>) {
+        let weak = Rc::downgrade(self);
+        // The power menu's Lock goes through the same path as a logind lock,
+        // so menus, quick settings and a polkit prompt close first.
+        self.power_menu.set_lock_handler(Rc::new(move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.lock();
+            }
+        }));
+    }
+
     /// Closes the transient panels and locks the session.
     fn lock(&self) {
         self.quick_settings.close();
@@ -430,7 +429,15 @@ impl Ui {
 
     fn apply_session_lock(&self, event: SessionLockEvent) {
         match event {
-            SessionLockEvent::Lock => self.lock(),
+            SessionLockEvent::Lock => {
+                if self.lock_screen.is_confirmed() {
+                    // A suspend waits for this answer, also when the screen
+                    // was locked before the request came.
+                    self.core.send(SessionLockCommand::Locked);
+                } else if !self.lock_screen.is_locked() {
+                    self.lock();
+                }
+            }
             SessionLockEvent::Unlock => {
                 tracing::debug!("logind asked to unlock, the lock screen unlocks through PAM");
             }
@@ -445,7 +452,7 @@ impl Ui {
             // sees the request end.
             if let PolkitEvent::Prompt(prompt) = &event {
                 tracing::debug!(
-                    cookie = %prompt.cookie,
+                    action = %prompt.action_id,
                     "cancelling a polkit prompt while the session is locked"
                 );
                 self.core.send(PolkitCommand::Cancel {
@@ -469,11 +476,9 @@ impl Ui {
             PowerEvent::ActionCompleted(_) => self.power_menu.close(),
             PowerEvent::ActionFailed { action, message } => {
                 tracing::warn!(action = action.as_str(), %message, "session action failed");
-                self.power_menu.show_failure(&message);
+                self.power_menu.show_failure(action, &message);
             }
-            PowerEvent::Unavailable => {
-                self.power_menu.set_power(&PowerModel::default());
-            }
+            PowerEvent::Unavailable => self.power_menu.set_unavailable(),
         }
     }
 }

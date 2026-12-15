@@ -1,6 +1,6 @@
 [package]
 name = "nosh-core"
-version = "0.2.10"
+version = "0.2.11"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -24,6 +24,7 @@ tracing.workspace = true
 wayland-client.workspace = true
 wayland-protocols.workspace = true
 zbus.workspace = true
+zeroize.workspace = true
 
 [features]
 default = ["audio-pulse"]

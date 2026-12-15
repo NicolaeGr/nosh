@@ -97,6 +97,7 @@ pub fn run(arguments: Vec<std::ffi::OsString>) -> Result<u8, Box<dyn Error>> {
             let events = core.subscribe();
 
             let ui = Rc::new(Ui::new(app.clone(), Rc::clone(&core)));
+            ui.connect_handlers();
             {
                 let weak = Rc::downgrade(&ui);
                 ui.lock_screen.set_unlocked_handler(Rc::new(move || {

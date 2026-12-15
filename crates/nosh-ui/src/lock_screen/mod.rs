@@ -10,13 +10,15 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::time::Duration;
 
 use gtk::gdk;
+use gtk::gio;
 use gtk::glib;
 use gtk::prelude::*;
 use gtk4 as gtk;
 use gtk4_session_lock::Instance;
-use nosh_core::{AuthResult, Core, LockMarker};
+use nosh_core::{AuthResult, Core, LockMarker, SessionLockCommand};
 
 use crate::auth_request::{next_request_id, secret_from_text};
 use nosh_core::AuthCommand;
@@ -38,9 +40,13 @@ struct State {
     busy: Cell<bool>,
     request: Cell<u64>,
     clock_source: RefCell<Option<glib::SourceId>>,
+    /// Prunes the surfaces of unplugged monitors while the lock lasts.
+    monitors_watch: RefCell<Option<(gio::ListModel, glib::SignalHandlerId)>>,
     auth_timeout: RefCell<Option<glib::SourceId>>,
     on_unlocked: RefCell<Option<Rc<dyn Fn()>>>,
     marker: Option<LockMarker>,
+    /// Set while the lock being requested takes over one a crashed run left.
+    recovering: Cell<bool>,
 }
 
 /// The widgets of one monitor. The library destroys the window when the lock
@@ -67,9 +73,11 @@ impl LockScreen {
                 busy: Cell::new(false),
                 request: Cell::new(0),
                 clock_source: RefCell::new(None),
+                monitors_watch: RefCell::new(None),
                 auth_timeout: RefCell::new(None),
                 on_unlocked: RefCell::new(None),
                 marker: LockMarker::from_env(),
+                recovering: Cell::new(false),
             }),
         }
     }
@@ -89,7 +97,8 @@ impl LockScreen {
             .marker
             .as_ref()
             .is_some_and(|marker| marker.exists());
-        if pending {
+        if pending && self.state.instance.borrow().is_none() {
+            self.state.recovering.set(true);
             self.state.start();
         }
         pending
@@ -100,6 +109,13 @@ impl LockScreen {
         self.state.instance.borrow().is_some()
     }
 
+    /// True once the compositor has confirmed the lock.
+    pub fn is_confirmed(&self) -> bool {
+        self.state.locked.get()
+    }
+
+    /// Sets what runs once the lock is gone: after an unlock, and after the
+    /// compositor refused the lock.
     pub fn set_unlocked_handler(&self, handler: Rc<dyn Fn()>) {
         *self.state.on_unlocked.borrow_mut() = Some(handler);
     }
@@ -133,6 +149,7 @@ impl State {
             tracing::error!(
                 "the compositor does not support ext-session-lock, the session cannot be locked"
             );
+            self.recovering.set(false);
             self.clear_marker();
             return;
         }
@@ -146,6 +163,9 @@ impl State {
                     return;
                 };
                 state.locked.set(true);
+                state.recovering.set(false);
+                // Lets a pending suspend continue and sets logind's LockedHint.
+                state.core.send(SessionLockCommand::Locked);
                 state.set_error("");
                 state.start_clock();
                 for surface in state.surfaces.borrow().iter() {
@@ -169,6 +189,9 @@ impl State {
                     return;
                 };
                 state.teardown();
+                // The lock is no longer held, so a restart must not reclaim it.
+                state.clear_marker();
+                state.core.send(SessionLockCommand::Unlocked);
                 let handler = state.on_unlocked.borrow().clone();
                 if let Some(handler) = handler {
                     handler();
@@ -178,23 +201,52 @@ impl State {
         {
             let weak = Rc::downgrade(self);
             instance.connect_failed(move |_| {
-                let Some(state) = weak.upgrade() else {
-                    return;
-                };
-                tracing::error!(
-                    "the compositor refused the session lock; the session is not locked"
-                );
-                state.teardown();
+                if let Some(state) = weak.upgrade() {
+                    state.fail();
+                }
             });
         }
 
         *self.instance.borrow_mut() = Some(instance.clone());
+        self.watch_monitors();
         // Write the marker before the request, so a crash between the two
         // still re-locks on the next start. A panic after `locked` keeps it.
         self.write_marker();
         if !instance.lock() {
-            tracing::error!("the compositor rejected the session lock, the session is not locked");
-            self.teardown();
+            // `failed` may already have run before `lock` returned.
+            self.fail();
+        }
+    }
+
+    /// Handles a lock the compositor refused, at once or later. Runs once per
+    /// request, and restores the shell through the unlocked handler.
+    fn fail(&self) {
+        if self.instance.borrow().is_none() {
+            return;
+        }
+        if self.recovering.get() {
+            // The marker stays, so the next start tries the takeover again.
+            tracing::error!(
+                "the compositor refused to hand over the lock the previous run held; \
+                 the session stays locked by the crashed shell. Set \
+                 misc:allow_session_lock_restore = true in Hyprland so a restarted \
+                 shell can take the lock over"
+            );
+        } else {
+            tracing::error!("the compositor refused the session lock, the session is not locked");
+        }
+        let keep_marker = self.recovering.get();
+        self.teardown();
+        if !keep_marker {
+            self.clear_marker();
+        }
+        self.core.send(SessionLockCommand::Unlocked);
+
+        // `failed` can fire inside `lock`, while the caller is still running.
+        // The handler restores the overlays and bars from the main loop.
+        let handler = self.on_unlocked.borrow().clone();
+        if let Some(handler) = handler {
+            glib::idle_add_local_once(move || handler());
         }
     }
 
@@ -205,7 +257,8 @@ impl State {
         }
     }
 
-    /// Clears all state after a failed lock or a successful unlock.
+    /// Clears all state after a failed lock or a successful unlock. The caller
+    /// decides whether the marker goes.
     fn teardown(&self) {
         self.locked.set(false);
         self.busy.set(false);
@@ -214,10 +267,12 @@ impl State {
             source.remove();
         }
         self.stop_auth_timeout();
+        if let Some((monitors, handler)) = self.monitors_watch.borrow_mut().take() {
+            monitors.disconnect(handler);
+        }
         self.surfaces.borrow_mut().clear();
         *self.instance.borrow_mut() = None;
-        // The lock is no longer held, so a restart must not reclaim it.
-        self.clear_marker();
+        self.recovering.set(false);
     }
 
     fn write_marker(&self) {
@@ -259,11 +314,26 @@ impl State {
                 .connect_clicked(move |_| state.submit(&entry));
         }
 
+        // A monitor plugged in mid-lock joins the others as they are: the
+        // message they show, and locked controls while a check runs.
+        let message = self
+            .surfaces
+            .borrow()
+            .first()
+            .map(|other| other.error.text());
+        if let Some(message) = message {
+            surface.error.set_text(&message);
+        }
+        if self.busy.get() {
+            surface.entry.set_sensitive(false);
+            surface.unlock.set_sensitive(false);
+            surface.unlock.set_label("Unlocking…");
+        }
+
         instance.assign_window_to_monitor(&surface.window, monitor);
         surface.entry.grab_focus();
         self.surfaces.borrow_mut().push(surface);
         self.update_clock();
-        self.set_error("");
     }
 
     fn submit(self: &Rc<Self>, entry: &gtk::PasswordEntry) {
@@ -304,6 +374,9 @@ impl State {
             let Some(state) = weak.upgrade() else {
                 return;
             };
+            // The source is finished once this runs. Removing it again would
+            // make GLib abort the shell while the session stays locked.
+            state.auth_timeout.borrow_mut().take();
             if !state.busy.get() {
                 return;
             }
@@ -342,23 +415,28 @@ impl State {
         if self.clock_source.borrow().is_some() {
             return;
         }
+        self.arm_clock();
+    }
 
+    /// Wakes once at the next minute boundary, which is all the clock shows.
+    fn arm_clock(self: &Rc<Self>) {
         let weak = Rc::downgrade(self);
-        let source = glib::timeout_add_seconds_local(5, move || {
+        let source = glib::timeout_add_local_once(until_next_minute(), move || {
             let Some(state) = weak.upgrade() else {
-                return glib::ControlFlow::Break;
+                return;
             };
+            // The source is finished; removing it again would abort.
+            state.clock_source.borrow_mut().take();
             if !state.locked.get() {
-                return glib::ControlFlow::Break;
+                return;
             }
             state.update_clock();
-            glib::ControlFlow::Continue
+            state.arm_clock();
         });
         *self.clock_source.borrow_mut() = Some(source);
     }
 
     fn update_clock(&self) {
-        self.prune_surfaces();
         let now = glib::DateTime::now_local().ok();
         let time = now
             .as_ref()
@@ -375,6 +453,20 @@ impl State {
             surface.clock.set_text(&time);
             surface.date.set_text(&day);
         }
+    }
+
+    fn watch_monitors(self: &Rc<Self>) {
+        let Some(display) = gdk::Display::default() else {
+            return;
+        };
+        let monitors = display.monitors();
+        let weak = Rc::downgrade(self);
+        let handler = monitors.connect_items_changed(move |_, _, _, _| {
+            if let Some(state) = weak.upgrade() {
+                state.prune_surfaces();
+            }
+        });
+        *self.monitors_watch.borrow_mut() = Some((monitors, handler));
     }
 
     /// Drops surfaces whose monitor is gone. The library destroys the window
@@ -510,5 +602,39 @@ fn host_name() -> String {
         "this computer".to_string()
     } else {
         host
+    }
+}
+
+/// The time until the next minute starts, with a little slack so the clock
+/// reads the new minute when it wakes.
+fn until_next_minute() -> Duration {
+    let seconds = glib::DateTime::now_local()
+        .map(|now| now.seconds().clamp(0.0, 60.0))
+        .unwrap_or(0.0);
+    millis_until_next_minute(seconds)
+}
+
+fn millis_until_next_minute(seconds: f64) -> Duration {
+    let left = ((60.0 - seconds) * 1000.0).ceil().max(0.0) as u64;
+    Duration::from_millis(left.max(1) + 20)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wakes_just_after_the_next_minute() {
+        assert_eq!(millis_until_next_minute(0.0), Duration::from_millis(60_020));
+        assert_eq!(millis_until_next_minute(59.5), Duration::from_millis(520));
+        assert_eq!(
+            millis_until_next_minute(12.345_678),
+            Duration::from_millis(47_675)
+        );
+    }
+
+    #[test]
+    fn never_wakes_at_once() {
+        assert_eq!(millis_until_next_minute(60.0), Duration::from_millis(21));
     }
 }

@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use crate::auth::model::AuthRequest;
+use crate::auth::model::{AuthFailure, AuthRequest};
 use crate::auth::pam;
 use crate::error::BackendError;
 
@@ -13,10 +13,17 @@ use crate::error::BackendError;
 pub trait AuthBackend: Send + Sync {
     fn name(&self) -> &'static str;
 
-    /// The PAM service that will be used, or an error when none can be used.
+    /// Whether checks can run: the library loads and a service stack exists.
+    /// It may block, so the service calls it from a blocking thread.
     fn probe(&self) -> Result<(), BackendError>;
 
-    fn authenticate(&self, request: &AuthRequest) -> Result<(), BackendError>;
+    /// Checks one request. Texts the backend showed along the way, such as
+    /// PAM's informational messages, are appended to `messages`.
+    fn authenticate(
+        &self,
+        request: &AuthRequest,
+        messages: &mut Vec<String>,
+    ) -> Result<(), AuthFailure>;
 }
 
 pub type AuthBackendRef = Arc<dyn AuthBackend>;
@@ -46,10 +53,6 @@ impl PamBackend {
 
         Self { service: resolved }
     }
-
-    pub fn service(&self) -> Option<&str> {
-        self.service.as_deref()
-    }
 }
 
 impl AuthBackend for PamBackend {
@@ -71,12 +74,21 @@ impl AuthBackend for PamBackend {
         Ok(())
     }
 
-    fn authenticate(&self, request: &AuthRequest) -> Result<(), BackendError> {
-        let service = self.service.as_deref().ok_or_else(|| {
-            BackendError::Unavailable("no PAM service file is installed".to_string())
-        })?;
+    fn authenticate(
+        &self,
+        request: &AuthRequest,
+        messages: &mut Vec<String>,
+    ) -> Result<(), AuthFailure> {
+        let service = self
+            .service
+            .as_deref()
+            .ok_or_else(|| AuthFailure::Error("no PAM service file is installed".to_string()))?;
 
-        pam::authenticate(service, &request.username, request.password.as_bytes())
-            .map_err(BackendError::Message)
+        pam::authenticate(
+            service,
+            &request.username,
+            request.password.as_bytes(),
+            messages,
+        )
     }
 }

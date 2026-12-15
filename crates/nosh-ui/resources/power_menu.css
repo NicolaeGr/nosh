@@ -105,6 +105,12 @@ window.PolkitPrompt {
     font-size: 0.8125em;
 }
 
+.PowerStatus {
+    margin-top: 0.5em;
+    color: @bar_muted;
+    font-size: 0.8125em;
+}
+
 .PowerConfirm {
     margin-top: 0.5em;
 }
@@ -151,10 +157,6 @@ window.PolkitPrompt {
 
 .PowerConfirmButtons {
     margin-top: 0.5em;
-}
-
-.PowerPasswordRow {
-    margin-top: 0.125em;
 }
 
 .PolkitHeader {

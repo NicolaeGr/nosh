@@ -142,7 +142,8 @@ impl PowerBackend for LogindBackend {
 
     async fn probe(&self) -> Result<(), BackendError> {
         // One denied capability does not mean the menu is unusable. Only a
-        // logind that answers nothing disables the actions, including Logout.
+        // logind that answers nothing disables the actions. Logout is still
+        // tried, since it goes to the session object.
         let mut last = None;
         for method in ["CanPowerOff", "CanReboot", "CanSuspend", "CanHibernate"] {
             match self.can(method).await {
@@ -214,21 +215,74 @@ impl PowerBackend for LogindBackend {
 }
 
 fn dbus_error(error: zbus::Error) -> BackendError {
-    let text = error.to_string();
     if let zbus::Error::MethodError(name, _, _) = &error {
-        match name.as_str() {
-            "org.freedesktop.login1.NotInControl"
-            | "org.freedesktop.login1.AccessDenied"
-            | "org.freedesktop.DBus.Error.AccessDenied" => {
-                return BackendError::Message("The system did not allow this action".to_string());
-            }
-            "org.freedesktop.login1.InteractiveAuthenticationRequired" => {
-                return BackendError::Message(
-                    "The system requires another form of authentication".to_string(),
-                );
-            }
-            _ => {}
+        if let Some(message) = method_error_message(name.as_str()) {
+            // The user-facing text drops the D-Bus details, so they go to the log.
+            tracing::debug!(%error, "logind answered with an error");
+            return BackendError::Message(message.to_string());
         }
     }
-    BackendError::Unavailable(text)
+    BackendError::Unavailable(error.to_string())
+}
+
+/// The user-facing text for an error name logind or the bus returns.
+///
+/// `None` means logind itself could not be reached, which the caller reports
+/// as an unavailable backend. Any other method error gets its own line, or a
+/// generic one, instead of claiming that logind is missing.
+fn method_error_message(name: &str) -> Option<&'static str> {
+    let message = match name {
+        "org.freedesktop.DBus.Error.ServiceUnknown"
+        | "org.freedesktop.DBus.Error.NameHasNoOwner"
+        | "org.freedesktop.DBus.Error.Disconnected" => return None,
+        "org.freedesktop.login1.NotInControl"
+        | "org.freedesktop.login1.AccessDenied"
+        | "org.freedesktop.DBus.Error.AccessDenied" => "The system did not allow this action",
+        "org.freedesktop.login1.InteractiveAuthenticationRequired"
+        | "org.freedesktop.DBus.Error.InteractiveAuthorizationRequired" => {
+            "The system requires another form of authentication"
+        }
+        "org.freedesktop.login1.BlockedByInhibitorLock" => "An application is blocking this action",
+        "org.freedesktop.login1.OperationInProgress" => {
+            "Another shutdown or sleep is already in progress"
+        }
+        "org.freedesktop.login1.SleepVerbNotSupported" => "This system cannot do this action",
+        "org.freedesktop.login1.NoSuchSession" | "org.freedesktop.login1.NoSessionForPID" => {
+            "The session could not be found"
+        }
+        "org.freedesktop.DBus.Error.NoReply" | "org.freedesktop.DBus.Error.Timeout" => {
+            "The system did not answer in time"
+        }
+        _ => "The system could not run this action",
+    };
+    Some(message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn known_logind_errors_get_their_own_message() {
+        assert_eq!(
+            method_error_message("org.freedesktop.login1.BlockedByInhibitorLock"),
+            Some("An application is blocking this action")
+        );
+        assert_eq!(
+            method_error_message("org.freedesktop.DBus.Error.NoReply"),
+            Some("The system did not answer in time")
+        );
+    }
+
+    #[test]
+    fn only_a_missing_logind_is_unavailable() {
+        assert_eq!(
+            method_error_message("org.example.Whatever"),
+            Some("The system could not run this action")
+        );
+        assert_eq!(
+            method_error_message("org.freedesktop.DBus.Error.ServiceUnknown"),
+            None
+        );
+    }
 }

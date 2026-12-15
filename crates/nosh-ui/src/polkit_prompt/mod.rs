@@ -1,9 +1,11 @@
 //! The polkit password prompt.
 //!
-//! polkitd asks for a password through the core. The card shows the request,
-//! sends the password back without storing it, and closes when the helper
-//! session ends. A failed attempt disables the entry, because the helper
-//! session is gone and another submit cannot succeed.
+//! polkitd asks for a password through the core. The card shows the request
+//! and whose password it needs, relays PAM's questions and messages, sends each
+//! answer back without storing it, and closes when the helper session ends. A
+//! failed attempt disables the entry, because the helper session is gone and
+//! another submit cannot succeed. The core queues later requests until this
+//! card closes, so a new request never replaces the one being answered.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -26,9 +28,10 @@ pub struct PolkitPromptWindow {
 struct Inner {
     core: Rc<Core>,
     window: gtk::ApplicationWindow,
-    background: gtk::Box,
     icon: gtk::Image,
     message: gtk::Label,
+    user: gtk::Label,
+    info: gtk::Label,
     action: gtk::Label,
     password: gtk::PasswordEntry,
     error: gtk::Label,
@@ -83,6 +86,19 @@ impl PolkitPromptWindow {
         message.set_max_width_chars(63);
         card.append(&message);
 
+        let user = gtk::Label::new(None);
+        user.add_css_class("PolkitAction");
+        user.set_xalign(0.0);
+        card.append(&user);
+
+        let info = gtk::Label::new(None);
+        info.add_css_class("PolkitMessage");
+        info.set_xalign(0.0);
+        info.set_wrap(true);
+        info.set_max_width_chars(63);
+        info.set_visible(false);
+        card.append(&info);
+
         let password = gtk::PasswordEntry::new();
         password.add_css_class("PowerPassword");
         password.set_show_peek_icon(true);
@@ -128,9 +144,10 @@ impl PolkitPromptWindow {
         let inner = Rc::new(Inner {
             core,
             window: window.clone(),
-            background: background.clone(),
             icon,
             message,
+            user,
+            info,
             action,
             password,
             error,
@@ -175,11 +192,8 @@ impl PolkitPromptWindow {
 
     pub fn show(&self, prompt: &PolkitPrompt, monitor: Option<&gdk::Monitor>) {
         let inner = &self.inner;
+        // The four anchors size the surface to the output.
         if let Some(monitor) = monitor {
-            let geometry = monitor.geometry();
-            inner
-                .background
-                .set_size_request(geometry.width(), geometry.height());
             self.window.set_monitor(Some(monitor));
         }
 
@@ -195,7 +209,13 @@ impl PolkitPromptWindow {
             .action
             .set_text(&format!("Action: {}", prompt.action_id));
         inner.action.set_visible(!prompt.action_id.is_empty());
+        inner
+            .user
+            .set_text(&format!("Password for {}", prompt.username));
+        inner.user.set_visible(!prompt.username.is_empty());
+        set_info(inner, "");
         inner.error.set_text("");
+        set_question(inner, "", false);
         inner.password.set_text("");
         inner.password.set_sensitive(true);
         inner.confirm.set_sensitive(true);
@@ -220,6 +240,33 @@ impl PolkitPromptWindow {
         let inner = &self.inner;
         match event {
             PolkitEvent::Prompt(prompt) => self.show(prompt, monitor),
+            PolkitEvent::Question { cookie, text, echo } => {
+                if !is_current(inner, cookie) {
+                    return;
+                }
+                // A new PAM question, such as a one-time code after the
+                // password, takes input again.
+                set_question(inner, text, *echo);
+                inner.busy.set(false);
+                inner.password.set_text("");
+                inner.password.set_sensitive(true);
+                inner.confirm.set_sensitive(true);
+                inner.password.grab_focus();
+            }
+            PolkitEvent::Message {
+                cookie,
+                text,
+                error,
+            } => {
+                if !is_current(inner, cookie) {
+                    return;
+                }
+                if *error {
+                    inner.error.set_text(text);
+                } else {
+                    set_info(inner, text);
+                }
+            }
             PolkitEvent::Failed { cookie, message } => {
                 if !is_current(inner, cookie) {
                     return;
@@ -242,6 +289,33 @@ impl PolkitPromptWindow {
             PolkitEvent::Unavailable => {}
         }
     }
+}
+
+/// The entry's placeholder for a PAM prompt such as `Password: `.
+fn placeholder(text: &str) -> String {
+    let text = text.trim().trim_end_matches(':').trim_end();
+    if text.is_empty() {
+        "Password".to_string()
+    } else {
+        text.to_string()
+    }
+}
+
+/// Shows PAM's prompt in the entry. Input is hidden unless PAM asks for a
+/// value that is not secret.
+fn set_question(inner: &Inner, text: &str, echo: bool) {
+    inner
+        .password
+        .set_placeholder_text(Some(&placeholder(text)));
+    inner.password.set_show_peek_icon(!echo);
+    if let Some(text) = inner.password.delegate().and_downcast::<gtk::Text>() {
+        text.set_visibility(echo);
+    }
+}
+
+fn set_info(inner: &Inner, text: &str) {
+    inner.info.set_text(text);
+    inner.info.set_visible(!text.is_empty());
 }
 
 fn is_current(inner: &Inner, cookie: &str) -> bool {
@@ -287,8 +361,21 @@ fn dismiss(inner: &Rc<Inner>) {
     inner.password.set_text("");
     inner.password.set_sensitive(true);
     inner.error.set_text("");
+    set_info(inner, "");
     inner.confirm.set_sensitive(true);
     inner.cancel.set_label("Cancel");
     gtk::prelude::GtkWindowExt::set_focus(&inner.window, None::<&gtk::Widget>);
     inner.window.set_visible(false);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pam_prompt_becomes_the_placeholder() {
+        assert_eq!(placeholder("Password: "), "Password");
+        assert_eq!(placeholder("Verification code:"), "Verification code");
+        assert_eq!(placeholder("  "), "Password");
+    }
 }

@@ -1,8 +1,8 @@
 //! Authentication request ids.
 //!
-//! The power menu and the lock screen both talk to `AuthService`, and a late
-//! reply must never be mistaken for a request from the other window. One
-//! process-wide counter keeps their ids apart.
+//! Every window that talks to `AuthService` takes its ids from one
+//! process-wide counter, so a late reply is never mistaken for a request from
+//! another window.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 

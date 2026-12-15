@@ -143,11 +143,11 @@ pub use power_profiles::{
     PowerProfilesServiceConfig, POWER_PROFILES_INTERFACE, POWER_PROFILES_PATH,
     POWER_PROFILES_SERVICE,
 };
-pub use session_lock::SessionLockEvent;
 pub use session_lock::{
     LockMarker, LogindSessionLockBackend, SessionLockBackend, SessionLockBackendRef,
-    SessionLockService, LOCK_MARKER_FILE,
+    SessionLockService, SessionLockSignal, SleepInhibitor, LOCK_MARKER_FILE,
 };
+pub use session_lock::{SessionLockCommand, SessionLockEvent};
 pub use stats::SystemStatsEvent;
 pub use stats::{
     cpu_percent, parse_cpu_stat, parse_meminfo, CpuTimes, MemoryInfo, ProcStatsSource, StatsSource,

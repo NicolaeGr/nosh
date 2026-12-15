@@ -1,7 +1,7 @@
 //! The power service.
 //!
 //! Reads the available actions at startup, then forwards one action per
-//! command after the UI has authenticated the user.
+//! command. logind asks polkit to authenticate the user when it needs to.
 
 use async_channel::Receiver;
 
@@ -72,7 +72,9 @@ impl PowerService {
         }
 
         while let Ok(action) = commands.recv().await {
-            if !available {
+            // Log out ends the session object, not a logind manager call, so it
+            // is still tried when the capability probe failed.
+            if !available && action != PowerAction::Logout {
                 if events
                     .send(PowerEvent::ActionFailed {
                         action,
@@ -255,6 +257,27 @@ mod tests {
                 break;
             }
         }
+    }
+
+    #[tokio::test]
+    async fn logout_is_tried_when_logind_is_unavailable() {
+        let backend = FakeBackend::broken();
+        let (commands, command_rx) = async_channel::unbounded();
+        let (event_tx, mut event_rx) = async_channel::unbounded();
+        let backend_ref: crate::power::backend::PowerBackendRef = backend.clone();
+        tokio::spawn(PowerService::with_backend(backend_ref).run(command_rx, event_tx));
+
+        commands.send(PowerAction::Logout).await.unwrap();
+        loop {
+            if let PowerEvent::ActionCompleted(action) = next_power(&mut event_rx).await {
+                assert_eq!(action, PowerAction::Logout);
+                break;
+            }
+        }
+        assert_eq!(
+            backend.executed.lock().unwrap().as_slice(),
+            &[PowerAction::Logout]
+        );
     }
 
     #[tokio::test]

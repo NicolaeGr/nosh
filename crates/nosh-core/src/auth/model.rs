@@ -1,11 +1,18 @@
 //! Authentication requests and results.
 //!
-//! The password never leaves the process and is wiped when the last copy of
-//! the [`Secret`] is dropped.
+//! The password never leaves the process, and every copy of a [`Secret`] is
+//! wiped when it is dropped.
 
 use std::fmt;
 
+use zeroize::Zeroize;
+
 /// A password buffer that is zeroed on drop.
+///
+/// The wipe uses volatile writes, so the compiler cannot remove it as a dead
+/// store, and it covers the spare capacity of the buffer too. `Clone` stays
+/// because the command enums that carry a secret are cloneable; every clone
+/// wipes its own buffer.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Secret(Vec<u8>);
 
@@ -31,7 +38,7 @@ impl fmt::Debug for Secret {
 
 impl Drop for Secret {
     fn drop(&mut self) {
-        self.0.fill(0);
+        self.0.zeroize();
     }
 }
 
@@ -42,6 +49,23 @@ pub struct AuthRequest {
     pub password: Secret,
 }
 
+/// Why a backend check failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthFailure {
+    /// The credentials were wrong. Only these count toward the lockout.
+    Rejected(String),
+    /// Anything else, such as an expired account or a broken PAM stack.
+    Error(String),
+}
+
+impl AuthFailure {
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Rejected(message) | Self::Error(message) => message,
+        }
+    }
+}
+
 /// The result of a password check.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthResult {
@@ -50,6 +74,10 @@ pub struct AuthResult {
     pub request_id: u64,
     /// The failure message, or `None` on success.
     pub error: Option<String>,
+    /// What the PAM stack said during the check (PAM_TEXT_INFO and
+    /// PAM_ERROR_MSG), in order. A fingerprint module's "Place your finger"
+    /// prompt lands here, as do lockout notices from pam_faillock.
+    pub messages: Vec<String>,
 }
 
 impl AuthResult {
@@ -57,6 +85,7 @@ impl AuthResult {
         Self {
             request_id,
             error: None,
+            messages: Vec::new(),
         }
     }
 
@@ -64,7 +93,14 @@ impl AuthResult {
         Self {
             request_id,
             error: Some(message.into()),
+            messages: Vec::new(),
         }
+    }
+
+    /// Attaches the messages the backend sent during the check.
+    pub fn with_messages(mut self, messages: Vec<String>) -> Self {
+        self.messages = messages;
+        self
     }
 
     pub fn is_success(&self) -> bool {

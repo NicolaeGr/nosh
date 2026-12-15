@@ -48,3 +48,4 @@ zbus = { version = "6", default-features = false, features = [
     "proxy",
     "service",
 ] }
+zeroize = "1"

@@ -149,6 +149,9 @@ impl DdcBackendBridge {
     }
 
     fn store_max(&self, bus: u8, max: u16) {
+        if max == 0 {
+            return;
+        }
         if let Ok(mut maxima) = self.maxima.lock() {
             maxima.insert(bus, max);
         }
@@ -273,10 +276,20 @@ pub fn parse_detect(output: &str) -> Vec<DdcDisplay> {
         *connector = None;
     };
 
+    // Fields of an "Invalid display" or "Phantom display" block are ignored.
+    let mut valid = false;
     for line in output.lines() {
         let trimmed = line.trim();
-        if trimmed.starts_with("Display ") {
+        if trimmed.is_empty() {
+            continue;
+        }
+        // A block header starts at the first column; its fields are indented.
+        if !line.starts_with(char::is_whitespace) {
             flush(&mut displays, &mut bus, &mut connector, &mut monitor);
+            valid = trimmed.starts_with("Display ");
+            continue;
+        }
+        if !valid {
             continue;
         }
         if let Some(rest) = trimmed.strip_prefix("I2C bus:") {
@@ -324,14 +337,18 @@ fn normalize_connector(value: &str) -> String {
 }
 
 /// Parses `ddcutil getvcp 10`, both brief and normal output.
+///
+/// A maximum of zero is rejected: it would turn every write into zero.
 pub fn parse_getvcp(output: &str) -> Option<DdcValue> {
-    if let Some(value) = parse_brief_getvcp(output) {
-        return Some(value);
-    }
-
-    let current = parse_after(output, "current value =")?;
-    let max = parse_after(output, "max value =")?;
-    Some(DdcValue { current, max })
+    let value = match parse_brief_getvcp(output) {
+        Some(value) => value,
+        None => {
+            let current = parse_after(output, "current value =")?;
+            let max = parse_after(output, "max value =")?;
+            DdcValue { current, max }
+        }
+    };
+    (value.max > 0).then_some(value)
 }
 
 fn parse_brief_getvcp(output: &str) -> Option<DdcValue> {
@@ -388,6 +405,42 @@ Display 2
         assert_eq!(displays[1].connector, None);
     }
 
+    const DETECT_WITH_INVALID: &str = "\
+Invalid display
+   I2C bus:  /dev/i2c-6
+   DRM connector:           card1-eDP-1
+   EDID synopsis:
+      Mfg id:               BOE
+   DDC communication failed
+   This is an eDP laptop display. Laptop displays do not support DDC/CI.
+
+Display 1
+   I2C bus:  /dev/i2c-8
+   DRM connector:           card1-DP-2
+   EDID synopsis:
+      Mfg id:               DEL - Dell Inc.
+   Monitor:                 DEL:U2720Q
+   VCP version:         2.1
+
+Invalid display
+   I2C bus:  /dev/i2c-11
+   DRM connector:           card1-HDMI-A-1
+   DDC communication failed
+";
+
+    #[test]
+    fn detect_ignores_invalid_displays_around_a_valid_one() {
+        let displays = parse_detect(DETECT_WITH_INVALID);
+        assert_eq!(
+            displays,
+            vec![DdcDisplay {
+                bus: 8,
+                name: "DP-2".to_string(),
+                connector: Some("DP-2".to_string()),
+            }]
+        );
+    }
+
     #[test]
     fn brief_getvcp_is_parsed() {
         assert_eq!(
@@ -408,6 +461,15 @@ Display 2
                 current: 80,
                 max: 100
             })
+        );
+    }
+
+    #[test]
+    fn a_zero_maximum_is_rejected() {
+        assert_eq!(parse_getvcp("VCP 10 C 0 0\n"), None);
+        assert_eq!(
+            parse_getvcp("VCP code 0x10 (Brightness): current value = 0, max value = 0\n"),
+            None
         );
     }
 

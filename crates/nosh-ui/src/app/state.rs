@@ -204,8 +204,9 @@ impl ShellState {
                 ..
             } => {
                 if let Some(entry) = self.brightness.iter_mut().find(|entry| entry.id == device) {
+                    // A newer value may already be waiting behind this write, so
+                    // `pending_percent` stays until the snapshot that follows.
                     entry.percent = percent;
-                    entry.pending_percent = None;
                 }
                 if origin == ChangeOrigin::User {
                     indicator = Some(IndicatorChange::Brightness(percent));
@@ -371,7 +372,7 @@ fn update_endpoint(
 
 #[cfg(test)]
 mod tests {
-    use nosh_core::{WorkspaceModel, WorkspaceMonitor};
+    use nosh_core::{BrightnessDeviceId, BrightnessKind, WorkspaceModel, WorkspaceMonitor};
 
     use super::*;
 
@@ -439,6 +440,36 @@ mod tests {
         assert!(!monitors[0].focused);
         assert_eq!(monitors[1].active_workspace.as_deref(), Some("2"));
         assert!(monitors[1].focused);
+    }
+
+    #[test]
+    fn a_finished_brightness_write_keeps_the_newer_pending_value() {
+        let id = BrightnessDeviceId::Named("panel".to_string());
+        let device = BrightnessDevice {
+            id: id.clone(),
+            kind: BrightnessKind::Internal,
+            name: "Panel".to_string(),
+            connector: None,
+            percent: 50.0,
+            pending_percent: Some(80.0),
+            available: true,
+            raw: None,
+            max_raw: None,
+            ddc_bus: None,
+            backend: None,
+        };
+        let mut state = ShellState {
+            brightness: vec![device],
+            ..Default::default()
+        };
+        state.apply_brightness(BrightnessEvent::DeviceChanged {
+            device: id,
+            percent: 60.0,
+            old: 50.0,
+            origin: ChangeOrigin::User,
+        });
+        assert_eq!(state.brightness[0].percent, 60.0);
+        assert_eq!(state.brightness[0].pending_percent, Some(80.0));
     }
 
     #[test]

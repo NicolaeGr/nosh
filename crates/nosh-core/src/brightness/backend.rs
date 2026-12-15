@@ -235,6 +235,10 @@ pub(crate) mod test_support {
         pub writes: Mutex<Vec<(BrightnessDeviceId, f64)>>,
         pub reads: Mutex<usize>,
         pub failing: Mutex<HashSet<BrightnessDeviceId>>,
+        /// Devices whose reads and writes never finish.
+        pub hanging: Mutex<HashSet<BrightnessDeviceId>>,
+        /// How long every write takes.
+        pub write_delay: std::time::Duration,
     }
 
     impl FakeBrightnessBackend {
@@ -247,6 +251,8 @@ pub(crate) mod test_support {
                 writes: Mutex::new(Vec::new()),
                 reads: Mutex::new(0),
                 failing: Mutex::new(HashSet::new()),
+                hanging: Mutex::new(HashSet::new()),
+                write_delay: std::time::Duration::ZERO,
             }
         }
 
@@ -263,6 +269,13 @@ pub(crate) mod test_support {
 
         pub async fn read_count(&self) -> usize {
             *self.reads.lock().await
+        }
+
+        async fn hang(&self, device: &BrightnessDeviceId) {
+            let hanging = self.hanging.lock().await.contains(device);
+            if hanging {
+                std::future::pending::<()>().await;
+            }
         }
 
         pub fn arc(self) -> Arc<Self> {
@@ -293,6 +306,7 @@ pub(crate) mod test_support {
             device: &BrightnessDeviceId,
         ) -> Result<BrightnessReading, BrightnessError> {
             *self.reads.lock().await += 1;
+            self.hang(device).await;
             let values = self.values.lock().await;
             let percent = values.get(device).copied().unwrap_or(50.0);
             Ok(BrightnessReading {
@@ -311,6 +325,8 @@ pub(crate) mod test_support {
                 .lock()
                 .await
                 .push((device.clone(), clamp_percent(percent)));
+            self.hang(device).await;
+            tokio::time::sleep(self.write_delay).await;
             if self.failing.lock().await.contains(device) {
                 return Err(BrightnessError::Command("write failed".to_string()));
             }

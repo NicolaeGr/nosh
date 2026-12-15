@@ -5,7 +5,8 @@
 //! permission to write sysfs directly. `busctl` is used when it is installed,
 //! with `dbus-send` as a second way to reach the same method.
 
-use std::path::PathBuf;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -19,6 +20,25 @@ use crate::error::BrightnessError;
 
 /// The device root. Tests point this at a temporary directory.
 pub const SYSFS_ROOT: &str = "/sys/class/backlight";
+/// Where the kernel lists the display connectors.
+pub const DRM_ROOT: &str = "/sys/class/drm";
+
+/// The connectors with a display attached, for example `card1-DP-1`. The
+/// kernel keeps the status up to date, so reading it does not touch a display.
+pub async fn connected_outputs(root: &Path) -> BTreeSet<String> {
+    let mut connected = BTreeSet::new();
+    let Ok(mut entries) = tokio::fs::read_dir(root).await else {
+        return connected;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        // The other entries, such as `card1`, have no status file.
+        let status = tokio::fs::read_to_string(entry.path().join("status")).await;
+        if status.is_ok_and(|status| status.trim() == "connected") {
+            connected.insert(entry.file_name().to_string_lossy().into_owned());
+        }
+    }
+    connected
+}
 
 #[derive(Debug, Clone)]
 pub struct SysfsLogindConfig {
@@ -65,6 +85,15 @@ impl SysfsLogindBackend {
         text.trim()
             .parse::<u32>()
             .map_err(|error| BrightnessError::Parse(format!("{}: {error}", path.display())))
+    }
+
+    async fn read_max(&self, name: &str) -> Result<u32, BrightnessError> {
+        match self.read_number(name, "max_brightness").await? {
+            0 => Err(BrightnessError::Unavailable(format!(
+                "{name} reports a maximum brightness of 0"
+            ))),
+            max => Ok(max),
+        }
     }
 
     async fn write_logind(&self, device: &str, raw: u32) -> Result<(), BrightnessError> {
@@ -175,19 +204,18 @@ impl BrightnessBackend for SysfsLogindBackend {
                 self.config.root.display()
             ))
         })? {
-            let metadata = entry.metadata().await.map_err(|error| {
-                BrightnessError::Unavailable(format!(
-                    "cannot read {}: {error}",
-                    entry.path().display()
-                ))
-            })?;
+            // Every entry under /sys/class/backlight is a symlink into the
+            // device tree, so follow it. A dangling link is skipped.
+            let Ok(metadata) = tokio::fs::metadata(entry.path()).await else {
+                continue;
+            };
             if !metadata.is_dir() {
                 continue;
             }
             let Some(name) = entry.file_name().to_str().map(str::to_string) else {
                 continue;
             };
-            if self.read_number(&name, "max_brightness").await.is_err() {
+            if self.read_max(&name).await.is_err() {
                 continue;
             }
             found.push(name);
@@ -219,7 +247,7 @@ impl BrightnessBackend for SysfsLogindBackend {
             });
         };
         let raw = self.read_number(name, "brightness").await?;
-        let max = self.read_number(name, "max_brightness").await?;
+        let max = self.read_max(name).await?;
         Ok(BrightnessReading {
             percent: percent_from_raw(raw, max),
             raw: Some(raw),
@@ -238,7 +266,7 @@ impl BrightnessBackend for SysfsLogindBackend {
                 device: device.stable_id(),
             });
         };
-        let max = self.read_number(name, "max_brightness").await?;
+        let max = self.read_max(name).await?;
         let raw = raw_from_percent(percent, max);
         self.write_logind(name, raw).await
     }
@@ -310,6 +338,35 @@ mod tests {
 
         let devices = backend.discover().await.unwrap();
         assert_eq!(devices.len(), 2);
+        assert_eq!(
+            devices[0].id,
+            BrightnessDeviceId::Backlight("intel_backlight".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn discovery_follows_symlinked_device_directories() {
+        let devices_dir = tempdir().unwrap();
+        backlight(devices_dir.path(), "intel_backlight", "raw", 500, 1000);
+        let class_dir = tempdir().unwrap();
+        std::os::unix::fs::symlink(
+            devices_dir.path().join("intel_backlight"),
+            class_dir.path().join("intel_backlight"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            devices_dir.path().join("missing"),
+            class_dir.path().join("dangling"),
+        )
+        .unwrap();
+
+        let backend = SysfsLogindBackend::with_config(SysfsLogindConfig {
+            root: class_dir.path().to_path_buf(),
+            ..SysfsLogindConfig::default()
+        });
+
+        let devices = backend.discover().await.unwrap();
+        assert_eq!(devices.len(), 1);
         assert_eq!(
             devices[0].id,
             BrightnessDeviceId::Backlight("intel_backlight".into())

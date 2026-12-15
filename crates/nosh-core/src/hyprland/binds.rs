@@ -521,8 +521,8 @@ fn is_ours(bind: &HyprBind) -> bool {
         return false;
     }
 
-    let program = bind.arg.split_whitespace().next().unwrap_or("");
-    Path::new(program)
+    let program = first_shell_word(&bind.arg);
+    Path::new(&program)
         .file_name()
         .and_then(|name| name.to_str())
         .is_some_and(|name| name == "nosh")
@@ -574,8 +574,55 @@ fn unbind_request(provider: ConfigProvider, chord: &Chord) -> String {
     }
 }
 
+/// Hyprland runs an `exec` command through `sh -c`, so each argument is
+/// quoted: a path with spaces or a menu id with shell characters stays one
+/// argument.
+fn shell_command(command: &[String]) -> String {
+    command
+        .iter()
+        .map(|argument| shell_quote(argument))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn shell_quote(argument: &str) -> String {
+    let plain = !argument.is_empty()
+        && argument
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_-./:@%+=,".contains(c));
+    if plain {
+        argument.to_string()
+    } else {
+        format!("'{}'", argument.replace('\'', "'\\''"))
+    }
+}
+
+/// The first word of a shell command, with quotes and escapes removed.
+fn first_shell_word(command: &str) -> String {
+    let mut word = String::new();
+    let mut chars = command.trim_start().chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => word.extend(chars.by_ref().take_while(|c| *c != '\'')),
+            '"' => {
+                while let Some(c) = chars.next() {
+                    match c {
+                        '"' => break,
+                        '\\' => word.extend(chars.next()),
+                        c => word.push(c),
+                    }
+                }
+            }
+            '\\' => word.extend(chars.next()),
+            c if c.is_whitespace() => break,
+            c => word.push(c),
+        }
+    }
+    word
+}
+
 fn bind_request(provider: ConfigProvider, spec: &BindSpec) -> String {
-    let command = spec.command.join(" ");
+    let command = shell_command(&spec.command);
     match provider {
         ConfigProvider::Hyprlang => format!(
             "keyword {} \"{}, exec, {}\"",
@@ -786,6 +833,37 @@ chord = "nope"
     }
 
     #[test]
+    fn commands_are_shell_quoted_only_where_needed() {
+        let command = vec![
+            "/opt/my apps/nosh".to_string(),
+            "menu".to_string(),
+            "it's; rm".to_string(),
+        ];
+
+        assert_eq!(
+            shell_command(&command),
+            r#"'/opt/my apps/nosh' menu 'it'\''s; rm'"#
+        );
+        assert_eq!(
+            shell_command(&["nosh".to_string(), "volume-up".to_string()]),
+            "nosh volume-up"
+        );
+    }
+
+    #[test]
+    fn a_quoted_nosh_path_with_spaces_is_ours() {
+        let quoted = bind("V", 64, "exec", "'/opt/my apps/nosh' volume-up");
+        let escaped = bind("V", 64, "exec", r#"/opt/my\ apps/nosh volume-up"#);
+        let double = bind("V", 64, "exec", r#""/opt/my apps/nosh" menu apps"#);
+        let other = bind("V", 64, "exec", "'/opt/my apps/nosher' volume-up");
+
+        assert!(is_ours(&quoted));
+        assert!(is_ours(&escaped));
+        assert!(is_ours(&double));
+        assert!(!is_ours(&other));
+    }
+
+    #[test]
     fn a_lua_description_marks_a_bind_as_ours() {
         let mut managed = bind("SPACE", 64, "__lua", "7");
         managed.has_description = true;
@@ -933,7 +1011,7 @@ chord = "nope"
             plan.requests(ConfigProvider::Lua),
             vec![
                 "eval hl.unbind(\"SUPER + SPACE\")",
-                "eval hl.bind(\"SUPER + SPACE\", hl.dsp.exec_cmd(\"notify-send \\\"hi\\\" C:\\\\tmp\"), { description = \"nosh apps\" })",
+                "eval hl.bind(\"SUPER + SPACE\", hl.dsp.exec_cmd(\"notify-send '\\\"hi\\\" C:\\\\tmp'\"), { description = \"nosh apps\" })",
             ]
         );
     }

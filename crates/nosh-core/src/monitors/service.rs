@@ -95,38 +95,21 @@ impl MonitorService {
             None
         });
 
-        let read_hyprland = MonitorCandidate::new("hyprland", {
-            let connection = connection.clone();
-            move || match &connection {
-                Some(connection) => Ok(Arc::new(HyprlandMonitorBackend::with_connection(
-                    Arc::clone(connection),
-                )) as MonitorBackendRef),
-                None => Err(BackendError::Unavailable(
-                    "HYPRLAND_INSTANCE_SIGNATURE is not set".to_string(),
-                )),
-            }
+        // Reads and writes resolve separately but share one factory, and so
+        // one Hyprland connection.
+        let hyprland = MonitorCandidate::new("hyprland", move || match &connection {
+            Some(connection) => Ok(Arc::new(HyprlandMonitorBackend::with_connection(Arc::clone(
+                connection,
+            ))) as MonitorBackendRef),
+            None => Err(BackendError::Unavailable(
+                "HYPRLAND_INSTANCE_SIGNATURE is not set".to_string(),
+            )),
         });
         let read_static = MonitorCandidate::new("static", || {
             Ok(Arc::new(StaticMonitorBackend) as MonitorBackendRef)
         });
 
-        let write_hyprland = MonitorCandidate::new("hyprland", {
-            let connection = connection.clone();
-            move || match &connection {
-                Some(connection) => Ok(Arc::new(HyprlandMonitorBackend::with_connection(
-                    Arc::clone(connection),
-                )) as MonitorBackendRef),
-                None => Err(BackendError::Unavailable(
-                    "HYPRLAND_INSTANCE_SIGNATURE is not set".to_string(),
-                )),
-            }
-        });
-
-        Self::with_candidates(
-            vec![read_hyprland, read_static],
-            vec![write_hyprland],
-            config,
-        )
+        Self::with_candidates(vec![hyprland.clone(), read_static], vec![hyprland], config)
     }
 
     pub fn with_candidates(
@@ -263,6 +246,7 @@ impl MonitorService {
                             Ok(command) => {
                                 handle_command(
                                     command,
+                                    &resolved.backend,
                                     write.as_ref(),
                                     &mut state,
                                     &events,
@@ -278,7 +262,9 @@ impl MonitorService {
                     event = watch_rx.recv() => {
                         match event {
                             Ok(MonitorBackendEvent::Layout(layout)) => {
-                                let layout = state.adopt(layout);
+                                let Some(layout) = state.adopt_changed(layout) else {
+                                    continue;
+                                };
                                 if events
                                     .send(MonitorEvent::LayoutChanged(layout))
                                     .await
@@ -365,6 +351,9 @@ struct MonitorState {
     layout: Option<MonitorLayout>,
     primary: Option<String>,
     modes: HashMap<String, LayoutPreset>,
+    /// Each monitor's scale from before `Panning` forced 1.0, restored by the
+    /// next other preset.
+    saved_scales: HashMap<String, f64>,
 }
 
 impl MonitorState {
@@ -376,8 +365,35 @@ impl MonitorState {
         layout
     }
 
+    /// Like [`Self::adopt`], but returns `None` when nothing changed.
+    fn adopt_changed(&mut self, layout: MonitorLayout) -> Option<MonitorLayout> {
+        let previous = self.layout.take();
+        let layout = self.adopt(layout);
+        (previous.as_ref() != Some(&layout)).then_some(layout)
+    }
+
     fn current(&self) -> Result<MonitorLayout, MonitorError> {
         self.layout.clone().ok_or(MonitorError::NoLayout)
+    }
+
+    /// Remembers the scales `Panning` is about to replace. A repeated
+    /// `Panning` keeps the first saved scale rather than 1.0.
+    fn save_scales(&mut self, layout: &MonitorLayout) {
+        for monitor in &layout.monitors {
+            if monitor.scale > 0.0 {
+                self.saved_scales
+                    .entry(monitor.connector().to_string())
+                    .or_insert(monitor.scale);
+            }
+        }
+    }
+
+    fn restore_scales(&self, layout: &mut MonitorLayout) {
+        for monitor in &mut layout.monitors {
+            if let Some(scale) = self.saved_scales.get(monitor.connector()) {
+                monitor.scale = *scale;
+            }
+        }
     }
 
     fn set_primary(&mut self, connector: &str) -> Result<MonitorLayout, MonitorError> {
@@ -400,6 +416,7 @@ impl MonitorState {
 
 async fn handle_command(
     command: MonitorCommand,
+    read: &MonitorBackendRef,
     write: Option<&ResolvedMonitor>,
     state: &mut MonitorState,
     events: &Emitter<MonitorEvent>,
@@ -413,19 +430,22 @@ async fn handle_command(
         },
         MonitorCommand::Apply(mut layout) => {
             let _ = layout.respect_primary(state.primary.as_deref());
-            write_and_publish(write, layout, state, events).await;
+            if write_and_publish(read, write, layout, state, events).await {
+                // An explicit layout sets its own scales.
+                state.saved_scales.clear();
+            }
         }
         MonitorCommand::SetEnabled { connector, enabled } => {
             let result = set_enabled(state, &connector, enabled);
             match result {
                 Ok(layout) => {
-                    write_and_publish(write, layout, state, events).await;
+                    write_and_publish(read, write, layout, state, events).await;
                 }
                 Err(error) => fail(events, error).await,
             }
         }
         MonitorCommand::Mode { target, mode } => {
-            apply_mode(write, state, events, &target, mode).await;
+            apply_mode(read, write, state, events, &target, mode).await;
         }
         MonitorCommand::Cycle { target, mode } => {
             let preset = match mode {
@@ -456,26 +476,32 @@ async fn handle_command(
             };
 
             if let Some(preset) = preset {
-                apply_mode(write, state, events, &target, preset).await;
+                apply_mode(read, write, state, events, &target, preset).await;
             }
         }
     }
 }
 
 async fn apply_mode(
+    read: &MonitorBackendRef,
     write: Option<&ResolvedMonitor>,
     state: &mut MonitorState,
     events: &Emitter<MonitorEvent>,
     target: &str,
     preset: LayoutPreset,
 ) {
-    let current = match state.current() {
+    let mut current = match state.current() {
         Ok(layout) => layout,
         Err(error) => {
             fail(events, error).await;
             return;
         }
     };
+    if preset == LayoutPreset::Panning {
+        state.save_scales(&current);
+    } else {
+        state.restore_scales(&mut current);
+    }
     let connector = match resolve_target(&current, target) {
         Ok(monitor) => monitor.connector().to_string(),
         Err(error) => {
@@ -491,8 +517,11 @@ async fn apply_mode(
         }
     };
 
-    if write_and_publish(write, layout, state, events).await {
+    if write_and_publish(read, write, layout, state, events).await {
         state.modes.insert(connector, preset);
+        if preset != LayoutPreset::Panning {
+            state.saved_scales.clear();
+        }
     }
 }
 
@@ -519,9 +548,12 @@ fn set_enabled(
     Ok(layout)
 }
 
-/// Sends a layout to the write backend and publishes it only after the
-/// compositor accepts every request.
+/// Sends a layout to the write backend, then publishes the layout the read
+/// backend reports. The compositor may adjust a request, and a rejected write
+/// may have changed some monitors before it failed. Returns whether the write
+/// was accepted.
 async fn write_and_publish(
+    read: &MonitorBackendRef,
     write: Option<&ResolvedMonitor>,
     layout: MonitorLayout,
     state: &mut MonitorState,
@@ -532,20 +564,30 @@ async fn write_and_publish(
         return false;
     };
 
-    match write.backend.apply(&layout).await {
+    let applied = match write.backend.apply(&layout).await {
         Ok(()) => {
             state.primary = layout.primary.clone();
-            state.layout = Some(layout.clone());
-            events
-                .send(MonitorEvent::LayoutChanged(layout))
-                .await
-                .is_ok()
+            true
         }
         Err(error) => {
             fail(events, MonitorError::Write(error.to_string())).await;
             false
         }
-    }
+    };
+
+    let published = match read.read().await {
+        Ok(actual) => state.adopt(actual),
+        Err(error) => {
+            tracing::warn!(%error, "the monitor layout could not be read after a write");
+            if !applied {
+                return false;
+            }
+            state.layout = Some(layout.clone());
+            layout
+        }
+    };
+    let _ = events.send(MonitorEvent::LayoutChanged(published)).await;
+    applied
 }
 
 async fn fail(events: &Emitter<MonitorEvent>, error: MonitorError) {
@@ -852,6 +894,74 @@ mod tests {
             Event::Monitors(MonitorEvent::ApplyFailed(message)) if message.contains("rejected")
         ));
 
+        // The compositor still reports DP-1 enabled, and that is published.
+        let event = tokio::time::timeout(Duration::from_secs(1), event_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match event {
+            Event::Monitors(MonitorEvent::LayoutChanged(layout)) => {
+                assert!(layout.monitor("DP-1").unwrap().enabled);
+            }
+            other => panic!("expected a layout change, got {other:?}"),
+        }
+
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn an_accepted_write_publishes_the_layout_the_compositor_reports() {
+        let mut read = FakeMonitorBackend::new("read", MonitorCapabilities::OBSERVE);
+        *read.read_result.lock().await = Ok(layout(vec![
+            monitor("DP-1", 0, true),
+            monitor("DP-2", 1, false),
+        ]));
+        read.watch_delay = Some(Duration::from_secs(5));
+        read.watch_result = Ok(());
+        let read = read.arc();
+
+        let write = FakeMonitorBackend::new(
+            "write",
+            MonitorCapabilities::WRITE | MonitorCapabilities::READ,
+        )
+        .arc();
+
+        let service = MonitorService::with_candidates(
+            vec![candidate("read", read)],
+            vec![candidate("write", write.clone())],
+            fast_config(),
+        );
+        let (command_tx, command_rx) = async_channel::unbounded();
+        let (event_tx, event_rx) = async_channel::unbounded();
+        let task = tokio::spawn(service.run(command_rx, event_tx));
+
+        wait_for_snapshot(&event_rx).await;
+        command_tx
+            .send(MonitorCommand::SetEnabled {
+                connector: "DP-2".to_string(),
+                enabled: false,
+            })
+            .await
+            .unwrap();
+
+        let event = tokio::time::timeout(Duration::from_secs(1), event_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match event {
+            Event::Monitors(MonitorEvent::LayoutChanged(layout)) => {
+                // The compositor kept DP-2 on, so the request is not echoed.
+                assert!(layout.monitor("DP-2").unwrap().enabled);
+            }
+            other => panic!("expected a layout change, got {other:?}"),
+        }
+        assert!(
+            !write.applied_layouts().await[0]
+                .monitor("DP-2")
+                .unwrap()
+                .enabled
+        );
+
         task.abort();
     }
 
@@ -939,11 +1049,11 @@ mod tests {
             Event::Monitors(MonitorEvent::LayoutChanged(_))
         ));
 
+        // A changed read whose own primary would be the focused DP-1.
+        let mut moved = monitor("DP-2", 1, false);
+        moved.y = 1080;
         watch_tx
-            .send(layout(vec![
-                monitor("DP-1", 0, true),
-                monitor("DP-2", 1, false),
-            ]))
+            .send(layout(vec![monitor("DP-1", 0, true), moved]))
             .await
             .unwrap();
         let event = tokio::time::timeout(Duration::from_secs(1), event_rx.recv())
@@ -1056,6 +1166,131 @@ mod tests {
             applied[0].monitor("DP-2").unwrap().mirror_of.as_deref(),
             Some("DP-1")
         );
+
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_watch_layout_is_not_published() {
+        let read = FakeMonitorBackend::new("read", MonitorCapabilities::OBSERVE);
+        let initial = layout(vec![monitor("DP-1", 0, true), monitor("DP-2", 1, false)]);
+        *read.read_result.lock().await = Ok(initial.clone());
+        let (watch_tx, watch_rx) = async_channel::unbounded();
+        *read.watch_events.lock().await = Some(watch_rx);
+        let read = read.arc();
+
+        let service =
+            MonitorService::with_candidates(vec![candidate("read", read)], vec![], fast_config());
+        let (_command_tx, command_rx) = async_channel::unbounded();
+        let (event_tx, event_rx) = async_channel::unbounded();
+        let task = tokio::spawn(service.run(command_rx, event_tx));
+        wait_for_snapshot(&event_rx).await;
+
+        watch_tx.send(initial).await.unwrap();
+        watch_tx
+            .send(layout(vec![
+                monitor("DP-1", 0, false),
+                monitor("DP-2", 1, true),
+            ]))
+            .await
+            .unwrap();
+
+        let layout = next_layout(&event_rx).await;
+        assert!(layout.monitor("DP-2").unwrap().focused);
+
+        task.abort();
+    }
+
+    async fn next_layout(events: &Receiver<Event>) -> MonitorLayout {
+        let event = tokio::time::timeout(Duration::from_secs(1), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match event {
+            Event::Monitors(MonitorEvent::LayoutChanged(layout)) => layout,
+            other => panic!("expected a layout change, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_full_cycle_restores_every_monitor_and_scale() {
+        let mut dp1 = monitor("DP-1", 0, true);
+        dp1.width = 3840;
+        dp1.height = 2160;
+        dp1.scale = 2.0;
+        let mut dp2 = monitor("DP-2", 1, false);
+        dp2.transform = Transform::Rotate90;
+        let mut hdmi = monitor("HDMI-A-1", 2, false);
+        hdmi.width = 2560;
+        hdmi.height = 1440;
+        hdmi.scale = 1.25;
+
+        // One fake reads and writes, so a read returns the last write.
+        let mut backend = FakeMonitorBackend::new(
+            "fake",
+            MonitorCapabilities::OBSERVE | MonitorCapabilities::WRITE,
+        );
+        *backend.read_result.lock().await = Ok(layout(vec![dp1, dp2, hdmi]));
+        backend.watch_delay = Some(Duration::from_secs(5));
+        backend.watch_result = Ok(());
+        backend.apply_updates_read = true;
+        let backend = backend.arc();
+
+        let service = MonitorService::with_candidates(
+            vec![candidate("fake", backend.clone())],
+            vec![candidate("fake", backend)],
+            fast_config(),
+        );
+        let (command_tx, command_rx) = async_channel::unbounded();
+        let (event_tx, event_rx) = async_channel::unbounded();
+        let task = tokio::spawn(service.run(command_rx, event_tx));
+        wait_for_snapshot(&event_rx).await;
+
+        let cycle = || MonitorCommand::Cycle {
+            target: "DP-1".to_string(),
+            mode: None,
+        };
+        command_tx
+            .send(MonitorCommand::Mode {
+                target: "DP-1".to_string(),
+                mode: LayoutPreset::Extend,
+            })
+            .await
+            .unwrap();
+        let extended = next_layout(&event_rx).await;
+
+        command_tx.send(cycle()).await.unwrap();
+        let mirrored = next_layout(&event_rx).await;
+        assert_eq!(
+            mirrored.monitor("DP-1").unwrap().mirror_of.as_deref(),
+            Some("DP-2")
+        );
+
+        command_tx.send(cycle()).await.unwrap();
+        let single = next_layout(&event_rx).await;
+        assert_eq!(single.enabled().count(), 1);
+        assert!(single.monitor("DP-1").unwrap().enabled);
+
+        command_tx.send(cycle()).await.unwrap();
+        let panned = next_layout(&event_rx).await;
+        assert_eq!(panned.enabled().count(), 3);
+        assert!(panned.monitors.iter().all(|monitor| monitor.scale == 1.0));
+
+        command_tx.send(cycle()).await.unwrap();
+        let restored = next_layout(&event_rx).await;
+        assert_eq!(restored.enabled().count(), 3);
+        assert!(restored.monitors.iter().all(|m| m.mirror_of.is_none()));
+        for connector in ["DP-1", "DP-2", "HDMI-A-1"] {
+            let before = extended.monitor(connector).unwrap();
+            let after = restored.monitor(connector).unwrap();
+            assert_eq!(after.scale, before.scale, "{connector}");
+            assert_eq!((after.x, after.y), (before.x, before.y), "{connector}");
+        }
+        assert_eq!(restored.monitor("DP-1").unwrap().scale, 2.0);
+        assert_eq!(restored.monitor("HDMI-A-1").unwrap().scale, 1.25);
+        // 3840 / 2.0, then the rotated DP-2 is 1080 wide.
+        assert_eq!(restored.monitor("DP-2").unwrap().x, 1920);
+        assert_eq!(restored.monitor("HDMI-A-1").unwrap().x, 1920 + 1080);
 
         task.abort();
     }

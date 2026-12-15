@@ -41,14 +41,14 @@ impl WorkspaceBackend for StaticWorkspaceBackend {
         })
     }
 
-    async fn move_to_monitor(&self, _workspace: &str, _monitor: &str) -> Result<(), BackendError> {
-        Err(BackendError::Unsupported {
-            backend: self.name(),
-            capability: "move",
-        })
-    }
-
-    async fn watch(&self, _events: Sender<WorkspaceBackendEvent>) -> Result<(), BackendError> {
+    async fn watch(&self, events: Sender<WorkspaceBackendEvent>) -> Result<(), BackendError> {
+        if events
+            .send(WorkspaceBackendEvent::Snapshot(WorkspaceState::default()))
+            .await
+            .is_err()
+        {
+            return Ok(());
+        }
         std::future::pending::<Result<(), BackendError>>().await
     }
 }
@@ -56,7 +56,6 @@ impl WorkspaceBackend for StaticWorkspaceBackend {
 #[derive(Debug, Clone)]
 pub struct WorkspaceServiceConfig {
     pub required: WorkspaceCapabilities,
-    pub missing_env_retry: Duration,
     pub retry: RetryPolicy,
     pub stable_connection: Duration,
     pub recovery_retry: RetryPolicy,
@@ -68,7 +67,6 @@ impl Default for WorkspaceServiceConfig {
     fn default() -> Self {
         Self {
             required: WorkspaceCapabilities::OBSERVE,
-            missing_env_retry: Duration::from_secs(2),
             retry: RetryPolicy::default(),
             stable_connection: Duration::from_secs(5),
             recovery_retry: RetryPolicy {
@@ -148,7 +146,7 @@ impl WorkspaceService {
                 Ok(resolved) => resolved,
                 Err(error) => {
                     tracing::warn!(%error, "no workspace backend is available");
-                    if wait_or_closed(&commands, self.config.missing_env_retry).await {
+                    if wait_or_closed(&commands, backoff.next_delay()).await {
                         return;
                     }
                     continue;
@@ -168,35 +166,8 @@ impl WorkspaceService {
                 }
             }
 
-            let initial = match resolved.backend.read().await {
-                Ok(state) => state,
-                Err(error) => {
-                    tracing::warn!(
-                        backend = resolved.name,
-                        %error,
-                        "initial workspace read failed"
-                    );
-                    if emit_unavailable(&events).await.is_err() {
-                        return;
-                    }
-                    if wait_or_closed(&commands, self.config.missing_env_retry).await {
-                        return;
-                    }
-                    continue;
-                }
-            };
-
-            if events
-                .send(WorkspaceEvent::Snapshot {
-                    state: initial.snapshot(),
-                    backend: resolved.name,
-                })
-                .await
-                .is_err()
-            {
-                return;
-            }
-
+            // The watch subscribes first and then sends the initial snapshot,
+            // so no change between the read and the subscription is lost.
             let (watch_tx, watch_rx) = async_channel::bounded(32);
             let backend = resolved.backend.clone();
             let mut watch = tokio::spawn(async move { backend.watch(watch_tx).await });
@@ -264,6 +235,12 @@ impl WorkspaceService {
                         }
                     }
                     result = &mut watch => {
+                        // Forward what the watch sent before it ended.
+                        while let Ok(event) = watch_rx.try_recv() {
+                            if !forward_event(&events, event, resolved.name).await {
+                                return;
+                            }
+                        }
                         match result {
                             Ok(Ok(())) => {
                                 tracing::debug!(
@@ -323,9 +300,6 @@ async fn handle_command(
 ) -> Result<(), BackendError> {
     match command {
         WorkspaceCommand::Activate(workspace) => backend.activate(&workspace).await,
-        WorkspaceCommand::MoveToMonitor { workspace, monitor } => {
-            backend.move_to_monitor(&workspace, &monitor).await
-        }
     }
 }
 
@@ -460,7 +434,6 @@ mod tests {
     fn fast_config() -> WorkspaceServiceConfig {
         WorkspaceServiceConfig {
             required: WorkspaceCapabilities::OBSERVE,
-            missing_env_retry: Duration::from_millis(5),
             retry: RetryPolicy {
                 initial: Duration::from_millis(5),
                 max: Duration::from_millis(20),

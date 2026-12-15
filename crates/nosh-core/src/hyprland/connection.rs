@@ -17,7 +17,7 @@ use crate::error::{BackendError, PathError};
 use crate::hyprland::client::HyprlandClient;
 use crate::hyprland::dispatch::{detect_provider, format_dispatch, ConfigProvider, Dispatch};
 use crate::hyprland::events::{parse_event, HyprlandEvent};
-use crate::hyprland::json::{HyprBind, HyprStatus, HyprVersion};
+use crate::hyprland::json::{HyprBind, HyprStatus};
 use crate::paths::HyprlandPaths;
 
 const EVENT_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -120,10 +120,26 @@ impl Hyprland {
         self.events.subscribe()
     }
 
+    /// Queries the provider and caches it. When Hyprland does not answer,
+    /// this returns hyprlang without caching it, so the next call asks again.
     pub async fn refresh_provider(&self) -> ConfigProvider {
-        let provider = self.query_provider().await;
+        match self.try_refresh_provider().await {
+            Ok(provider) => provider,
+            Err(error) => {
+                tracing::debug!(%error, "Hyprland status query failed; assuming hyprlang");
+                ConfigProvider::Hyprlang
+            }
+        }
+    }
+
+    /// Queries `j/status` and caches the provider. A failed query is an error
+    /// and leaves the cache empty.
+    pub async fn try_refresh_provider(&self) -> Result<ConfigProvider, BackendError> {
+        let status: HyprStatus = self.client.query_json("j/status").await?;
+        let provider = detect_provider(status.config_provider.as_deref());
+        tracing::debug!(?provider, "detected Hyprland config provider");
         *self.provider.write().await = Some(provider);
-        provider
+        Ok(provider)
     }
 
     pub async fn invalidate_provider(&self) {
@@ -136,32 +152,6 @@ impl Hyprland {
         }
 
         self.refresh_provider().await
-    }
-
-    async fn query_provider(&self) -> ConfigProvider {
-        let status: Option<HyprStatus> = match self.client.query_json("j/status").await {
-            Ok(status) => Some(status),
-            Err(error) => {
-                tracing::debug!(%error, "Hyprland status query failed");
-                None
-            }
-        };
-        let version: Option<HyprVersion> = match self.client.query_json("j/version").await {
-            Ok(version) => Some(version),
-            Err(error) => {
-                tracing::debug!(%error, "Hyprland version query failed");
-                None
-            }
-        };
-
-        let provider = detect_provider(
-            status
-                .as_ref()
-                .and_then(|status| status.config_provider.as_deref()),
-            version.as_ref().map(|version| version.tag.as_str()),
-        );
-        tracing::debug!(?provider, "detected Hyprland config provider");
-        provider
     }
 
     pub async fn request(&self, request: &str) -> Result<String, BackendError> {
@@ -211,11 +201,14 @@ fn expect_ok(request: &str, response: String) -> Result<(), BackendError> {
     }
 }
 
-async fn read_events(connection: Weak<Hyprland>) {
+/// Reads the event socket for as long as the connection is alive. The reader
+/// holds only a weak reference while it waits, so dropping the last
+/// [`Hyprland`] stops it at the next event or reconnect.
+async fn read_events(weak: Weak<Hyprland>) {
     let mut backoff = Backoff::new(RetryPolicy::default(), BACKOFF_SEED);
 
     loop {
-        let Some(connection) = connection.upgrade() else {
+        let Some(connection) = weak.upgrade() else {
             return;
         };
 
@@ -243,16 +236,32 @@ async fn read_events(connection: Weak<Hyprland>) {
         connection.state.send_replace(HyprlandState::Ready);
         backoff.reset();
         let _ = connection.events.send(HyprlandEvent::Connected);
+        drop(connection);
 
-        let mut lines = BufReader::new(stream).lines();
+        let mut reader = BufReader::new(stream);
+        let mut buffer = Vec::new();
         loop {
-            match lines.next_line().await {
-                Ok(Some(line)) => {
+            buffer.clear();
+            // Read bytes, not a `String`: a window title with invalid UTF-8
+            // must not end the event stream.
+            let read = reader.read_until(b'\n', &mut buffer).await;
+            let Some(connection) = weak.upgrade() else {
+                return;
+            };
+            match read {
+                Ok(0) => {
+                    tracing::debug!("Hyprland event socket closed");
+                    connection.state.send_replace(HyprlandState::Lost);
+                    break;
+                }
+                Ok(_) => {
+                    let line = String::from_utf8_lossy(&buffer);
+                    let line = line.trim_end_matches(['\r', '\n']);
                     if line.trim().is_empty() {
                         continue;
                     }
 
-                    let event = match parse_event(&line) {
+                    let event = match parse_event(line) {
                         Ok(event) => event,
                         Err(error) => {
                             tracing::debug!(%error, line, "ignoring malformed Hyprland event");
@@ -266,11 +275,6 @@ async fn read_events(connection: Weak<Hyprland>) {
 
                     let _ = connection.events.send(event);
                 }
-                Ok(None) => {
-                    tracing::debug!("Hyprland event socket closed");
-                    connection.state.send_replace(HyprlandState::Lost);
-                    break;
-                }
                 Err(error) => {
                     tracing::debug!(%error, "cannot read the Hyprland event socket");
                     connection.state.send_replace(HyprlandState::Lost);
@@ -279,7 +283,6 @@ async fn read_events(connection: Weak<Hyprland>) {
             }
         }
 
-        drop(connection);
         tokio::time::sleep(backoff.next_delay()).await;
     }
 }
@@ -336,6 +339,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn invalid_utf8_in_an_event_does_not_end_the_stream() {
+        let directory = tempfile::tempdir().unwrap();
+        let listener = UnixListener::bind(&paths(&directory).event_socket).unwrap();
+        let connection = Hyprland::connect(paths(&directory));
+        let mut events = connection.events();
+
+        let (mut stream, _) = listener.accept().await.unwrap();
+        stream
+            .write_all(b"windowtitlev2>>abc,bad \xff title\nworkspacev2>>2,2\n")
+            .await
+            .unwrap();
+        stream.flush().await.unwrap();
+
+        assert_eq!(
+            next_event(&mut events).await,
+            HyprlandEvent::WindowTitle {
+                address: "abc".to_string(),
+                title: "bad \u{fffd} title".to_string(),
+            }
+        );
+        assert_eq!(
+            next_event(&mut events).await,
+            HyprlandEvent::Workspace {
+                id: 2,
+                name: "2".to_string(),
+            }
+        );
+    }
+
+    #[tokio::test]
     async fn the_state_goes_ready_then_lost_when_the_peer_drops() {
         let directory = tempfile::tempdir().unwrap();
         let listener = UnixListener::bind(&paths(&directory).event_socket).unwrap();
@@ -361,6 +394,65 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_reader_stops_after_the_connection_is_dropped() {
+        let directory = tempfile::tempdir().unwrap();
+        let listener = UnixListener::bind(&paths(&directory).event_socket).unwrap();
+        let connection = Hyprland::connect(paths(&directory));
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut state = connection.state();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while *state.borrow_and_update() != HyprlandState::Ready {
+                state.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+
+        drop(connection);
+        stream.write_all(b"workspacev2>>1,1\n").await.unwrap();
+
+        let mut buffer = [0u8; 8];
+        let read = tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::io::AsyncReadExt::read(&mut stream, &mut buffer),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(read, 0, "the reader should close the socket");
+    }
+
+    #[tokio::test]
+    async fn a_failed_provider_query_is_not_cached() {
+        let directory = tempfile::tempdir().unwrap();
+        let connection = Hyprland::connect(paths(&directory));
+
+        assert_eq!(
+            connection.refresh_provider().await,
+            ConfigProvider::Hyprlang
+        );
+        assert!(connection.provider.read().await.is_none());
+        assert!(connection.try_refresh_provider().await.is_err());
+
+        let listener = UnixListener::bind(&paths(&directory).command_socket).unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buffer = [0u8; 64];
+            let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut buffer)
+                .await
+                .unwrap();
+            stream
+                .write_all(br#"{"configProvider":"lua"}"#)
+                .await
+                .unwrap();
+        });
+
+        assert_eq!(connection.provider().await, ConfigProvider::Lua);
+        assert_eq!(*connection.provider.read().await, Some(ConfigProvider::Lua));
+        server.await.unwrap();
     }
 
     #[tokio::test]

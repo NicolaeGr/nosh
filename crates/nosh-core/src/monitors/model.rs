@@ -8,9 +8,6 @@ bitflags! {
         const READ = 1 << 0;
         const WATCH = 1 << 1;
         const WRITE = 1 << 2;
-        const MIRROR = 1 << 3;
-        const ENABLE = 1 << 4;
-        const SET_PRIMARY = 1 << 5;
     }
 }
 
@@ -78,6 +75,12 @@ impl Transform {
     pub const fn is_flipped(self) -> bool {
         self.value() >= 4
     }
+
+    /// Whether the transform turns the output by 90 or 270 degrees, which
+    /// swaps its width and height.
+    pub const fn is_rotated(self) -> bool {
+        self.value() % 2 == 1
+    }
 }
 
 /// One monitor, in physical pixels plus the logical scale.
@@ -102,29 +105,40 @@ impl MonitorModel {
         &self.id.connector
     }
 
-    /// The width used for layout arithmetic, in logical pixels.
+    /// The width used for layout arithmetic, in logical pixels: scaled, and
+    /// swapped with the height when the monitor is rotated.
     pub fn logical_width(&self) -> f64 {
-        if self.scale > 0.0 {
-            self.width as f64 / self.scale
+        let width = if self.transform.is_rotated() {
+            self.height
         } else {
-            self.width as f64
-        }
+            self.width
+        };
+        self.unscale(width)
     }
 
     pub fn logical_height(&self) -> f64 {
-        if self.scale > 0.0 {
-            self.height as f64 / self.scale
+        let height = if self.transform.is_rotated() {
+            self.width
         } else {
-            self.height as f64
+            self.height
+        };
+        self.unscale(height)
+    }
+
+    fn unscale(&self, pixels: i32) -> f64 {
+        if self.scale > 0.0 {
+            pixels as f64 / self.scale
+        } else {
+            pixels as f64
         }
     }
 
-    /// Center in compositor coordinates. Placement scores raw geometry, not
-    /// logical geometry.
+    /// Center in compositor coordinates. Positions are logical, so the extent
+    /// is the logical size.
     pub fn center(&self) -> (f64, f64) {
         (
-            self.x as f64 + self.width as f64 / 2.0,
-            self.y as f64 + self.height as f64 / 2.0,
+            self.x as f64 + self.logical_width() / 2.0,
+            self.y as f64 + self.logical_height() / 2.0,
         )
     }
 }
@@ -308,6 +322,29 @@ mod tests {
 
         assert_eq!(monitor.logical_width(), 1920.0);
         assert_eq!(monitor.logical_height(), 1080.0);
+    }
+
+    #[test]
+    fn logical_size_swaps_for_a_rotated_monitor() {
+        let mut monitor = monitor("DP-1", 0, true, false);
+        monitor.width = 2560;
+        monitor.height = 1440;
+        monitor.scale = 2.0;
+
+        for transform in [
+            Transform::Rotate90,
+            Transform::Rotate270,
+            Transform::Flipped90,
+            Transform::Flipped270,
+        ] {
+            monitor.transform = transform;
+            assert_eq!(monitor.logical_width(), 720.0);
+            assert_eq!(monitor.logical_height(), 1280.0);
+        }
+
+        monitor.transform = Transform::Flipped180;
+        assert_eq!(monitor.logical_width(), 1280.0);
+        assert_eq!(monitor.logical_height(), 720.0);
     }
 
     #[test]

@@ -92,6 +92,19 @@ impl ShellState {
                 for item in &mut snapshot.workspaces {
                     item.focused = workspace.as_deref() == Some(item.id.as_str());
                 }
+                // The focused workspace is now the one its monitor shows.
+                let connector = workspace
+                    .as_deref()
+                    .and_then(|id| snapshot.workspace(id))
+                    .and_then(|item| item.monitor.clone());
+                if let Some(connector) = connector {
+                    for monitor in &mut snapshot.monitors {
+                        monitor.focused = monitor.connector == connector;
+                        if monitor.focused {
+                            monitor.active_workspace = workspace.clone();
+                        }
+                    }
+                }
                 snapshot.focused_workspace = workspace;
             }
             WorkspaceEvent::UrgentChanged { workspace, urgent } => {
@@ -358,7 +371,7 @@ fn update_endpoint(
 
 #[cfg(test)]
 mod tests {
-    use nosh_core::{WorkspaceCapabilities, WorkspaceModel, WorkspaceMonitor};
+    use nosh_core::{WorkspaceModel, WorkspaceMonitor};
 
     use super::*;
 
@@ -367,11 +380,8 @@ mod tests {
             id: id.to_string(),
             name: id.to_string(),
             monitor: Some(monitor.to_string()),
-            special: false,
-            has_fullscreen: false,
             focused: false,
             urgent: false,
-            capabilities: WorkspaceCapabilities::OBSERVE,
         }
     }
 
@@ -380,6 +390,7 @@ mod tests {
             id: 0,
             connector: connector.to_string(),
             focused,
+            active_workspace: None,
         }
     }
 
@@ -410,6 +421,24 @@ mod tests {
             menu: Some(TrayMenu::default()),
         });
         assert!(state.tray_menus.is_empty());
+    }
+
+    #[test]
+    fn focus_makes_the_workspace_its_monitors_active_one() {
+        let mut state = ShellState::default();
+        state.workspaces.workspaces = vec![workspace("1", "DP-1"), workspace("2", "DP-2")];
+        state.workspaces.monitors = vec![monitor("DP-1", true), monitor("DP-2", false)];
+        state.workspaces.monitors[0].active_workspace = Some("1".to_string());
+
+        state.apply_workspaces(WorkspaceEvent::FocusedChanged {
+            workspace: Some("2".to_string()),
+        });
+
+        let monitors = &state.workspaces.monitors;
+        assert_eq!(monitors[0].active_workspace.as_deref(), Some("1"));
+        assert!(!monitors[0].focused);
+        assert_eq!(monitors[1].active_workspace.as_deref(), Some("2"));
+        assert!(monitors[1].focused);
     }
 
     #[test]

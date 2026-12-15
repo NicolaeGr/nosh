@@ -26,9 +26,8 @@ pub trait WorkspaceBackend: Send + Sync {
 
     async fn activate(&self, workspace: &str) -> Result<(), BackendError>;
 
-    async fn move_to_monitor(&self, workspace: &str, monitor: &str) -> Result<(), BackendError>;
-
-    /// Runs until the connection fails or the receiver closes.
+    /// Subscribes to changes, sends a snapshot of the current state, then
+    /// sends updates. Runs until the connection fails or the receiver closes.
     async fn watch(&self, events: Sender<WorkspaceBackendEvent>) -> Result<(), BackendError>;
 }
 
@@ -108,16 +107,16 @@ pub(crate) mod test_support {
             Ok(())
         }
 
-        async fn move_to_monitor(
-            &self,
-            _workspace: &str,
-            _monitor: &str,
-        ) -> Result<(), BackendError> {
-            Ok(())
-        }
-
-        async fn watch(&self, _events: Sender<WorkspaceBackendEvent>) -> Result<(), BackendError> {
+        async fn watch(&self, events: Sender<WorkspaceBackendEvent>) -> Result<(), BackendError> {
             self.watches.fetch_add(1, Ordering::SeqCst);
+            let state = self.read().await?;
+            if events
+                .send(WorkspaceBackendEvent::Snapshot(state))
+                .await
+                .is_err()
+            {
+                return Ok(());
+            }
             if let Some(delay) = self.watch_delay {
                 tokio::time::sleep(delay).await;
             }

@@ -10,8 +10,8 @@ pub use backend::{WorkspaceBackend, WorkspaceBackendEvent, WorkspaceBackendRef};
 pub use model::WorkspaceCommand;
 pub use model::WorkspaceEvent;
 pub use model::{
-    normalize_address, sort_workspaces, WorkspaceCapabilities, WorkspaceModel, WorkspaceMonitor,
-    WorkspaceSnapshot,
+    compare_workspaces, normalize_address, sort_workspaces, WorkspaceCapabilities, WorkspaceModel,
+    WorkspaceMonitor, WorkspaceSnapshot,
 };
 pub use resolver::{resolve_workspace, ResolvedWorkspace, WorkspaceCandidate};
 pub use service::{StaticWorkspaceBackend, WorkspaceService, WorkspaceServiceConfig};

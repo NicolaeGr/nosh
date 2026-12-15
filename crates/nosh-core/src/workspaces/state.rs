@@ -96,20 +96,10 @@ impl WorkspaceState {
 
         true
     }
-
-    pub fn remove_workspace(&mut self, id: &str) {
-        self.workspaces.retain(|workspace| workspace.id != id);
-        self.urgent.remove(id);
-        if self.focused_workspace.as_deref() == Some(id) {
-            self.focused_workspace = None;
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::workspaces::model::WorkspaceCapabilities;
-
     use super::*;
 
     fn workspace(id: &str) -> WorkspaceModel {
@@ -117,11 +107,8 @@ mod tests {
             id: id.to_string(),
             name: id.to_string(),
             monitor: Some("DP-1".to_string()),
-            special: false,
-            has_fullscreen: false,
             focused: false,
             urgent: false,
-            capabilities: WorkspaceCapabilities::all(),
         }
     }
 
@@ -142,6 +129,7 @@ mod tests {
                 id: 0,
                 connector: "DP-1".to_string(),
                 focused: true,
+                active_workspace: Some("2".to_string()),
             }],
             clients(&[]),
             Some("2".to_string()),
@@ -228,23 +216,6 @@ mod tests {
         assert!(state.urgent.is_empty());
         assert!(!state.workspaces[1].urgent);
         assert!(state.workspaces[1].focused);
-    }
-
-    #[test]
-    fn removing_a_workspace_clears_its_urgent_key() {
-        let mut state = WorkspaceState::default();
-        state.replace(
-            vec![workspace("1"), workspace("2")],
-            vec![],
-            clients(&[("abc", "2")]),
-            Some("1".to_string()),
-        );
-        state.apply_urgent("abc");
-
-        state.remove_workspace("2");
-
-        assert!(state.urgent.is_empty());
-        assert!(state.workspaces.iter().all(|work| work.id != "2"));
     }
 
     #[test]

@@ -54,12 +54,13 @@ impl FromStr for Corner {
     }
 }
 
-/// The placement score for a corner. Higher scores win.
+/// The placement score for a corner, in logical coordinates. Higher scores
+/// win.
 pub fn score(monitor: &MonitorModel, corner: Corner) -> i64 {
     let left = monitor.x as i64;
     let top = monitor.y as i64;
-    let right = (monitor.x + monitor.width) as i64;
-    let bottom = (monitor.y + monitor.height) as i64;
+    let right = (monitor.x as f64 + monitor.logical_width()).round() as i64;
+    let bottom = (monitor.y as f64 + monitor.logical_height()).round() as i64;
 
     match corner {
         Corner::TopLeft => -left * 2 - top,
@@ -127,7 +128,7 @@ pub fn select_monitor<'a>(
     match policy {
         MonitorPolicy::Farthest => farthest(layout, &candidates, corner),
         MonitorPolicy::Primary => primary(layout, &candidates),
-        MonitorPolicy::Current => current(layout, &candidates),
+        MonitorPolicy::Current => current(&candidates),
         MonitorPolicy::Named(connector) => candidates
             .into_iter()
             .find(|monitor| monitor.connector() == connector),
@@ -205,10 +206,7 @@ fn primary<'a>(
         .or_else(|| candidates.first().copied())
 }
 
-fn current<'a>(
-    _layout: &MonitorLayout,
-    candidates: &[&'a MonitorModel],
-) -> Option<&'a MonitorModel> {
+fn current<'a>(candidates: &[&'a MonitorModel]) -> Option<&'a MonitorModel> {
     candidates
         .iter()
         .copied()
@@ -289,6 +287,30 @@ mod tests {
         assert_eq!(choose(Corner::TopRight), "TOP-RIGHT");
         assert_eq!(choose(Corner::BottomLeft), "BOTTOM-LEFT");
         assert_eq!(choose(Corner::BottomRight), "BOTTOM-RIGHT");
+    }
+
+    #[test]
+    fn the_score_uses_the_logical_size() {
+        let mut scaled = monitor("DP-1", 0, 0, 3840, 2160);
+        scaled.scale = 2.0;
+        assert_eq!(score(&scaled, Corner::BottomRight), 1920 * 2 + 1080);
+
+        let mut rotated = monitor("DP-2", 0, 0, 1920, 1080);
+        rotated.transform = Transform::Rotate270;
+        assert_eq!(score(&rotated, Corner::BottomRight), 1080 * 2 + 1920);
+    }
+
+    #[test]
+    fn a_scaled_monitor_does_not_win_by_its_physical_size() {
+        // DP-1 is 1920 logical pixels wide; DP-2 sits to its right.
+        let mut left = monitor("DP-1", 0, 0, 3840, 2160);
+        left.scale = 2.0;
+        let right = monitor("DP-2", 1920, 0, 1280, 1080);
+        let layout = layout(vec![left, right], "DP-1");
+
+        let chosen = select_monitor(&layout, Corner::TopRight, &MonitorPolicy::Farthest).unwrap();
+
+        assert_eq!(chosen.connector(), "DP-2");
     }
 
     #[test]

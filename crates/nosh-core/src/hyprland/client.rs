@@ -74,8 +74,11 @@ impl HyprlandClient {
         })?
         .map_err(|error| BackendError::Request(error.to_string()))?;
 
-        String::from_utf8(response)
-            .map_err(|error| BackendError::Request(format!("response is not UTF-8: {error}")))
+        // A window title can hold invalid UTF-8; keep the rest of the response.
+        Ok(match String::from_utf8(response) {
+            Ok(response) => response,
+            Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
+        })
     }
 
     pub async fn query_json<T>(&self, request: &str) -> Result<T, BackendError>

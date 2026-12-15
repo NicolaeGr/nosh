@@ -1,15 +1,9 @@
 //! Dispatch formatting for the two Hyprland config providers.
 //!
-//! Provider detection uses `configProvider` from `j/status` when it is present.
-//! Older or stripped responses fall back to a version table.
-
-/// Hyprland releases at or above this version use Lua when `j/status` has no
-/// `configProvider`. Change the cutoff here.
-pub const LUA_PROVIDER_MIN_VERSION: Version = Version {
-    major: 0,
-    minor: 50,
-    patch: 0,
-};
+//! The provider comes from `configProvider` in `j/status`. Hyprland builds
+//! that predate the Lua config do not report the key, so a missing or unknown
+//! value means hyprlang. The version is not used: a Lua-capable release can
+//! still run a hyprlang config.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfigProvider {
@@ -25,45 +19,13 @@ impl ConfigProvider {
             _ => None,
         }
     }
-
-    pub fn from_version(tag: &str) -> Self {
-        match Version::parse(tag) {
-            Some(version) if version >= LUA_PROVIDER_MIN_VERSION => Self::Lua,
-            _ => Self::Hyprlang,
-        }
-    }
 }
 
-/// Chooses the provider from `j/status`, then the version tag, then hyprlang.
-pub fn detect_provider(config_provider: Option<&str>, version_tag: Option<&str>) -> ConfigProvider {
+/// Chooses the provider from `configProvider` in `j/status`, else hyprlang.
+pub fn detect_provider(config_provider: Option<&str>) -> ConfigProvider {
     config_provider
         .and_then(ConfigProvider::parse)
-        .or_else(|| version_tag.map(ConfigProvider::from_version))
         .unwrap_or(ConfigProvider::Hyprlang)
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Version {
-    pub major: u32,
-    pub minor: u32,
-    pub patch: u32,
-}
-
-impl Version {
-    pub fn parse(tag: &str) -> Option<Self> {
-        let tag = tag.trim().trim_start_matches('v');
-        let core = tag.split(['-', '+']).next()?;
-        let mut parts = core.split('.');
-        let major = parts.next()?.parse().ok()?;
-        let minor = parts.next().unwrap_or("0").parse().ok()?;
-        let patch = parts.next().unwrap_or("0").parse().ok()?;
-
-        Some(Self {
-            major,
-            minor,
-            patch,
-        })
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -344,64 +306,15 @@ mod tests {
     }
 
     #[test]
-    fn status_provider_wins_over_the_version() {
-        assert_eq!(
-            detect_provider(Some("hyprlang"), Some("v0.60.0")),
-            ConfigProvider::Hyprlang
-        );
-        assert_eq!(
-            detect_provider(Some("lua"), Some("v0.40.0")),
-            ConfigProvider::Lua
-        );
+    fn the_status_provider_is_used() {
+        assert_eq!(detect_provider(Some("hyprlang")), ConfigProvider::Hyprlang);
+        assert_eq!(detect_provider(Some("lua")), ConfigProvider::Lua);
+        assert_eq!(detect_provider(Some(" Lua ")), ConfigProvider::Lua);
     }
 
     #[test]
-    fn an_unknown_status_provider_falls_back_to_the_version() {
-        assert_eq!(
-            detect_provider(Some("something"), Some("v0.60.0")),
-            ConfigProvider::Lua
-        );
-        assert_eq!(
-            detect_provider(None, Some("v0.40.0")),
-            ConfigProvider::Hyprlang
-        );
-    }
-
-    #[test]
-    fn a_missing_provider_and_version_defaults_to_hyprlang() {
-        assert_eq!(detect_provider(None, None), ConfigProvider::Hyprlang);
-        assert_eq!(
-            detect_provider(None, Some("not-a-version")),
-            ConfigProvider::Hyprlang
-        );
-    }
-
-    #[test]
-    fn versions_parse_with_or_without_a_prefix() {
-        assert_eq!(
-            Version::parse("v0.50.1"),
-            Some(Version {
-                major: 0,
-                minor: 50,
-                patch: 1
-            })
-        );
-        assert_eq!(
-            Version::parse("0.50"),
-            Some(Version {
-                major: 0,
-                minor: 50,
-                patch: 0
-            })
-        );
-        assert_eq!(
-            Version::parse("0.50.1-abc+def"),
-            Some(Version {
-                major: 0,
-                minor: 50,
-                patch: 1
-            })
-        );
-        assert_eq!(Version::parse("unknown"), None);
+    fn a_missing_or_unknown_provider_defaults_to_hyprlang() {
+        assert_eq!(detect_provider(None), ConfigProvider::Hyprlang);
+        assert_eq!(detect_provider(Some("something")), ConfigProvider::Hyprlang);
     }
 }

@@ -46,10 +46,11 @@ pub enum HyprlandEvent {
     CloseWindow {
         address: String,
     },
+    /// `movewindowv2>>ADDRESS,WORKSPACEID,WORKSPACENAME`.
     MoveWindow {
         address: String,
+        workspace_id: i64,
         workspace: String,
-        monitor: String,
     },
     Urgent {
         address: String,
@@ -126,11 +127,19 @@ pub fn parse_event(line: &str) -> Result<HyprlandEvent, EventParseError> {
             })
         }
         "moveworkspacev2" => {
-            let parts = fields(name, payload, 3)?;
+            // A workspace name can hold commas; the monitor name cannot.
+            let (id, rest) = two(name, payload)?;
+            let (workspace, monitor) =
+                rest.rsplit_once(',')
+                    .ok_or_else(|| EventParseError::Fields {
+                        event: name.to_string(),
+                        expected: 3,
+                        got: 2,
+                    })?;
             Ok(HyprlandEvent::MoveWorkspace {
-                id: integer(name, parts[0])?,
-                name: parts[1].to_string(),
-                monitor: parts[2].to_string(),
+                id: integer(name, id)?,
+                name: workspace.to_string(),
+                monitor: monitor.to_string(),
             })
         }
         "renameworkspace" => {
@@ -141,7 +150,7 @@ pub fn parse_event(line: &str) -> Result<HyprlandEvent, EventParseError> {
             })
         }
         "activespecial" => {
-            let (special, monitor) = match payload.split_once(',') {
+            let (special, monitor) = match payload.rsplit_once(',') {
                 Some((special, monitor)) => (special, monitor),
                 None => (payload, ""),
             };
@@ -169,8 +178,8 @@ pub fn parse_event(line: &str) -> Result<HyprlandEvent, EventParseError> {
             let parts = fields(name, payload, 3)?;
             Ok(HyprlandEvent::MoveWindow {
                 address: crate::workspaces::model::normalize_address(parts[0]),
-                workspace: parts[1].to_string(),
-                monitor: parts[2].to_string(),
+                workspace_id: integer(name, parts[1])?,
+                workspace: parts[2].to_string(),
             })
         }
         "urgent" => {
@@ -337,6 +346,14 @@ mod tests {
             }
         );
         assert_eq!(
+            parse_event("moveworkspacev2>>-1337,web, mail,DP-2").unwrap(),
+            HyprlandEvent::MoveWorkspace {
+                id: -1337,
+                name: "web, mail".to_string(),
+                monitor: "DP-2".to_string()
+            }
+        );
+        assert_eq!(
             parse_event("renameworkspace>>2,web").unwrap(),
             HyprlandEvent::RenameWorkspace {
                 id: 2,
@@ -355,9 +372,9 @@ mod tests {
             }
         );
         assert_eq!(
-            parse_event("activespecial>>special:magic,DP-1").unwrap(),
+            parse_event("activespecial>>special:a,b,DP-1").unwrap(),
             HyprlandEvent::ActiveSpecial {
-                name: "special:magic".to_string(),
+                name: "special:a,b".to_string(),
                 monitor: "DP-1".to_string()
             }
         );
@@ -397,11 +414,11 @@ mod tests {
             }
         );
         assert_eq!(
-            parse_event("movewindowv2>>0xABC,2,DP-1").unwrap(),
+            parse_event("movewindowv2>>0xABC,-1337,web, mail").unwrap(),
             HyprlandEvent::MoveWindow {
                 address: "abc".to_string(),
-                workspace: "2".to_string(),
-                monitor: "DP-1".to_string()
+                workspace_id: -1337,
+                workspace: "web, mail".to_string()
             }
         );
     }

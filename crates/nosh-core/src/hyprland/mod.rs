@@ -13,8 +13,7 @@ pub use connection::{Hyprland, HyprlandState};
 pub use dispatch::{ConfigProvider, Dispatch};
 pub use events::{parse_event, HyprlandEvent};
 pub use json::{
-    build_workspace_state, HyprBind, HyprClient, HyprMonitor, HyprStatus, HyprVersion,
-    HyprWorkspace,
+    build_workspace_state, HyprBind, HyprClient, HyprMonitor, HyprStatus, HyprWorkspace,
 };
 pub use monitor::HyprlandMonitorBackend;
 pub use workspace::HyprlandWorkspaceBackend;

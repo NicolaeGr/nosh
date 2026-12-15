@@ -168,6 +168,14 @@ window.Bar.secondary-instance {
     background-color: alpha(@accent_bg_color, 0.3);
 }
 
+/* The workspace a monitor shows while another monitor has focus. */
+.Workspaces button.active:not(.focused) {
+    color: @bar_ink;
+    opacity: 1;
+    border-left-color: alpha(@accent_bg_color, 0.55);
+    border-bottom-color: alpha(@accent_bg_color, 0.55);
+}
+
 .Workspaces button.urgent {
     border-right-color: @error_color;
     border-top-color: @error_color;

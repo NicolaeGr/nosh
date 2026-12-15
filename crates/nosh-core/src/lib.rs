@@ -168,7 +168,7 @@ pub use tray::{
 pub use workspaces::WorkspaceCommand;
 pub use workspaces::WorkspaceEvent;
 pub use workspaces::{
-    normalize_address, resolve_workspace, sort_workspaces, ResolvedWorkspace,
+    compare_workspaces, normalize_address, resolve_workspace, sort_workspaces, ResolvedWorkspace,
     StaticWorkspaceBackend, WorkspaceBackend, WorkspaceBackendEvent, WorkspaceBackendRef,
     WorkspaceCandidate, WorkspaceCapabilities, WorkspaceModel, WorkspaceMonitor, WorkspaceService,
     WorkspaceServiceConfig, WorkspaceSnapshot, WorkspaceState,

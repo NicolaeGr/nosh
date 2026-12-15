@@ -148,6 +148,8 @@ pub(crate) mod test_support {
         pub apply_result: Mutex<Result<(), BackendError>>,
         pub applied: Mutex<Vec<MonitorLayout>>,
         pub watch_events: Mutex<Option<Receiver<MonitorLayout>>>,
+        /// An accepted write becomes the next read, like a compositor.
+        pub apply_updates_read: bool,
     }
 
     impl FakeMonitorBackend {
@@ -163,6 +165,7 @@ pub(crate) mod test_support {
                 apply_result: Mutex::new(Ok(())),
                 applied: Mutex::new(Vec::new()),
                 watch_events: Mutex::new(None),
+                apply_updates_read: false,
             }
         }
 
@@ -219,7 +222,11 @@ pub(crate) mod test_support {
 
         async fn apply(&self, layout: &MonitorLayout) -> Result<(), BackendError> {
             self.applied.lock().await.push(layout.clone());
-            self.apply_result.lock().await.clone()
+            let result = self.apply_result.lock().await.clone();
+            if result.is_ok() && self.apply_updates_read {
+                *self.read_result.lock().await = Ok(layout.clone());
+            }
+            result
         }
     }
 }

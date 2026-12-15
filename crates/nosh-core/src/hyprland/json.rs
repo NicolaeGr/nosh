@@ -1,13 +1,17 @@
 //! Hyprland JSON shapes and conversion to core models.
+//!
+//! Hyprland mixes key styles: most keys are camelCase, but some are all
+//! lowercase (`hasfullscreen`, `lastwindow`), end in an upper-case `ID`
+//! (`monitorID`, `focusHistoryID`) or use snake case (`catch_all`). Every
+//! struct defaults to camelCase and renames the exceptions explicitly; the
+//! tests parse samples captured from `hyprctl -j` on Hyprland 0.57.
 
 use std::collections::{BTreeMap, HashMap};
 
 use serde::Deserialize;
 
 use crate::monitors::{MonitorId, MonitorLayout, MonitorModel, Transform};
-use crate::workspaces::model::{
-    normalize_address, WorkspaceCapabilities, WorkspaceModel, WorkspaceMonitor,
-};
+use crate::workspaces::model::{normalize_address, WorkspaceModel, WorkspaceMonitor};
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -38,9 +42,12 @@ pub struct HyprMonitor {
 pub struct HyprWorkspace {
     pub id: i64,
     pub name: String,
+    #[serde(rename = "monitorID")]
     pub monitor_id: i32,
     pub monitor: Option<String>,
+    #[serde(rename = "hasfullscreen")]
     pub has_fullscreen: bool,
+    #[serde(rename = "lastwindow")]
     pub last_window: String,
     pub windows: i32,
 }
@@ -58,13 +65,15 @@ pub struct HyprClient {
     pub title: String,
     pub initial_class: String,
     pub initial_title: String,
-    pub pid: u32,
+    /// Hyprland reports `-1` for a client without a known process.
+    pub pid: i32,
     pub xwayland: bool,
     pub pinned: bool,
     pub fullscreen: i32,
     pub fullscreen_client: i32,
     pub inhibiting_idle: bool,
     pub swallowing: String,
+    #[serde(rename = "focusHistoryID")]
     pub focus_history_id: i32,
 }
 
@@ -76,14 +85,15 @@ pub struct HyprBind {
     pub release: bool,
     pub repeat: bool,
     pub long_press: bool,
-    #[serde(alias = "non_consuming")]
+    #[serde(rename = "non_consuming", alias = "nonConsuming")]
     pub non_consuming: bool,
-    #[serde(alias = "has_description")]
+    #[serde(rename = "has_description", alias = "hasDescription")]
     pub has_description: bool,
     pub modmask: u32,
     pub submap: String,
     pub key: String,
     pub keycode: u32,
+    #[serde(rename = "catch_all")]
     pub catch_all: bool,
     pub description: String,
     pub dispatcher: String,
@@ -94,15 +104,6 @@ pub struct HyprBind {
 #[serde(rename_all = "camelCase", default)]
 pub struct HyprStatus {
     pub config_provider: Option<String>,
-}
-
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct HyprVersion {
-    pub tag: String,
-    pub commit: String,
-    pub branch: String,
-    pub flags: Vec<String>,
 }
 
 /// Builds the workspace models, monitor models, client map, and focus key from
@@ -130,6 +131,11 @@ pub fn build_workspace_state(
             id: monitor.id,
             connector: monitor.name.clone(),
             focused: monitor.focused,
+            active_workspace: monitor
+                .active_workspace
+                .as_ref()
+                .filter(|workspace| is_normal_workspace(workspace))
+                .map(|workspace| workspace.id.to_string()),
         })
         .collect();
 
@@ -143,16 +149,8 @@ pub fn build_workspace_state(
                 .monitor
                 .clone()
                 .or_else(|| monitor_names.get(&workspace.monitor_id).cloned()),
-            special: false,
-            has_fullscreen: workspace.has_fullscreen,
             focused: false,
             urgent: false,
-            capabilities: WorkspaceCapabilities::READ
-                | WorkspaceCapabilities::WATCH
-                | WorkspaceCapabilities::ACTIVATE
-                | WorkspaceCapabilities::MOVE
-                | WorkspaceCapabilities::URGENT
-                | WorkspaceCapabilities::SPECIAL,
         })
         .collect();
 
@@ -173,10 +171,12 @@ pub fn build_workspace_state(
     (workspace_models, monitor_models, clients, focused)
 }
 
-/// A workspace is normal when its id is positive and its name has no `special:`
-/// prefix.
+/// A workspace is normal unless it is a special workspace or has no valid id.
+///
+/// Named workspaces have negative ids (-1337 and below) and are normal.
+/// Special workspaces are named `special:<name>`; 0 and -1 are not real ids.
 pub fn is_normal_workspace(workspace: &HyprWorkspace) -> bool {
-    workspace.id > 0 && !workspace.name.starts_with("special:")
+    !matches!(workspace.id, 0 | -1) && !workspace.name.starts_with("special:")
 }
 
 /// Maps a raw `j/monitors` response to the core layout.
@@ -252,6 +252,108 @@ mod tests {
         }
     }
 
+    /// Trimmed from `hyprctl -j workspaces`, `clients`, `monitors all` and
+    /// `binds` on Hyprland 0.57.2.
+    const REAL_WORKSPACE: &str = r#"{
+        "address": "9", "id": 9, "type": "normal", "name": "9",
+        "monitor": "DP-1", "monitorID": 1, "windows": 1,
+        "hasfullscreen": true, "lastwindow": "0x612dc35a4f80",
+        "lastwindowtitle": "nosh", "ispersistent": false, "tiledLayout": "dwindle"
+    }"#;
+
+    const REAL_CLIENT: &str = r#"{
+        "address": "0x612dc35b8920", "mapped": true, "hidden": false,
+        "visible": true, "acceptsInput": true, "at": [13, 54], "size": [2534, 1373],
+        "workspace": {"address": "10", "id": 10, "type": "normal", "name": "10"},
+        "floating": false, "monitor": 1, "class": "dev.zed.Zed", "title": "flake",
+        "initialClass": "dev.zed.Zed", "initialTitle": "flake", "pid": -1,
+        "xwayland": false, "pinned": false, "pinFullscreened": false,
+        "fullscreen": 0, "fullscreenClient": 0, "fullscreenHandler": "default",
+        "allowedOverFullscreen": true, "grouped": [], "tags": [], "swallowing": "0x0",
+        "focusHistoryID": 2, "inhibitingIdle": true, "xdgTag": "", "xdgDescription": "",
+        "contentType": "none", "tearingHint": false, "stableId": "18000003"
+    }"#;
+
+    const REAL_MONITOR: &str = r#"{
+        "id": 1, "name": "DP-1", "description": "AOC Q27G42XE 2S6R7HA018852",
+        "make": "AOC", "model": "Q27G42XE", "serial": "2S6R7HA018852",
+        "width": 2560, "height": 1440, "physicalWidth": 600, "physicalHeight": 340,
+        "refreshRate": 180.00200, "x": 0, "y": 0,
+        "activeWorkspace": {"address": "6", "id": 6, "type": "normal", "name": "6"},
+        "specialWorkspace": {"address": "", "type": "", "name": ""},
+        "reserved": [0, 53, 0, 0], "scale": 1, "transform": 0, "focused": true,
+        "dpmsStatus": true, "vrr": false, "disabled": false, "mirrorOf": "none"
+    }"#;
+
+    const REAL_BIND: &str = r#"{
+        "locked": false, "mouse": false, "release": false, "repeat": true,
+        "longPress": false, "non_consuming": true, "auto_consuming": false,
+        "has_description": true, "modmask": 64, "submap": "",
+        "submap_universal": "false", "key": "B", "keycode": 0, "catch_all": true,
+        "description": "browser", "allow_input_capture": false,
+        "dispatcher": "HL.Dispatcher(exec_cmd)", "arg": "8"
+    }"#;
+
+    #[test]
+    fn real_hyprland_workspace_json_keeps_every_field() {
+        let workspace: HyprWorkspace = serde_json::from_str(REAL_WORKSPACE).unwrap();
+
+        assert_eq!(workspace.id, 9);
+        assert_eq!(workspace.name, "9");
+        assert_eq!(workspace.monitor.as_deref(), Some("DP-1"));
+        assert_eq!(workspace.monitor_id, 1);
+        assert_eq!(workspace.windows, 1);
+        assert!(workspace.has_fullscreen);
+        assert_eq!(workspace.last_window, "0x612dc35a4f80");
+    }
+
+    #[test]
+    fn real_hyprland_client_json_keeps_every_field() {
+        let clients: Vec<HyprClient> = serde_json::from_str(&format!("[{REAL_CLIENT}]")).unwrap();
+        let client = &clients[0];
+
+        assert_eq!(client.address, "0x612dc35b8920");
+        assert!(client.mapped);
+        assert_eq!(client.workspace.as_ref().unwrap().id, 10);
+        assert_eq!(client.monitor, 1);
+        assert_eq!(client.class, "dev.zed.Zed");
+        assert_eq!(client.initial_class, "dev.zed.Zed");
+        assert_eq!(client.initial_title, "flake");
+        assert_eq!(client.pid, -1);
+        assert_eq!(client.focus_history_id, 2);
+        assert!(client.inhibiting_idle);
+        assert_eq!(client.swallowing, "0x0");
+    }
+
+    #[test]
+    fn real_hyprland_monitor_json_keeps_every_field() {
+        let monitor: HyprMonitor = serde_json::from_str(REAL_MONITOR).unwrap();
+
+        assert_eq!(monitor.id, 1);
+        assert_eq!(monitor.serial, "2S6R7HA018852");
+        assert_eq!(monitor.refresh_rate, 180.002);
+        assert!(monitor.focused);
+        assert!(monitor.dpms_status);
+        assert_eq!(monitor.mirror_of.as_deref(), Some("none"));
+        assert_eq!(monitor.active_workspace.unwrap().id, 6);
+        let special = monitor.special_workspace.unwrap();
+        assert_eq!((special.id, special.name.as_str()), (0, ""));
+    }
+
+    #[test]
+    fn real_hyprland_bind_json_keeps_every_field() {
+        let bind: HyprBind = serde_json::from_str(REAL_BIND).unwrap();
+
+        assert!(bind.repeat);
+        assert!(bind.non_consuming);
+        assert!(bind.has_description);
+        assert!(bind.catch_all);
+        assert_eq!(bind.modmask, 64);
+        assert_eq!(bind.key, "B");
+        assert_eq!(bind.description, "browser");
+        assert_eq!(bind.dispatcher, "HL.Dispatcher(exec_cmd)");
+    }
+
     #[test]
     fn json_fields_use_camel_case() {
         let monitor: HyprMonitor = serde_json::from_str(
@@ -286,14 +388,16 @@ mod tests {
     }
 
     #[test]
-    fn special_and_non_positive_workspaces_are_filtered() {
+    fn special_and_invalid_workspaces_are_filtered_but_named_ones_stay() {
         let monitors = vec![monitor(0, "DP-1", true, false)];
         let workspaces = vec![
             workspace(1, "1", 0),
             workspace(0, "0", 0),
-            workspace(-1, "special:magic", 0),
+            workspace(-1, "-1", 0),
+            workspace(-98, "special:magic", 0),
             workspace(-99, "special:scratch", 0),
             workspace(2, "special:name", 0),
+            workspace(-1337, "web", 0),
         ];
 
         let (models, _, _, _) = build_workspace_state(&monitors, &workspaces, None, &[]);
@@ -302,8 +406,7 @@ mod tests {
             .iter()
             .map(|workspace| workspace.id.as_str())
             .collect();
-        assert_eq!(ids, ["1"]);
-        assert!(models.iter().all(|workspace| !workspace.special));
+        assert_eq!(ids, ["1", "-1337"]);
     }
 
     #[test]
@@ -331,6 +434,24 @@ mod tests {
 
         assert_eq!(models.len(), 1);
         assert_eq!(models[0].connector, "DP-1");
+    }
+
+    #[test]
+    fn each_monitor_reports_the_workspace_it_shows() {
+        let mut left = monitor(0, "DP-1", true, false);
+        left.active_workspace = Some(workspace(1, "1", 0));
+        let mut right = monitor(1, "DP-2", false, false);
+        right.active_workspace = Some(workspace(-1337, "web", 1));
+        let mut special = monitor(2, "DP-3", false, false);
+        special.active_workspace = Some(workspace(-98, "special:magic", 2));
+
+        let (_, monitors, _, _) = build_workspace_state(&[left, right, special], &[], None, &[]);
+
+        let active: Vec<Option<&str>> = monitors
+            .iter()
+            .map(|monitor| monitor.active_workspace.as_deref())
+            .collect();
+        assert_eq!(active, [Some("1"), Some("-1337"), None]);
     }
 
     #[test]

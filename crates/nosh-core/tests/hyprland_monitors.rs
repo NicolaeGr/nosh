@@ -31,6 +31,16 @@ fn monitor_json() -> String {
     .to_string()
 }
 
+/// Real Hyprland lists disabled monitors only under `j/monitors all`.
+fn enabled_only(response: &str) -> String {
+    let monitors: Vec<serde_json::Value> = serde_json::from_str(response).unwrap();
+    let enabled: Vec<serde_json::Value> = monitors
+        .into_iter()
+        .filter(|monitor| monitor["disabled"] != serde_json::Value::Bool(true))
+        .collect();
+    serde_json::to_string(&enabled).unwrap()
+}
+
 struct Server {
     requests: Arc<Mutex<Vec<String>>>,
     monitor_response: Arc<Mutex<String>>,
@@ -72,7 +82,8 @@ impl Server {
                         "j/status" => {
                             format!(r#"{{"configProvider":"{}"}}"#, config_provider.lock().await)
                         }
-                        "j/monitors" => monitor_response.lock().await.clone(),
+                        "j/monitors all" => monitor_response.lock().await.clone(),
+                        "j/monitors" => enabled_only(&monitor_response.lock().await),
                         request
                             if request.starts_with("keyword monitor ")
                                 || request.starts_with("eval hl.monitor(") =>
@@ -163,6 +174,16 @@ fn monitor(connector: &str, id: i32, enabled: bool) -> MonitorModel {
     }
 }
 
+/// A watch reads the layout once after it subscribes to events.
+async fn expect_initial_resync(events: &async_channel::Receiver<MonitorBackendEvent>) {
+    let MonitorBackendEvent::Layout(layout) =
+        tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(layout.monitors.len(), 2);
+}
+
 #[tokio::test]
 async fn read_maps_monitors_including_disabled_ones() {
     let directory = tempfile::tempdir().unwrap();
@@ -181,6 +202,11 @@ async fn read_maps_monitors_including_disabled_ones() {
     assert_eq!(layout.monitors[1].transform, Transform::Rotate90);
     assert_eq!(layout.enabled().count(), 1);
     assert_eq!(layout.primary.as_deref(), Some("DP-1"));
+    assert!(server
+        .requests()
+        .await
+        .iter()
+        .all(|request| request != "j/monitors"));
 
     server.task.abort();
 }
@@ -197,8 +223,6 @@ async fn a_probe_advertises_read_watch_and_write() {
     assert!(capabilities.contains(MonitorCapabilities::READ));
     assert!(capabilities.contains(MonitorCapabilities::WATCH));
     assert!(capabilities.contains(MonitorCapabilities::WRITE));
-    assert!(capabilities.contains(MonitorCapabilities::MIRROR));
-    assert!(capabilities.contains(MonitorCapabilities::ENABLE));
 
     server.task.abort();
 }
@@ -214,6 +238,7 @@ async fn watch_resyncs_only_for_monitor_events_and_reports_eof() {
     let watch = tokio::spawn(async move { backend.watch(event_tx).await });
 
     let (mut stream, _) = event_listener.accept().await.unwrap();
+    expect_initial_resync(&event_rx).await;
 
     stream.write_all(b"workspacev2>>1,1\n").await.unwrap();
     stream.flush().await.unwrap();
@@ -226,7 +251,6 @@ async fn watch_resyncs_only_for_monitor_events_and_reports_eof() {
 
     for event in [
         "monitoraddedv2>>1,HDMI-A-1,Dell U\n",
-        "focusedmon>>DP-1,1\n",
         "configreloaded>>\n",
         "monitorremoved>>HDMI-A-1\n",
     ] {
@@ -250,6 +274,69 @@ async fn watch_resyncs_only_for_monitor_events_and_reports_eof() {
     assert!(matches!(error, BackendError::Unavailable(_)));
 
     server.task.abort();
+}
+
+#[tokio::test]
+async fn a_focus_change_updates_the_layout_without_a_query() {
+    let directory = tempfile::tempdir().unwrap();
+    let paths = paths(&directory);
+    let server = Server::spawn(&paths).await;
+    server
+        .set_monitor_response(
+            r#"[
+                {"id":0,"name":"DP-1","width":1920,"height":1080,"focused":true,"disabled":false},
+                {"id":1,"name":"DP-2","width":1920,"height":1080,"x":1920,"focused":false,"disabled":false}
+            ]"#
+            .to_string(),
+        )
+        .await;
+    let event_listener = UnixListener::bind(&paths.event_socket).unwrap();
+    let backend = HyprlandMonitorBackend::new(paths);
+    let (event_tx, event_rx) = async_channel::unbounded();
+    let watch = tokio::spawn(async move { backend.watch(event_tx).await });
+
+    let (mut stream, _) = event_listener.accept().await.unwrap();
+    expect_initial_resync(&event_rx).await;
+    let queries = || async {
+        server
+            .requests()
+            .await
+            .iter()
+            .filter(|request| request.starts_with("j/monitors"))
+            .count()
+    };
+    let before = queries().await;
+
+    stream.write_all(b"focusedmon>>DP-2,1\n").await.unwrap();
+    stream.flush().await.unwrap();
+    let MonitorBackendEvent::Layout(layout) =
+        tokio::time::timeout(Duration::from_secs(2), event_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+    assert!(layout.monitor("DP-2").unwrap().focused);
+    assert!(!layout.monitor("DP-1").unwrap().focused);
+    assert_eq!(queries().await, before);
+
+    stream.write_all(b"focusedmon>>DP-2,1\n").await.unwrap();
+    stream.flush().await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), event_rx.recv())
+            .await
+            .is_err(),
+        "an unchanged focus must not send a layout"
+    );
+
+    stream.write_all(b"focusedmon>>DP-9,1\n").await.unwrap();
+    stream.flush().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), event_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(queries().await, before + 1);
+
+    drop(stream);
+    let _ = watch.await;
 }
 
 #[tokio::test]
@@ -363,6 +450,7 @@ async fn a_resync_updates_the_layout_from_the_socket() {
     let watch = tokio::spawn(async move { backend.watch(event_tx).await });
 
     let (mut stream, _) = event_listener.accept().await.unwrap();
+    expect_initial_resync(&event_rx).await;
     server
         .set_monitor_response(
             r#"[{"id":0,"name":"DP-1","focused":true,"disabled":false}]"#.to_string(),

@@ -11,9 +11,7 @@ bitflags! {
         const READ = 1 << 0;
         const WATCH = 1 << 1;
         const ACTIVATE = 1 << 2;
-        const MOVE = 1 << 3;
         const URGENT = 1 << 4;
-        const SPECIAL = 1 << 5;
     }
 }
 
@@ -25,15 +23,13 @@ impl WorkspaceCapabilities {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceModel {
     /// The Hyprland backend stores the numeric workspace id as a decimal string.
+    /// Named workspaces have negative ids.
     pub id: String,
     pub name: String,
     /// Connector name when known.
     pub monitor: Option<String>,
-    pub special: bool,
-    pub has_fullscreen: bool,
     pub focused: bool,
     pub urgent: bool,
-    pub capabilities: WorkspaceCapabilities,
 }
 
 /// The monitor view used by the workspace service.
@@ -45,6 +41,8 @@ pub struct WorkspaceMonitor {
     pub id: i32,
     pub connector: String,
     pub focused: bool,
+    /// The workspace this monitor shows, focused or not.
+    pub active_workspace: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -68,23 +66,42 @@ pub fn normalize_address(address: &str) -> String {
         .to_ascii_lowercase()
 }
 
-/// Sorts numeric ids numerically and named workspaces by name.
+/// Sorts numbered workspaces by number, then named workspaces by name.
 pub fn sort_workspaces(workspaces: &mut [WorkspaceModel]) {
-    workspaces.sort_by(
-        |left, right| match (left.id.parse::<i64>(), right.id.parse::<i64>()) {
-            (Ok(left), Ok(right)) => left.cmp(&right),
-            (Ok(_), Err(_)) => Ordering::Less,
-            (Err(_), Ok(_)) => Ordering::Greater,
-            (Err(_), Err(_)) => left.name.cmp(&right.name),
-        },
-    );
+    workspaces.sort_by(compare_workspaces);
+}
+
+/// The order of [`sort_workspaces`]: positive numeric ids first, by number,
+/// then every other workspace (named ones have negative ids) by name.
+pub fn compare_workspaces(left: &WorkspaceModel, right: &WorkspaceModel) -> Ordering {
+    match (left.number(), right.number()) {
+        (Some(left), Some(right)) => left.cmp(&right),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => left.name.cmp(&right.name),
+    }
+}
+
+impl WorkspaceModel {
+    /// The workspace number, for a numbered (not named) workspace.
+    pub fn number(&self) -> Option<i64> {
+        self.id.parse::<i64>().ok().filter(|number| *number > 0)
+    }
+
+    /// The text a bar shows: the number, or the name of a named workspace.
+    pub fn label(&self) -> &str {
+        if self.number().is_some() || self.name.is_empty() {
+            &self.id
+        } else {
+            &self.name
+        }
+    }
 }
 
 /// A command for the workspace service.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkspaceCommand {
     Activate(String),
-    MoveToMonitor { workspace: String, monitor: String },
 }
 
 #[derive(Debug, Clone)]
@@ -116,11 +133,8 @@ mod tests {
             id: id.to_string(),
             name: name.to_string(),
             monitor: None,
-            special: false,
-            has_fullscreen: false,
             focused: false,
             urgent: false,
-            capabilities: WorkspaceCapabilities::empty(),
         }
     }
 
@@ -156,5 +170,19 @@ mod tests {
 
         let ids: Vec<&str> = workspaces.iter().map(|item| item.id.as_str()).collect();
         assert_eq!(ids, ["2", "browser", "editor"]);
+    }
+
+    #[test]
+    fn hyprland_named_workspaces_sort_by_name_after_numbered_ones() {
+        let mut workspaces = vec![
+            workspace("-1338", "mail"),
+            workspace("3", "3"),
+            workspace("-1337", "web"),
+        ];
+
+        sort_workspaces(&mut workspaces);
+
+        let labels: Vec<&str> = workspaces.iter().map(WorkspaceModel::label).collect();
+        assert_eq!(labels, ["3", "mail", "web"]);
     }
 }

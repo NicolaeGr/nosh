@@ -85,7 +85,7 @@ pub fn pick_window<'a>(clients: &'a [HyprClient], hint: &WindowHint) -> Option<&
 
 fn match_tier(client: &HyprClient, hint: &WindowHint) -> Option<u8> {
     if let Some(pid) = hint.pid.filter(|pid| *pid > 0) {
-        if client.pid == pid {
+        if u32::try_from(client.pid).ok() == Some(pid) {
             return Some(0);
         }
     }

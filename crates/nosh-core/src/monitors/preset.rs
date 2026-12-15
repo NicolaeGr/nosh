@@ -92,27 +92,36 @@ pub fn resolve_target<'a>(
         .ok_or_else(|| MonitorError::TargetNotFound(target.to_string()))
 }
 
-/// The default layout: enabled monitors left to right by logical width.
+/// The default layout: every monitor with a known mode enabled, left to right
+/// by logical width.
 pub fn extend(layout: &MonitorLayout) -> MonitorLayout {
     let mut next = layout.clone();
-    for monitor in &mut next.monitors {
-        monitor.mirror_of = None;
+    enable_all(&mut next);
+    lay_out_horizontally(&mut next);
+    next
+}
+
+/// Extend with scale fixed at 1.0. The service saves the scales it replaces
+/// and restores them on the next other preset.
+pub fn panning(layout: &MonitorLayout) -> MonitorLayout {
+    let mut next = layout.clone();
+    enable_all(&mut next);
+    for monitor in next.enabled_mut() {
+        monitor.scale = 1.0;
     }
     lay_out_horizontally(&mut next);
     next
 }
 
-/// Extend with scale fixed at 1.0.
-pub fn panning(layout: &MonitorLayout) -> MonitorLayout {
-    let mut next = layout.clone();
-    for monitor in &mut next.monitors {
-        if monitor.enabled {
-            monitor.scale = 1.0;
-            monitor.mirror_of = None;
+/// Enables every monitor that has a mode to enable it with, which undoes
+/// `Single`, and clears every mirror.
+fn enable_all(layout: &mut MonitorLayout) {
+    for monitor in &mut layout.monitors {
+        if monitor.width > 0 && monitor.height > 0 {
+            monitor.enabled = true;
         }
+        monitor.mirror_of = None;
     }
-    lay_out_horizontally(&mut next);
-    next
 }
 
 fn lay_out_horizontally(layout: &mut MonitorLayout) {
@@ -134,7 +143,9 @@ fn lay_out_horizontally(layout: &mut MonitorLayout) {
 }
 
 /// Mirrors the target monitor from the primary, or from another enabled
-/// monitor when the target is the primary.
+/// monitor when the target is the primary. A monitor that is itself a mirror is
+/// never the source, and the primary moves to the source when the target was
+/// the primary.
 pub fn mirror(layout: &MonitorLayout, target: Option<&str>) -> Result<MonitorLayout, MonitorError> {
     let mut next = layout.clone();
     let target = match target {
@@ -149,31 +160,43 @@ pub fn mirror(layout: &MonitorLayout, target: Option<&str>) -> Result<MonitorLay
     };
     let target_connector = target.connector().to_string();
 
+    let can_source = |monitor: &MonitorModel| {
+        monitor.enabled && monitor.mirror_of.is_none() && monitor.connector() != target_connector
+    };
     let source = next
         .primary
         .as_deref()
-        .filter(|connector| *connector != target_connector)
         .and_then(|connector| next.monitor(connector))
-        .filter(|monitor| monitor.enabled)
+        .filter(|monitor| can_source(monitor))
         .or_else(|| {
-            let mut enabled: Vec<&MonitorModel> = next
-                .enabled()
-                .filter(|monitor| monitor.connector() != target_connector)
+            let mut sources: Vec<&MonitorModel> = next
+                .monitors
+                .iter()
+                .filter(|monitor| can_source(monitor))
                 .collect();
-            enabled.sort_by_key(|monitor| monitor.id.compositor_id);
-            enabled.first().copied()
+            sources.sort_by_key(|monitor| monitor.id.compositor_id);
+            sources.first().copied()
         })
         .ok_or(MonitorError::NoMirrorSource)?;
 
     let source_connector = source.connector().to_string();
     let source_position = (source.x, source.y);
+    // Monitors that mirrored the target follow it to the new source.
+    for monitor in &mut next.monitors {
+        if monitor.mirror_of.as_deref() == Some(target_connector.as_str()) {
+            monitor.mirror_of = Some(source_connector.clone());
+        }
+    }
     let target = next
         .monitor_mut(&target_connector)
         .ok_or_else(|| MonitorError::TargetNotFound(target_connector.clone()))?;
     target.enabled = true;
     target.x = source_position.0;
     target.y = source_position.1;
-    target.mirror_of = Some(source_connector);
+    target.mirror_of = Some(source_connector.clone());
+    if next.primary.as_deref() == Some(target_connector.as_str()) {
+        next.set_primary(Some(source_connector));
+    }
     Ok(next)
 }
 
@@ -282,14 +305,52 @@ mod tests {
     }
 
     #[test]
-    fn extend_leaves_disabled_monitors_in_place_and_out_of_the_strip() {
+    fn extend_places_a_rotated_monitor_by_its_rotated_width() {
         let mut layout = layout();
-        layout.monitors[0].enabled = false;
+        layout.monitors[1].transform = Transform::Rotate90;
 
         let extended = extend(&layout);
 
-        assert_eq!(extended.monitor("HDMI-A-1").unwrap().x, 3000);
+        assert_eq!(extended.monitor("DP-2").unwrap().x, 1080);
+        assert_eq!(extended.monitor("HDMI-A-1").unwrap().x, 1080 + 1920);
+    }
+
+    #[test]
+    fn extend_and_panning_enable_every_monitor_with_a_mode() {
+        let mut layout = layout();
+        layout.monitors[0].enabled = false;
+
+        for next in [extend(&layout), panning(&layout)] {
+            let hdmi = next.monitor("HDMI-A-1").unwrap();
+            assert!(hdmi.enabled);
+            assert_eq!(hdmi.y, 0);
+            assert!(hdmi.x > 0);
+        }
+    }
+
+    #[test]
+    fn extend_leaves_a_monitor_without_a_mode_disabled_and_out_of_the_strip() {
+        let mut layout = layout();
+        layout.monitors[0].enabled = false;
+        layout.monitors[0].width = 0;
+        layout.monitors[0].height = 0;
+
+        let extended = extend(&layout);
+
+        let hdmi = extended.monitor("HDMI-A-1").unwrap();
+        assert!(!hdmi.enabled);
+        assert_eq!(hdmi.x, 3000);
         assert_eq!(extended.monitor("DP-2").unwrap().x, 2560);
+    }
+
+    #[test]
+    fn extend_after_single_brings_every_monitor_back() {
+        let single = single(&layout(), Some("DP-2")).unwrap();
+
+        let extended = extend(&single);
+
+        assert_eq!(extended.enabled().count(), 3);
+        assert!(mirror(&extended, Some("HDMI-A-1")).is_ok());
     }
 
     #[test]
@@ -320,6 +381,42 @@ mod tests {
 
         let dp1 = mirrored.monitor("DP-1").unwrap();
         assert_eq!(dp1.mirror_of.as_deref(), Some("DP-2"));
+        assert_eq!(mirrored.primary.as_deref(), Some("DP-2"));
+        assert!(mirrored.monitor("DP-2").unwrap().primary);
+    }
+
+    #[test]
+    fn a_mirror_is_never_the_mirror_source() {
+        let first = mirror(&layout(), Some("DP-2")).unwrap();
+        assert_eq!(
+            first.monitor("DP-2").unwrap().mirror_of.as_deref(),
+            Some("DP-1")
+        );
+
+        let second = mirror(&first, Some("DP-1")).unwrap();
+
+        assert_eq!(
+            second.monitor("DP-1").unwrap().mirror_of.as_deref(),
+            Some("HDMI-A-1")
+        );
+        assert_eq!(
+            second.monitor("DP-2").unwrap().mirror_of.as_deref(),
+            Some("HDMI-A-1")
+        );
+        assert!(second.monitor("HDMI-A-1").unwrap().mirror_of.is_none());
+        assert_eq!(second.primary.as_deref(), Some("HDMI-A-1"));
+    }
+
+    #[test]
+    fn mirror_fails_when_only_mirrors_are_left_as_sources() {
+        let mut layout = layout();
+        layout.monitors[0].enabled = false;
+        layout.monitors[2].mirror_of = Some("DP-1".to_string());
+
+        assert!(matches!(
+            mirror(&layout, Some("DP-1")),
+            Err(MonitorError::NoMirrorSource)
+        ));
     }
 
     #[test]

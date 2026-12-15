@@ -3,15 +3,17 @@
 //! The try tree is specific first: own the watcher name, proxy another process'
 //! watcher as a host, or report no tray. Probing reads the name owner only.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use async_channel::{Receiver, Sender};
 use async_trait::async_trait;
+use futures_util::stream::{BoxStream, SelectAll};
 use futures_util::StreamExt;
 use tokio::sync::Mutex;
 use zbus::fdo::{DBusProxy, RequestNameFlags, RequestNameReply};
 use zbus::message::Header;
-use zbus::names::WellKnownName;
+use zbus::names::{BusName, WellKnownName};
 use zbus::object_server::SignalEmitter;
 use zbus::{interface, Connection};
 
@@ -130,10 +132,12 @@ impl WatcherBackend for OwnWatcherBackend {
         }
 
         let (changes_tx, changes) = async_channel::unbounded();
+        let (watch_tx, watch_rx) = async_channel::unbounded();
         let registrations = Arc::new(Mutex::new(Vec::<Registration>::new()));
         let interface = WatcherInterface {
             registrations: Arc::clone(&registrations),
             changes: changes_tx.clone(),
+            watch: watch_tx,
         };
 
         if connection
@@ -151,6 +155,7 @@ impl WatcherBackend for OwnWatcherBackend {
         let task = tokio::spawn(watch_item_owners(
             connection.clone(),
             registrations,
+            watch_rx,
             changes_tx,
         ));
 
@@ -207,6 +212,18 @@ impl WatcherBackend for ProxyWatcherBackend {
 
         let (changes_tx, changes) = async_channel::unbounded();
 
+        // Subscribe before reading the current list, so an item that registers
+        // in between is not missed. The service ignores an item it already has.
+        let mut registered = proxy
+            .receive_signal("StatusNotifierItemRegistered")
+            .await
+            .map_err(unavailable)?;
+        let mut unregistered = proxy
+            .receive_signal("StatusNotifierItemUnregistered")
+            .await
+            .map_err(unavailable)?;
+        let mut owner_changed = proxy.receive_owner_changed().await.map_err(unavailable)?;
+
         if let Ok(Ok(items)) = tokio::time::timeout(
             WATCHER_CALL_TIMEOUT,
             proxy.get_property::<Vec<String>>("RegisteredStatusNotifierItems"),
@@ -221,16 +238,6 @@ impl WatcherBackend for ProxyWatcherBackend {
                 }
             }
         }
-
-        let mut registered = proxy
-            .receive_signal("StatusNotifierItemRegistered")
-            .await
-            .map_err(unavailable)?;
-        let mut unregistered = proxy
-            .receive_signal("StatusNotifierItemUnregistered")
-            .await
-            .map_err(unavailable)?;
-        let mut owner_changed = proxy.receive_owner_changed().await.map_err(unavailable)?;
 
         let task = tokio::spawn(async move {
             loop {
@@ -299,6 +306,18 @@ impl WatcherBackend for NoTrayBackend {
 struct WatcherInterface {
     registrations: Arc<Mutex<Vec<Registration>>>,
     changes: Sender<WatcherChange>,
+    /// Bus names whose owner the owner task should start watching.
+    watch: Sender<String>,
+}
+
+impl WatcherInterface {
+    async fn is_registered(&self, item_id: &str) -> bool {
+        self.registrations
+            .lock()
+            .await
+            .iter()
+            .any(|existing| existing.item_id() == item_id)
+    }
 }
 
 #[interface(name = "org.kde.StatusNotifierWatcher")]
@@ -307,6 +326,7 @@ impl WatcherInterface {
         &self,
         service: &str,
         #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] connection: &Connection,
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
     ) {
         let sender = header.sender().map(|name| name.as_str().to_string());
@@ -316,26 +336,47 @@ impl WatcherInterface {
         };
 
         let item_id = registration.item_id();
+        if self.is_registered(&item_id).await {
+            // An item registers again when it thinks it was forgotten. Pass it
+            // on: the service ignores an item it still shows.
+            let _ = self
+                .changes
+                .send(WatcherChange::Registered(registration))
+                .await;
+            return;
+        }
+
+        // A name nobody owns can never be read and never leaves the bus, so it
+        // would hold a slot until the watcher restarts.
+        if bus_name_has_owner(connection, &registration.bus_name).await != Some(true) {
+            tracing::debug!(
+                service,
+                "ignoring a tray registration for a name with no owner"
+            );
+            return;
+        }
+
         {
             let mut registrations = self.registrations.lock().await;
-            if registrations.len() >= MAX_REGISTRATIONS {
-                tracing::warn!(service, "the tray watcher registration list is full");
-                return;
-            }
             if registrations
                 .iter()
                 .any(|existing| existing.item_id() == item_id)
             {
                 return;
             }
+            if registrations.len() >= MAX_REGISTRATIONS {
+                tracing::warn!(service, "the tray watcher registration list is full");
+                return;
+            }
             registrations.push(registration.clone());
         }
 
+        let _ = self.watch.send(registration.bus_name.clone()).await;
         let _ = self
             .changes
             .send(WatcherChange::Registered(registration))
             .await;
-        let _ = emitter.status_notifier_item_registered(service).await;
+        let _ = emitter.status_notifier_item_registered(&item_id).await;
     }
 
     async fn register_status_notifier_host(&self, _service: &str) {}
@@ -374,19 +415,16 @@ impl WatcherInterface {
 }
 
 /// Removes items whose bus name leaves the bus.
+///
+/// Each registered name gets its own `NameOwnerChanged` match on `arg0`, so the
+/// watcher is not woken by every connection that comes and goes on the bus.
 async fn watch_item_owners(
     connection: Connection,
     registrations: Arc<Mutex<Vec<Registration>>>,
+    names: Receiver<String>,
     changes: Sender<WatcherChange>,
 ) {
-    let proxy = match zbus::Proxy::new_owned(
-        connection.clone(),
-        "org.freedesktop.DBus".to_string(),
-        "/org/freedesktop/DBus".to_string(),
-        "org.freedesktop.DBus".to_string(),
-    )
-    .await
-    {
+    let dbus = match DBusProxy::new(&connection).await {
         Ok(proxy) => proxy,
         Err(error) => {
             tracing::warn!(%error, "cannot watch tray item owners");
@@ -394,58 +432,108 @@ async fn watch_item_owners(
         }
     };
 
-    let mut owner_changed = match proxy.receive_signal("NameOwnerChanged").await {
-        Ok(stream) => stream,
-        Err(error) => {
-            tracing::warn!(%error, "cannot watch tray item owners");
+    let mut watched: HashSet<String> = HashSet::new();
+    let mut lost: SelectAll<BoxStream<'static, String>> = SelectAll::new();
+
+    loop {
+        let name = tokio::select! {
+            name = names.recv() => {
+                let Ok(name) = name else { return };
+                if !watched.insert(name.clone()) {
+                    continue;
+                }
+
+                match dbus
+                    .receive_name_owner_changed_with_args(&[(0, name.as_str())])
+                    .await
+                {
+                    Ok(stream) => {
+                        let lost_name = name.clone();
+                        lost.push(
+                            stream
+                                .filter(|signal| {
+                                    let gone = signal
+                                        .args()
+                                        .is_ok_and(|args| args.new_owner().is_none());
+                                    std::future::ready(gone)
+                                })
+                                .take(1)
+                                .map(move |_| lost_name.clone())
+                                .boxed(),
+                        );
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, name, "cannot watch a tray item owner");
+                        watched.remove(&name);
+                    }
+                }
+
+                // The owner may have left before the match was in place.
+                if bus_name_has_owner(&connection, &name).await != Some(false) {
+                    continue;
+                }
+                name
+            }
+            Some(name) = lost.next(), if !lost.is_empty() => name,
+        };
+
+        watched.remove(&name);
+        if remove_registrations(&connection, &registrations, &changes, &name)
+            .await
+            .is_err()
+        {
             return;
         }
+    }
+}
+
+/// Drops every registration of `name` and announces each one.
+async fn remove_registrations(
+    connection: &Connection,
+    registrations: &Mutex<Vec<Registration>>,
+    changes: &Sender<WatcherChange>,
+    name: &str,
+) -> Result<(), ()> {
+    let removed: Vec<Registration> = {
+        let mut registrations = registrations.lock().await;
+        let (removed, kept) = std::mem::take(&mut *registrations)
+            .into_iter()
+            .partition(|registration| registration.bus_name == name);
+        *registrations = kept;
+        removed
     };
 
-    while let Some(message) = owner_changed.next().await {
-        let Ok((name, _old_owner, new_owner)) =
-            message.body().deserialize::<(String, String, String)>()
-        else {
-            continue;
-        };
-        if !new_owner.is_empty() {
-            continue;
-        }
-
-        let removed = {
-            let mut registrations = registrations.lock().await;
-            let mut removed = Vec::new();
-            let mut index = 0;
-            while index < registrations.len() {
-                if registrations[index].bus_name == name {
-                    removed.push(registrations.remove(index));
-                } else {
-                    index += 1;
-                }
-            }
-            removed
-        };
-
-        for registration in removed {
-            let item_id = registration.item_id();
-            let _ = connection
-                .emit_signal(
-                    None::<&str>,
-                    WATCHER_PATH,
-                    WATCHER_INTERFACE,
-                    "StatusNotifierItemUnregistered",
-                    &(item_id.as_str(),),
-                )
-                .await;
-            if changes
-                .send(WatcherChange::Unregistered(item_id))
-                .await
-                .is_err()
-            {
-                return;
-            }
-        }
+    for registration in removed {
+        let item_id = registration.item_id();
+        let _ = connection
+            .emit_signal(
+                None::<&str>,
+                WATCHER_PATH,
+                WATCHER_INTERFACE,
+                "StatusNotifierItemUnregistered",
+                &(item_id.as_str(),),
+            )
+            .await;
+        changes
+            .send(WatcherChange::Unregistered(item_id))
+            .await
+            .map_err(|_| ())?;
     }
+    Ok(())
+}
+
+/// Whether `name` has an owner on the bus. `None` means the bus did not answer
+/// in time, so the caller cannot tell.
+pub(crate) async fn bus_name_has_owner(connection: &Connection, name: &str) -> Option<bool> {
+    let bus_name = BusName::try_from(name).ok()?;
+    let check = async {
+        let dbus = DBusProxy::new(connection).await?;
+        dbus.name_has_owner(bus_name).await
+    };
+    tokio::time::timeout(WATCHER_CALL_TIMEOUT, check)
+        .await
+        .ok()?
+        .ok()
 }
 
 async fn session_connection() -> Result<Connection, BackendError> {

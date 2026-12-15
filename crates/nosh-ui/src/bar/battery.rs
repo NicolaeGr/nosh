@@ -9,12 +9,7 @@ pub struct Battery {
 
 impl Battery {
     pub fn new() -> Self {
-        let button = gtk::Button::new();
-        button.add_css_class("square-icon");
-        button.set_focus_on_click(false);
-
-        let icon = gtk::Image::new();
-        button.set_child(Some(&icon));
+        let (button, icon) = super::icon_button();
 
         let widget = Self { button, icon };
         widget.render(&BatteryModel::default());

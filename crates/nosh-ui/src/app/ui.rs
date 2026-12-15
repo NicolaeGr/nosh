@@ -1,7 +1,7 @@
 //! The shell's windows and how core events reach them.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use gtk::gdk;
@@ -110,18 +110,12 @@ impl Ui {
     }
 
     pub(super) fn sync_bars(&self) {
-        // A session lock does not allow new toplevels. Bars that appear on a
-        // monitor plugged in while locked are created after the unlock.
-        if self.lock_screen.is_locked() {
-            return;
-        }
-
         let Some(display) = gdk::Display::default() else {
             return;
         };
 
         let monitors = display.monitors();
-        let mut live = BTreeSet::new();
+        let mut live = BTreeMap::new();
 
         for index in 0..monitors.n_items() {
             let Some(monitor) = monitors.item(index).and_downcast::<gdk::Monitor>() else {
@@ -133,8 +127,28 @@ impl Ui {
                 .map(|value| value.to_string())
                 .filter(|value| !value.is_empty())
                 .unwrap_or_else(|| format!("monitor-{index}"));
-            live.insert(connector.clone());
+            live.insert(connector, monitor);
+        }
 
+        // Drop bars whose output is gone, and bars whose connector came back
+        // as a new monitor object (unplugged and replugged, possibly while
+        // locked). Destroying a surface is allowed during a session lock, so
+        // this runs even while locked and no stale bar survives the unlock.
+        self.bars.borrow_mut().retain(|connector, bar| {
+            let keep = bar.monitor().is_valid() && live.get(connector) == Some(bar.monitor());
+            if !keep {
+                bar.destroy();
+            }
+            keep
+        });
+
+        // A session lock does not allow new toplevels. Bars that appear on a
+        // monitor plugged in while locked are created after the unlock.
+        if self.lock_screen.is_locked() {
+            return;
+        }
+
+        for (connector, monitor) in live {
             if self.bars.borrow().contains_key(&connector) {
                 continue;
             }
@@ -151,14 +165,6 @@ impl Ui {
             bar.present();
             self.bars.borrow_mut().insert(connector, bar);
         }
-
-        self.bars.borrow_mut().retain(|connector, bar| {
-            let keep = live.contains(connector);
-            if !keep {
-                bar.destroy();
-            }
-            keep
-        });
     }
 
     /// Pushes one part of the state to the windows that show it.

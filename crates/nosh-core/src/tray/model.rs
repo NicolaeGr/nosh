@@ -373,6 +373,13 @@ pub enum TrayCommand {
         x: i32,
         y: i32,
     },
+    /// Asks the item to show its own context menu. For an item without a
+    /// DBusMenu.
+    ContextMenu {
+        item_id: String,
+        x: i32,
+        y: i32,
+    },
     Scroll {
         item_id: String,
         delta: i32,
@@ -392,7 +399,8 @@ pub enum TrayCommand {
 pub enum TrayEvent {
     /// The complete item list after startup or a reconnect.
     Snapshot(Vec<TrayItemModel>),
-    /// A new item was read. Its menu is already fetched or was unavailable.
+    /// A new item was read. The service sends its menu afterwards in
+    /// [`TrayEvent::MenuUpdated`], so a slow menu does not delay the icon.
     ItemAdded {
         item: TrayItemModel,
         menu: Option<TrayMenu>,

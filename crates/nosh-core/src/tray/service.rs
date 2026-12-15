@@ -21,10 +21,11 @@ use crate::error::BackendError;
 use crate::event::Emitter;
 use crate::service::{seed, stop_task, wait_or_closed};
 use crate::tray::focus::{HyprlandFocus, WindowFocus, WindowFocusRef, WindowHint};
-use crate::tray::icon::{largest_pixmap, IconCache};
+use crate::tray::icon::{pick_pixmap, IconCache, PIXMAP_TARGET_SIZE};
 use crate::tray::menu::{DbusMenuClient, MENU_TIMEOUT};
 use crate::tray::model::{get, TrayCategory, TrayItemModel, TrayMenu, TrayStatus};
 use crate::tray::registration::Registration;
+use crate::tray::watcher::bus_name_has_owner;
 use crate::tray::watcher::{
     default_candidates, TrayCandidate, WatcherBackendRef, WatcherChange, WatcherSession,
 };
@@ -33,9 +34,6 @@ use crate::tray::TrayEvent;
 
 pub const ITEM_INTERFACE: &str = "org.kde.StatusNotifierItem";
 pub const PROPERTIES_INTERFACE: &str = "org.freedesktop.DBus.Properties";
-pub const DBUS_SERVICE: &str = "org.freedesktop.DBus";
-pub const DBUS_PATH: &str = "/org/freedesktop/DBus";
-pub const DBUS_INTERFACE: &str = "org.freedesktop.DBus";
 
 /// The number of item commands that may wait before new ones are dropped.
 const COMMAND_CAPACITY: usize = 32;
@@ -200,8 +198,9 @@ async fn run_session(
     let mut items: BTreeMap<String, ItemRuntime> = BTreeMap::new();
     let mut models: Vec<TrayItemModel> = Vec::new();
     let mut menus: HashMap<String, TrayMenu> = HashMap::new();
-
-    let mut owner_changes = watch_name_owner_changes(&connection).await;
+    // Tags each item task, so events a stopped task queued before it was
+    // removed cannot bring its item back.
+    let mut next_generation: u64 = 0;
 
     loop {
         tokio::select! {
@@ -230,12 +229,17 @@ async fn run_session(
                             continue;
                         }
 
+                        next_generation += 1;
+                        let generation = next_generation;
                         let (command_tx, command_rx) = async_channel::bounded(COMMAND_CAPACITY);
                         let item_task = tokio::spawn(run_item(
                             connection.clone(),
                             registration.clone(),
                             command_rx,
-                            item_events_tx.clone(),
+                            ItemEvents {
+                                generation,
+                                sender: item_events_tx.clone(),
+                            },
                             config.clone(),
                             Arc::clone(&icons),
                             focus.clone(),
@@ -243,7 +247,7 @@ async fn run_session(
                         items.insert(
                             item_id,
                             ItemRuntime {
-                                bus_name: registration.bus_name,
+                                generation,
                                 dedupe_key,
                                 command_tx,
                                 task: item_task,
@@ -270,7 +274,11 @@ async fn run_session(
                 }
             }
             event = item_events.recv() => {
-                let Ok(event) = event else { break };
+                let Ok((generation, event)) = event else { break };
+                if !is_current(&items, generation, &event) {
+                    // A task that was already replaced or removed.
+                    continue;
+                }
                 apply_item_event(
                     event,
                     &mut items,
@@ -284,28 +292,6 @@ async fn run_session(
                 tracing::debug!(backend, "the tray watcher session ended");
                 break;
             }
-            owner = next_name_owner_changed(&mut owner_changes) => {
-                let Some((name, _, new_owner)) = owner else { break };
-                if !new_owner.is_empty() {
-                    continue;
-                }
-                // A bus name lost its owner. Remove every item it owned.
-                let removed: Vec<String> = items
-                    .iter()
-                    .filter(|(_, runtime)| runtime.bus_name == name)
-                    .map(|(item_id, _)| item_id.clone())
-                    .collect();
-                for item_id in removed {
-                    remove_item(
-                        &item_id,
-                        &mut items,
-                        &mut models,
-                        &mut menus,
-                        events,
-                    )
-                    .await?;
-                }
-            }
         }
     }
 
@@ -314,6 +300,17 @@ async fn run_session(
     }
 
     Ok(())
+}
+
+/// Whether `event` comes from the task that currently runs its item.
+fn is_current(
+    items: &BTreeMap<String, ItemRuntime>,
+    generation: u64,
+    event: &TrayItemEvent,
+) -> bool {
+    items
+        .get(event.item_id())
+        .is_some_and(|runtime| runtime.generation == generation)
 }
 
 async fn apply_item_event(
@@ -366,31 +363,8 @@ async fn apply_item_event(
                 return Err(());
             }
         }
-        TrayItemEvent::Failed { item_id, error } => {
-            tracing::debug!(item_id, %error, "a tray item could not be read");
-            if let Some(mut runtime) = items.remove(&item_id) {
-                stop_task(&mut runtime.task).await;
-            }
-            models.retain(|model| model.item_id != item_id);
-            menus.remove(&item_id);
-        }
         TrayItemEvent::Removed(item_id) => {
-            if let Some(mut runtime) = items.remove(&item_id) {
-                stop_task(&mut runtime.task).await;
-            }
-            if models.iter().any(|model| model.item_id == item_id) {
-                models.retain(|model| model.item_id != item_id);
-                menus.remove(&item_id);
-                if events
-                    .send(TrayEvent::ItemRemoved {
-                        item_id: item_id.clone(),
-                    })
-                    .await
-                    .is_err()
-                {
-                    return Err(());
-                }
-            }
+            remove_item(&item_id, items, models, menus, events).await?;
         }
     }
 
@@ -431,6 +405,9 @@ fn route_command(command: TrayCommand, items: &BTreeMap<String, ItemRuntime>) {
         TrayCommand::Activate { item_id, x, y } => (item_id, TrayItemCommand::Activate { x, y }),
         TrayCommand::SecondaryActivate { item_id, x, y } => {
             (item_id, TrayItemCommand::SecondaryActivate { x, y })
+        }
+        TrayCommand::ContextMenu { item_id, x, y } => {
+            (item_id, TrayItemCommand::ContextMenu { x, y })
         }
         TrayCommand::Scroll {
             item_id,
@@ -488,7 +465,8 @@ async fn report_unavailable(events: &Emitter<TrayEvent>) -> Result<(), ()> {
 }
 
 struct ItemRuntime {
-    bus_name: String,
+    /// Matches the generation on every event this item's task sends.
+    generation: u64,
     /// The unique owner plus object path. Equivalent registrations share it.
     dedupe_key: String,
     command_tx: Sender<TrayItemCommand>,
@@ -524,6 +502,7 @@ fn dedupe_key(owner: Option<&str>, registration: &Registration) -> String {
 enum TrayItemCommand {
     Activate { x: i32, y: i32 },
     SecondaryActivate { x: i32, y: i32 },
+    ContextMenu { x: i32, y: i32 },
     Scroll { delta: i32, horizontal: bool },
     MenuAboutToShow,
     MenuEvent { menu_id: i32, event: String },
@@ -540,19 +519,44 @@ enum TrayItemEvent {
         item_id: String,
         menu: Option<TrayMenu>,
     },
-    Failed {
-        item_id: String,
-        error: String,
-    },
     Removed(String),
 }
 
+impl TrayItemEvent {
+    fn item_id(&self) -> &str {
+        match self {
+            Self::Added { item, .. } | Self::Updated(item) => &item.item_id,
+            Self::Menu { item_id, .. } | Self::Removed(item_id) => item_id,
+        }
+    }
+}
+
+/// The sending half an item task uses. Every event carries the task's
+/// generation.
+#[derive(Clone)]
+struct ItemEvents {
+    generation: u64,
+    sender: Sender<(u64, TrayItemEvent)>,
+}
+
+impl ItemEvents {
+    async fn send(&self, event: TrayItemEvent) -> Result<(), ()> {
+        self.sender
+            .send((self.generation, event))
+            .await
+            .map_err(|_| ())
+    }
+}
+
 /// Runs one item proxy until the item leaves the bus or the service stops.
+///
+/// A failed or slow property read keeps the last model and is retried with a
+/// backoff. Only the owner leaving the bus removes the item.
 async fn run_item(
     connection: Connection,
     registration: Registration,
     commands: Receiver<TrayItemCommand>,
-    events: Sender<TrayItemEvent>,
+    events: ItemEvents,
     config: TrayServiceConfig,
     icons: Arc<IconCache>,
     focus: Option<WindowFocusRef>,
@@ -569,33 +573,48 @@ async fn run_item(
     {
         Ok(proxy) => proxy,
         Err(error) => {
-            let _ = events
-                .send(TrayItemEvent::Failed {
-                    item_id,
-                    error: error.to_string(),
-                })
-                .await;
+            tracing::debug!(item_id, %error, "a tray item proxy could not be created");
+            let _ = events.send(TrayItemEvent::Removed(item_id)).await;
             return;
         }
     };
 
+    let mut owner_changed = match proxy.receive_owner_changed().await {
+        Ok(stream) => Some(stream),
+        Err(error) => {
+            tracing::debug!(item_id, %error, "cannot watch a tray item owner");
+            None
+        }
+    };
     let signal_list = item_signal_streams(&proxy).await;
     let mut signals = (!signal_list.is_empty()).then(|| select_all(signal_list));
-    let mut owner_changed = proxy.receive_owner_changed().await.ok();
 
-    let mut model = match read_model(&connection, &registration, &icons, config.item_timeout).await
-    {
-        Ok(model) => model,
-        Err(error) => {
-            let _ = events
-                .send(TrayItemEvent::Failed {
-                    item_id,
-                    error: error.to_string(),
-                })
-                .await;
-            return;
+    // The owner may have left before the subscription was in place.
+    if bus_name_has_owner(&connection, &registration.bus_name).await == Some(false) {
+        let _ = events.send(TrayItemEvent::Removed(item_id)).await;
+        return;
+    }
+
+    let mut backoff = Backoff::new(config.retry, seed());
+    let mut model = loop {
+        match read_model(&connection, &registration, &icons, config.item_timeout).await {
+            Ok(model) => break model,
+            Err(error) => {
+                let delay = backoff.next_delay();
+                tracing::debug!(item_id, %error, ?delay, "a tray item read failed, retrying");
+                tokio::select! {
+                    _ = tokio::time::sleep(delay) => {}
+                    owner = next_owner(&mut owner_changed) => {
+                        if !matches!(owner, Some(Some(_))) {
+                            let _ = events.send(TrayItemEvent::Removed(item_id)).await;
+                            return;
+                        }
+                    }
+                }
+            }
         }
     };
+    backoff.reset();
 
     let menu_client = match model.menu_path.as_deref() {
         Some(path) if !path.is_empty() && path != "/" => DbusMenuClient::new(
@@ -609,14 +628,7 @@ async fn run_item(
         _ => None,
     };
 
-    let mut menu = match &menu_client {
-        Some(client) => {
-            client.about_to_show().await;
-            client.layout().await
-        }
-        None => None,
-    };
-
+    // Subscribe before the first read, so a change in between is not missed.
     let mut menu_signals = match &menu_client {
         Some(client) => {
             let list = menu_signal_streams(client).await;
@@ -625,16 +637,42 @@ async fn run_item(
         None => None,
     };
 
+    // Show the item first: a slow menu should not hold back its icon.
     if events
         .send(TrayItemEvent::Added {
             item: model.clone(),
-            menu: menu.clone(),
+            menu: None,
         })
         .await
         .is_err()
     {
         return;
     }
+
+    let mut menu = match &menu_client {
+        Some(client) => {
+            client.about_to_show().await;
+            client.layout().await
+        }
+        None => None,
+    };
+    if menu.is_some()
+        && events
+            .send(TrayItemEvent::Menu {
+                item_id: item_id.clone(),
+                menu: menu.clone(),
+            })
+            .await
+            .is_err()
+    {
+        return;
+    }
+
+    // When the item's properties are read next. Set by a change signal or a
+    // failed read.
+    let mut refresh_at: Option<Instant> = None;
+    // When the menu layout is read next. Set by a layout change signal.
+    let mut menu_refresh_at: Option<Instant> = None;
 
     loop {
         tokio::select! {
@@ -661,9 +699,14 @@ async fn run_item(
             }
             signal = next_message(&mut signals) => {
                 let Some(_) = signal else { break };
-                tokio::time::sleep(config.debounce).await;
+                // Signals that arrive before the read are merged into it.
+                refresh_at.get_or_insert_with(|| Instant::now() + config.debounce);
+            }
+            _ = sleep_until(refresh_at), if refresh_at.is_some() => {
                 match read_model(&connection, &registration, &icons, config.item_timeout).await {
                     Ok(updated) => {
+                        refresh_at = None;
+                        backoff.reset();
                         if updated != model {
                             model = updated;
                             if events
@@ -676,8 +719,10 @@ async fn run_item(
                         }
                     }
                     Err(error) => {
-                        tracing::debug!(item_id, %error, "a tray item read failed");
-                        break;
+                        // Keep showing the last model and try again later.
+                        let delay = backoff.next_delay();
+                        tracing::debug!(item_id, %error, ?delay, "a tray item read failed, retrying");
+                        refresh_at = Some(Instant::now() + delay);
                     }
                 }
             }
@@ -689,14 +734,28 @@ async fn run_item(
             }
             message = next_message(&mut menu_signals) => {
                 let Some(message) = message else { break };
-                handle_menu_message(
-                    &message,
-                    &menu_client,
-                    &mut menu,
-                    &item_id,
-                    &events,
-                )
-                .await;
+                if handle_menu_message(&message, &mut menu, &item_id, &events).await {
+                    // Layout signals that arrive before the read are merged
+                    // into it.
+                    menu_refresh_at.get_or_insert_with(|| Instant::now() + config.debounce);
+                }
+            }
+            _ = sleep_until(menu_refresh_at), if menu_refresh_at.is_some() => {
+                menu_refresh_at = None;
+                if let Some(fresh) = match &menu_client {
+                    Some(client) => client.layout().await,
+                    None => None,
+                } {
+                    if menu.as_ref() != Some(&fresh) {
+                        menu = Some(fresh.clone());
+                        let _ = events
+                            .send(TrayItemEvent::Menu {
+                                item_id: item_id.clone(),
+                                menu: Some(fresh),
+                            })
+                            .await;
+                    }
+                }
             }
         }
     }
@@ -709,7 +768,7 @@ struct ItemContext<'a> {
     menu_client: &'a Option<DbusMenuClient>,
     menu: &'a mut Option<TrayMenu>,
     item_id: &'a str,
-    events: &'a Sender<TrayItemEvent>,
+    events: &'a ItemEvents,
     model: &'a TrayItemModel,
     focus: Option<&'a dyn WindowFocus>,
     timeout: Duration,
@@ -737,26 +796,13 @@ async fn handle_item_command(command: TrayItemCommand, context: ItemContext<'_>)
                 }
             }
 
-            match tokio::time::timeout(timeout, proxy.call_method("Activate", &(x, y))).await {
-                Ok(Ok(_)) => {}
-                Ok(Err(error)) => {
-                    tracing::debug!(%error, item_id, "a tray item Activate call failed")
-                }
-                Err(_) => tracing::debug!(item_id, "a tray item Activate call timed out"),
-            }
+            call_item(proxy, item_id, timeout, "Activate", x, y).await;
         }
         TrayItemCommand::SecondaryActivate { x, y } => {
-            match tokio::time::timeout(timeout, proxy.call_method("SecondaryActivate", &(x, y)))
-                .await
-            {
-                Ok(Ok(_)) => {}
-                Ok(Err(error)) => {
-                    tracing::debug!(%error, item_id, "a tray item SecondaryActivate call failed")
-                }
-                Err(_) => {
-                    tracing::debug!(item_id, "a tray item SecondaryActivate call timed out")
-                }
-            }
+            call_item(proxy, item_id, timeout, "SecondaryActivate", x, y).await;
+        }
+        TrayItemCommand::ContextMenu { x, y } => {
+            call_item(proxy, item_id, timeout, "ContextMenu", x, y).await;
         }
         TrayItemCommand::Scroll { delta, horizontal } => {
             let orientation = if horizontal { "horizontal" } else { "vertical" };
@@ -773,7 +819,13 @@ async fn handle_item_command(command: TrayItemCommand, context: ItemContext<'_>)
         TrayItemCommand::MenuAboutToShow => {
             if let Some(client) = menu_client {
                 client.about_to_show().await;
-                if let Some(fresh) = client.layout().await {
+                // An unchanged menu is not sent again, so the open popover is
+                // left alone.
+                if let Some(fresh) = client
+                    .layout()
+                    .await
+                    .filter(|fresh| menu.as_ref() != Some(fresh))
+                {
                     *menu = Some(fresh.clone());
                     let _ = events
                         .send(TrayItemEvent::Menu {
@@ -792,13 +844,30 @@ async fn handle_item_command(command: TrayItemCommand, context: ItemContext<'_>)
     }
 }
 
+/// Calls one of the item's `(x, y)` methods. Failures are logged and dropped.
+async fn call_item(
+    proxy: &Proxy<'static>,
+    item_id: &str,
+    timeout: Duration,
+    method: &'static str,
+    x: i32,
+    y: i32,
+) {
+    match tokio::time::timeout(timeout, proxy.call_method(method, &(x, y))).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(error)) => tracing::debug!(%error, item_id, method, "a tray item call failed"),
+        Err(_) => tracing::debug!(item_id, method, "a tray item call timed out"),
+    }
+}
+
+/// Applies one DBusMenu signal. Returns whether the layout must be read
+/// again.
 async fn handle_menu_message(
     message: &zbus::Message,
-    menu_client: &Option<DbusMenuClient>,
     menu: &mut Option<TrayMenu>,
     item_id: &str,
-    events: &Sender<TrayItemEvent>,
-) {
+    events: &ItemEvents,
+) -> bool {
     let member = message
         .header()
         .member()
@@ -807,49 +876,48 @@ async fn handle_menu_message(
 
     match member.as_str() {
         "LayoutUpdated" => {
-            let Some(client) = menu_client else { return };
-            if let Some(fresh) = client.layout().await {
-                *menu = Some(fresh.clone());
-                let _ = events
-                    .send(TrayItemEvent::Menu {
-                        item_id: item_id.to_string(),
-                        menu: Some(fresh),
-                    })
-                    .await;
-            }
+            let revision = message
+                .body()
+                .deserialize::<(u32, i32)>()
+                .map(|(revision, _parent)| revision)
+                .ok();
+            layout_is_stale(menu.as_ref(), revision)
         }
         "ItemsPropertiesUpdated" => {
             let Ok((updated, removed)) = message.body().deserialize::<(
                 Vec<(i32, HashMap<String, OwnedVariant>)>,
                 Vec<(i32, Vec<String>)>,
             )>() else {
-                return;
+                return false;
             };
 
-            if let Some(current) = menu.as_mut() {
-                let changed = current.apply_updates(&updated) | current.apply_removed(&removed);
-                if changed {
-                    let snapshot = current.clone();
-                    let _ = events
-                        .send(TrayItemEvent::Menu {
-                            item_id: item_id.to_string(),
-                            menu: Some(snapshot),
-                        })
-                        .await;
-                }
-            } else if let Some(client) = menu_client {
-                if let Some(fresh) = client.layout().await {
-                    *menu = Some(fresh.clone());
-                    let _ = events
-                        .send(TrayItemEvent::Menu {
-                            item_id: item_id.to_string(),
-                            menu: Some(fresh),
-                        })
-                        .await;
-                }
+            let Some(current) = menu.as_mut() else {
+                // Nothing to apply the change to, so read the whole menu.
+                return true;
+            };
+            let changed = current.apply_updates(&updated) | current.apply_removed(&removed);
+            if changed {
+                let snapshot = current.clone();
+                let _ = events
+                    .send(TrayItemEvent::Menu {
+                        item_id: item_id.to_string(),
+                        menu: Some(snapshot),
+                    })
+                    .await;
             }
+            false
         }
-        _ => {}
+        _ => false,
+    }
+}
+
+/// Whether a `LayoutUpdated` with `revision` makes the held menu stale. A
+/// revision the menu already has is skipped; zero, or one that cannot be
+/// read, always refetches, since some items never count revisions.
+fn layout_is_stale(menu: Option<&TrayMenu>, revision: Option<u32>) -> bool {
+    match (menu, revision) {
+        (Some(menu), Some(revision)) if revision != 0 => revision > menu.revision,
+        _ => true,
     }
 }
 
@@ -951,14 +1019,17 @@ fn model_from_properties(
         .map(PathBuf::from);
 
     let normal_name = get::<String>(values, "IconName").filter(|name| !name.is_empty());
-    let normal_pixmap =
-        largest_pixmap(&get::<Vec<(i32, i32, Vec<u8>)>>(values, "IconPixmap").unwrap_or_default());
+    let normal_pixmap = pick_pixmap(
+        &get::<Vec<(i32, i32, Vec<u8>)>>(values, "IconPixmap").unwrap_or_default(),
+        PIXMAP_TARGET_SIZE,
+    );
 
     let (icon_name, icon_pixmap) = if status == TrayStatus::NeedsAttention {
         let attention_name =
             get::<String>(values, "AttentionIconName").filter(|name| !name.is_empty());
-        let attention_pixmap = largest_pixmap(
+        let attention_pixmap = pick_pixmap(
             &get::<Vec<(i32, i32, Vec<u8>)>>(values, "AttentionIconPixmap").unwrap_or_default(),
+            PIXMAP_TARGET_SIZE,
         );
         if attention_name.is_some() || attention_pixmap.is_some() {
             (attention_name, attention_pixmap)
@@ -1033,19 +1104,6 @@ async fn menu_signal_streams(client: &DbusMenuClient) -> Vec<SignalStream<'stati
     streams
 }
 
-async fn watch_name_owner_changes(connection: &Connection) -> Option<SignalStream<'static>> {
-    let proxy = Proxy::new_owned(
-        connection.clone(),
-        DBUS_SERVICE.to_string(),
-        DBUS_PATH.to_string(),
-        DBUS_INTERFACE.to_string(),
-    )
-    .await
-    .ok()?;
-
-    proxy.receive_signal("NameOwnerChanged").await.ok()
-}
-
 async fn next_owner(stream: &mut Option<OwnerChangedStream<'static>>) -> Option<Option<String>> {
     match stream {
         Some(stream) => stream
@@ -1056,19 +1114,12 @@ async fn next_owner(stream: &mut Option<OwnerChangedStream<'static>>) -> Option<
     }
 }
 
-async fn next_name_owner_changed(
-    stream: &mut Option<SignalStream<'static>>,
-) -> Option<(String, String, String)> {
-    let Some(stream) = stream.as_mut() else {
-        return std::future::pending().await;
-    };
-
-    while let Some(message) = stream.next().await {
-        if let Ok(args) = message.body().deserialize::<(String, String, String)>() {
-            return Some(args);
-        }
+/// Waits until `deadline`, or forever when there is none.
+async fn sleep_until(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
+        None => std::future::pending().await,
     }
-    None
 }
 
 async fn next_message(
@@ -1243,6 +1294,44 @@ mod tests {
             menu_path: None,
             is_menu: false,
         }
+    }
+
+    #[tokio::test]
+    async fn events_from_a_replaced_item_task_are_not_current() {
+        let (command_tx, _command_rx) = async_channel::bounded(1);
+        let mut items = BTreeMap::new();
+        items.insert(
+            "a".to_string(),
+            ItemRuntime {
+                generation: 2,
+                dedupe_key: "a".to_string(),
+                command_tx,
+                task: tokio::spawn(async {}),
+            },
+        );
+
+        let event = TrayItemEvent::Updated(item("a"));
+        assert!(is_current(&items, 2, &event));
+        assert!(!is_current(&items, 1, &event));
+        assert!(!is_current(
+            &items,
+            2,
+            &TrayItemEvent::Removed("b".to_string())
+        ));
+    }
+
+    #[test]
+    fn a_layout_revision_the_menu_already_has_is_skipped() {
+        let menu = TrayMenu {
+            revision: 5,
+            items: Vec::new(),
+        };
+        assert!(!layout_is_stale(Some(&menu), Some(4)));
+        assert!(!layout_is_stale(Some(&menu), Some(5)));
+        assert!(layout_is_stale(Some(&menu), Some(6)));
+        assert!(layout_is_stale(Some(&menu), Some(0)));
+        assert!(layout_is_stale(Some(&menu), None));
+        assert!(layout_is_stale(None, Some(3)));
     }
 
     #[test]

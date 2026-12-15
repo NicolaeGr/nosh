@@ -57,11 +57,7 @@ fn render_label(label: &gtk::Label, icon: char, percent: u8) {
 
     let level = level_class(percent);
     for class in LEVEL_CLASSES {
-        if class == level {
-            label.add_css_class(class);
-        } else {
-            label.remove_css_class(class);
-        }
+        super::set_class(label, class, class == level);
     }
 }
 

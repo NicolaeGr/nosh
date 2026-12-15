@@ -33,6 +33,8 @@ struct TrayEntry {
     menu: Rc<MenuState>,
     popover: gtk::PopoverMenu,
     menu_available: Rc<Cell<bool>>,
+    /// The item's `ItemIsMenu`: a left click opens the menu.
+    is_menu: Rc<Cell<bool>>,
     rendered_icon: Option<TrayIcon>,
     rendered_tooltip: String,
 }
@@ -66,26 +68,38 @@ impl MenuState {
         *self.pending.borrow_mut() = menu.cloned();
     }
 
+    /// Brings the model up to the pending menu. A change that only flips an
+    /// entry's enabled or toggle state updates its action in place; anything
+    /// else rebuilds the model, which an open popover redraws from scratch.
     fn sync(&self) {
-        let pending = self.pending.borrow();
-        if *self.rendered.borrow() == *pending {
-            return;
-        }
+        let pending = self.pending.borrow().clone();
+        let structure_unchanged = match (self.rendered.borrow().as_ref(), pending.as_ref()) {
+            (Some(rendered), Some(menu)) if *rendered == *menu => return,
+            (Some(rendered), Some(menu)) => same_structure(&rendered.items, &menu.items),
+            (None, None) => return,
+            _ => false,
+        };
 
-        self.model.remove_all();
-        for name in self.group.list_actions() {
-            self.group.remove_action(&name);
+        if structure_unchanged {
+            if let Some(menu) = pending.as_ref() {
+                update_actions(&self.group, &menu.items);
+            }
+        } else {
+            self.model.remove_all();
+            for name in self.group.list_actions() {
+                self.group.remove_action(&name);
+            }
+            if let Some(menu) = pending.as_ref() {
+                build_menu(
+                    &self.model,
+                    &menu.items,
+                    &self.group,
+                    &self.core,
+                    &self.item_id,
+                );
+            }
         }
-        if let Some(menu) = pending.as_ref() {
-            build_menu(
-                &self.model,
-                &menu.items,
-                &self.group,
-                &self.core,
-                &self.item_id,
-            );
-        }
-        *self.rendered.borrow_mut() = pending.clone();
+        *self.rendered.borrow_mut() = pending;
     }
 }
 
@@ -113,6 +127,7 @@ impl TrayEntry {
 
         self.menu_available
             .set(item.menu_path.is_some() || menu.is_some());
+        self.is_menu.set(item.is_menu);
 
         self.menu.set(menu);
         if self.popover.is_visible() {
@@ -191,13 +206,17 @@ impl Tray {
         button.set_tooltip_markup((!tooltip.is_empty()).then_some(tooltip.as_str()));
 
         let menu_available = Rc::new(Cell::new(item.menu_path.is_some() || menu.is_some()));
+        let is_menu = Rc::new(Cell::new(item.is_menu));
         install_input(
             &button,
             &popover,
             &self.core,
             &item.item_id,
-            Rc::clone(&menu_available),
-            Rc::clone(&menu_state),
+            InputState {
+                menu_available: Rc::clone(&menu_available),
+                is_menu: Rc::clone(&is_menu),
+                menu: Rc::clone(&menu_state),
+            },
         );
         install_scroll(&button, &self.core, &item.item_id);
 
@@ -208,102 +227,127 @@ impl Tray {
             menu: menu_state,
             popover,
             menu_available,
+            is_menu,
             rendered_icon: icon,
             rendered_tooltip: tooltip,
         }
     }
 }
 
-/// One gesture handles every button. A left click activates the item, a right
-/// click opens the context menu or falls back to `SecondaryActivate`, and a
-/// middle click sends `SecondaryActivate`. The popover's visibility decides
-/// whether a click only dismisses the menu, so no click counter is needed.
+/// What the click handler reads when a button is pressed.
+struct InputState {
+    menu_available: Rc<Cell<bool>>,
+    is_menu: Rc<Cell<bool>>,
+    menu: Rc<MenuState>,
+}
+
+/// One gesture handles every button. A left click activates the item, or
+/// opens its menu when the item says it is only a menu. A right click opens
+/// the menu, or asks the item for its own `ContextMenu` when it has no
+/// DBusMenu. A middle click sends `SecondaryActivate`. The popover's
+/// visibility decides whether a click only dismisses the menu, so no click
+/// counter is needed.
+///
+/// Every call passes 0, 0 as the position: a Wayland client cannot learn
+/// where its surface is on the screen.
 fn install_input(
     button: &gtk::Button,
     popover: &gtk::PopoverMenu,
     core: &Rc<Core>,
     item_id: &str,
-    menu_available: Rc<Cell<bool>>,
-    menu: Rc<MenuState>,
+    state: InputState,
 ) {
     let click = gtk::GestureClick::new();
     // The default listens for button 1 only, so widen it to any button.
     click.set_button(0);
     click.set_propagation_phase(gtk::PropagationPhase::Capture);
 
-    let popover = popover.clone();
-    let popover_button = button.clone();
+    // The gesture belongs to the button and the popover is its child, so the
+    // closure must not own either, or the button would never be freed.
+    let popover = popover.downgrade();
     let core = Rc::clone(core);
     let item_id = item_id.to_string();
 
     click.connect_pressed(move |gesture, _, _, _| {
-        match gesture.current_button() {
-            gdk::BUTTON_PRIMARY => {
-                if popover.is_visible() {
-                    popover.popdown();
-                } else {
-                    core.send(TrayCommand::Activate {
-                        item_id: item_id.clone(),
-                        x: 0,
-                        y: 0,
-                    });
-                }
-            }
-            gdk::BUTTON_SECONDARY => {
-                if menu_available.get() {
-                    // The item may have published a new menu since the last
-                    // time this popover was shown.
-                    menu.sync();
-                    let rect = gdk::Rectangle::new(
-                        0,
-                        0,
-                        popover_button.width().max(1),
-                        popover_button.height().max(1),
-                    );
-                    popover.set_pointing_to(Some(&rect));
-                    popover.popup();
-                    core.send(TrayCommand::MenuAboutToShow {
-                        item_id: item_id.clone(),
-                    });
-                } else {
-                    core.send(TrayCommand::SecondaryActivate {
-                        item_id: item_id.clone(),
-                        x: 0,
-                        y: 0,
-                    });
-                }
-            }
-            gdk::BUTTON_MIDDLE => {
-                core.send(TrayCommand::SecondaryActivate {
+        let (Some(button), Some(popover)) = (gesture.widget(), popover.upgrade()) else {
+            return;
+        };
+        let button_number = gesture.current_button();
+        if !matches!(
+            button_number,
+            gdk::BUTTON_PRIMARY | gdk::BUTTON_SECONDARY | gdk::BUTTON_MIDDLE
+        ) {
+            return;
+        }
+        gesture.set_state(gtk::EventSequenceState::Claimed);
+
+        if button_number != gdk::BUTTON_MIDDLE && popover.is_visible() {
+            popover.popdown();
+            return;
+        }
+
+        let wants_menu = button_number == gdk::BUTTON_SECONDARY
+            || (button_number == gdk::BUTTON_PRIMARY && state.is_menu.get());
+        let command = if !wants_menu {
+            if button_number == gdk::BUTTON_PRIMARY {
+                TrayCommand::Activate {
                     item_id: item_id.clone(),
                     x: 0,
                     y: 0,
-                });
+                }
+            } else {
+                TrayCommand::SecondaryActivate {
+                    item_id: item_id.clone(),
+                    x: 0,
+                    y: 0,
+                }
             }
-            _ => return,
-        }
-
-        gesture.set_state(gtk::EventSequenceState::Claimed);
+        } else if state.menu_available.get() {
+            // The item may have published a new menu since the last time
+            // this popover was shown.
+            state.menu.sync();
+            let rect = gdk::Rectangle::new(0, 0, button.width().max(1), button.height().max(1));
+            popover.set_pointing_to(Some(&rect));
+            popover.popup();
+            TrayCommand::MenuAboutToShow {
+                item_id: item_id.clone(),
+            }
+        } else {
+            TrayCommand::ContextMenu {
+                item_id: item_id.clone(),
+                x: 0,
+                y: 0,
+            }
+        };
+        core.send(command);
     });
 
     button.add_controller(click);
 }
 
+/// Sends whole scroll steps. `DISCRETE` makes GTK add up a touchpad's small
+/// deltas into steps, so a swipe does not send one `Scroll` per motion event.
 fn install_scroll(button: &gtk::Button, core: &Rc<Core>, item_id: &str) {
     let scroll = gtk::EventControllerScroll::new(
-        gtk::EventControllerScrollFlags::VERTICAL | gtk::EventControllerScrollFlags::HORIZONTAL,
+        gtk::EventControllerScrollFlags::VERTICAL
+            | gtk::EventControllerScrollFlags::HORIZONTAL
+            | gtk::EventControllerScrollFlags::DISCRETE,
     );
     let core = Rc::clone(core);
     let item_id = item_id.to_string();
 
     scroll.connect_scroll(move |_, dx, dy| {
+        // Scrolling down or right is a negative delta for the item.
         let (delta, horizontal) = if dy != 0.0 {
-            (if dy > 0.0 { -1 } else { 1 }, false)
+            (-(dy.round() as i32), false)
         } else if dx != 0.0 {
-            (if dx > 0.0 { -1 } else { 1 }, true)
+            (-(dx.round() as i32), true)
         } else {
             return glib::Propagation::Proceed;
         };
+        if delta == 0 {
+            return glib::Propagation::Stop;
+        }
 
         core.send(TrayCommand::Scroll {
             item_id: item_id.clone(),
@@ -314,6 +358,41 @@ fn install_scroll(button: &gtk::Button, core: &Rc<Core>, item_id: &str) {
     });
 
     button.add_controller(scroll);
+}
+
+/// Whether two menu trees render to the same model. The enabled and toggle
+/// states live in the actions, so they may differ.
+fn same_structure(left: &[TrayMenuItem], right: &[TrayMenuItem]) -> bool {
+    left.len() == right.len()
+        && left.iter().zip(right).all(|(left, right)| {
+            left.id == right.id
+                && left.label == right.label
+                && left.visible == right.visible
+                && left.kind == right.kind
+                && left.is_toggle() == right.is_toggle()
+                && left.icon_name == right.icon_name
+                && same_structure(&left.children, &right.children)
+        })
+}
+
+/// Sets each action's enabled and toggle state from the menu tree.
+fn update_actions(group: &gio::SimpleActionGroup, items: &[TrayMenuItem]) {
+    for item in items {
+        if !item.children.is_empty() {
+            update_actions(group, &item.children);
+            continue;
+        }
+        let Some(action) = group
+            .lookup_action(&format!("item{}", item.id))
+            .and_then(|action| action.downcast::<gio::SimpleAction>().ok())
+        else {
+            continue;
+        };
+        action.set_enabled(item.enabled);
+        if item.is_toggle() {
+            action.set_state(&(item.toggle_state == TrayToggleState::On).to_variant());
+        }
+    }
 }
 
 /// Builds the menu from the D-Bus menu tree.
@@ -430,5 +509,48 @@ fn set_icon(image: &gtk::Image, icon: Option<&TrayIcon>) {
             image.set_paintable(Some(&texture));
         }
         None => image.set_icon_name(Some("image-missing")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nosh_core::TrayToggleType;
+
+    fn entry(id: i32, label: &str) -> TrayMenuItem {
+        TrayMenuItem {
+            id,
+            label: label.to_string(),
+            enabled: true,
+            visible: true,
+            kind: TrayMenuItemKind::Standard,
+            toggle_type: None,
+            toggle_state: TrayToggleState::Off,
+            icon_name: None,
+            shortcut: Vec::new(),
+            children: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn enabled_and_toggle_state_are_not_structure() {
+        let mut toggle = entry(2, "Mute");
+        toggle.toggle_type = Some(TrayToggleType::Checkmark);
+        let before = vec![entry(1, "Open"), toggle.clone()];
+
+        let mut after = before.clone();
+        after[0].enabled = false;
+        after[1].toggle_state = TrayToggleState::On;
+        assert!(same_structure(&before, &after));
+
+        let mut relabelled = before.clone();
+        relabelled[0].label = "Show".to_string();
+        assert!(!same_structure(&before, &relabelled));
+
+        let mut nested = before.clone();
+        nested[0].children.push(entry(3, "Child"));
+        assert!(!same_structure(&before, &nested));
+
+        assert!(!same_structure(&before, &before[..1]));
     }
 }

@@ -291,6 +291,8 @@ impl ShellState {
 
     fn set_tray_menu(&mut self, item_id: String, menu: Option<TrayMenu>) {
         match menu {
+            // A menu for an item that is not shown would never be dropped.
+            Some(_) if !self.tray.iter().any(|item| item.item_id == item_id) => {}
             Some(menu) => {
                 self.tray_menus.insert(item_id, menu);
             }
@@ -397,6 +399,16 @@ mod tests {
         state.audio.sinks.push(sink(1, volume));
         state.audio.default_sink = Some(sink(1, volume));
         state
+    }
+
+    #[test]
+    fn a_menu_for_an_item_that_is_not_shown_is_dropped() {
+        let mut state = ShellState::default();
+        state.apply_tray(TrayEvent::MenuUpdated {
+            item_id: "gone".to_string(),
+            menu: Some(TrayMenu::default()),
+        });
+        assert!(state.tray_menus.is_empty());
     }
 
     #[test]

@@ -34,6 +34,7 @@ use crate::quick_settings::QuickSettingsWindow;
 
 pub struct BarWindow {
     connector: String,
+    monitor: gdk::Monitor,
     window: gtk::ApplicationWindow,
     workspaces: Workspaces,
     stats: SystemStats,
@@ -43,6 +44,8 @@ pub struct BarWindow {
     battery: Battery,
     volume: Volume,
     media: media::Media,
+    quick_settings: Rc<QuickSettingsWindow>,
+    quick_settings_visible: Option<glib::SignalHandlerId>,
 }
 
 impl BarWindow {
@@ -92,23 +95,21 @@ impl BarWindow {
         let battery = Battery::new();
         let volume = Volume::new(core);
 
-        let quick_settings_button = gtk::Button::new();
-        quick_settings_button.add_css_class("square-icon");
-        quick_settings_button.set_focus_on_click(false);
-        quick_settings_button.set_child(Some(&gtk::Image::from_icon_name(
-            "preferences-other-symbolic",
-        )));
+        let (quick_settings_button, quick_settings_icon) = icon_button();
+        quick_settings_icon.set_icon_name(Some("preferences-other-symbolic"));
         quick_settings_button.set_tooltip_text(Some("Quick settings"));
-        {
+        // The network and battery icons have no menu of their own. Quick
+        // settings shows both, so they open it too.
+        for button in [&quick_settings_button, network.widget(), battery.widget()] {
             let quick_settings = Rc::clone(&quick_settings);
             let monitor = monitor.clone();
-            quick_settings_button.connect_clicked(move |_| {
+            button.connect_clicked(move |_| {
                 quick_settings.toggle(Some(&monitor));
             });
         }
-        {
-            // The quick settings window outlives individual bars, so this
-            // handler must not keep the bar's button alive.
+        // The quick settings window outlives individual bars, so this handler
+        // must not keep the bar's button alive, and `destroy()` disconnects it.
+        let quick_settings_visible = {
             let button = quick_settings_button.downgrade();
             quick_settings
                 .window()
@@ -116,13 +117,9 @@ impl BarWindow {
                     let Some(button) = button.upgrade() else {
                         return;
                     };
-                    if window.is_visible() {
-                        button.add_css_class("is-open");
-                    } else {
-                        button.remove_css_class("is-open");
-                    }
-                });
-        }
+                    set_class(&button, "is-open", window.is_visible());
+                })
+        };
 
         let left = section(gtk::Align::Start);
         let left_island = island("IslandStart");
@@ -222,6 +219,7 @@ impl BarWindow {
 
         Self {
             connector,
+            monitor: monitor.clone(),
             window,
             workspaces,
             stats,
@@ -231,14 +229,25 @@ impl BarWindow {
             battery,
             volume,
             media,
+            quick_settings,
+            quick_settings_visible: Some(quick_settings_visible),
         }
+    }
+
+    /// The monitor this bar was created for. A replugged output comes back as
+    /// a new monitor object, so the caller compares it to recreate the bar.
+    pub fn monitor(&self) -> &gdk::Monitor {
+        &self.monitor
     }
 
     pub fn present(&self) {
         self.window.present();
     }
 
-    pub fn destroy(&self) {
+    pub fn destroy(&mut self) {
+        if let Some(handler) = self.quick_settings_visible.take() {
+            self.quick_settings.window().disconnect(handler);
+        }
         self.window.destroy();
     }
 
@@ -377,4 +386,24 @@ fn island(class: &str) -> gtk::Box {
     island.add_css_class(class);
     island.set_valign(gtk::Align::Start);
     island
+}
+
+/// A square bar button holding one symbolic icon, as used by the indicators
+/// on the right. The caller sets the icon name and any click action.
+fn icon_button() -> (gtk::Button, gtk::Image) {
+    let button = gtk::Button::new();
+    button.add_css_class("square-icon");
+    button.set_focus_on_click(false);
+    let icon = gtk::Image::new();
+    button.set_child(Some(&icon));
+    (button, icon)
+}
+
+/// Adds or removes one CSS class.
+fn set_class(widget: &impl IsA<gtk::Widget>, class: &str, on: bool) {
+    if on {
+        widget.add_css_class(class);
+    } else {
+        widget.remove_css_class(class);
+    }
 }

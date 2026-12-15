@@ -7,9 +7,13 @@
 
 mod card;
 mod history;
+mod icon;
+mod markup;
 
-pub(crate) use card::{format_time, set_body_markup};
+pub(crate) use card::format_time;
 pub use history::NotificationHistory;
+pub(crate) use icon::notification_icon;
+pub(crate) use markup::set_body_markup;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -20,8 +24,8 @@ use gtk::prelude::*;
 use gtk4 as gtk;
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use nosh_core::{
-    select_monitor, Core, Corner, MonitorLayout, Notification, NotificationModel,
-    NotificationSettings,
+    select_monitor, Core, Corner, MonitorLayout, Notification, NotificationCommand,
+    NotificationModel, NotificationSettings,
 };
 
 use card::NotificationCard;
@@ -46,6 +50,8 @@ struct Inner {
     layout: RefCell<MonitorLayout>,
     visible: RefCell<Vec<u32>>,
     cards: RefCell<HashMap<u32, Rc<NotificationCard>>>,
+    /// Open notifications without a card: there is no room, or popups are held
+    /// back by do not disturb or the lock screen.
     queued: RefCell<VecDeque<Notification>>,
     monitor: RefCell<Option<String>>,
     dnd: Cell<bool>,
@@ -110,13 +116,12 @@ impl NotificationsWindow {
             .collect();
         self.inner.retain(&ids);
 
-        if !model.settings.dont_disturb {
-            for notification in &model.notifications {
-                if !self.inner.is_known(notification.id) {
-                    self.inner.enqueue(notification.clone());
-                }
+        for notification in &model.notifications {
+            if !self.inner.is_known(notification.id) {
+                self.inner.enqueue(notification.clone());
             }
         }
+        self.inner.promote();
         self.inner.sync_placement();
     }
 
@@ -125,10 +130,7 @@ impl NotificationsWindow {
         self.inner.sync_placement();
     }
 
-    pub fn received(&self, notification: &Notification, suppress_popup: bool) {
-        if suppress_popup || self.inner.dnd.get() {
-            return;
-        }
+    pub fn received(&self, notification: &Notification) {
         self.inner.enqueue(notification.clone());
     }
 
@@ -140,24 +142,27 @@ impl NotificationsWindow {
         }
     }
 
+    /// Cards already on screen stay. The queue waits until do not disturb
+    /// ends, and what has not expired by then is shown.
     pub fn set_dnd(&self, enabled: bool) {
         self.inner.dnd.set(enabled);
-        if !enabled {
-            self.inner.promote();
-            self.inner.sync_visibility();
-        }
+        self.inner.start_held_timeouts();
+        self.inner.promote();
     }
 
-    /// A session lock forbids mapping a new surface. Cards on screen are
-    /// dismissed and new popups are dropped, so nothing reappears after the
-    /// unlock. The history and the core model keep the notification.
+    /// A session lock forbids mapping a new surface, so the window hides. The
+    /// timeouts run on, and what is still open after the unlock comes back.
     pub fn set_locked(&self, locked: bool) {
         if self.inner.locked.replace(locked) == locked {
             return;
         }
         if locked {
-            self.inner.dismiss_all();
+            for card in self.inner.cards.borrow().values() {
+                card.release();
+            }
+            self.inner.start_held_timeouts();
         }
+        self.inner.promote();
         self.inner.sync_visibility();
     }
 }
@@ -192,10 +197,21 @@ impl Inner {
             || self.queued.borrow().iter().any(|item| item.id == id)
     }
 
-    fn enqueue(&self, notification: Notification) {
-        if self.locked.get() {
-            return;
+    /// True while no new card may appear.
+    fn held(&self) -> bool {
+        self.dnd.get() || self.locked.get()
+    }
+
+    /// A queued notification normally waits for its card before its timeout
+    /// starts. While popups are held back it may never get one, so it starts
+    /// right away and ends up in the history.
+    fn start_held_timeouts(&self) {
+        if self.held() {
+            self.core.send(NotificationCommand::StartAllTimeouts);
         }
+    }
+
+    fn enqueue(&self, notification: Notification) {
         let id = notification.id;
 
         if self.cards.borrow().contains_key(&id) {
@@ -203,28 +219,23 @@ impl Inner {
             return;
         }
 
-        if let Some(slot) = self
-            .queued
-            .borrow_mut()
-            .iter_mut()
-            .find(|item| item.id == id)
         {
-            *slot = notification;
-            return;
+            let mut queued = self.queued.borrow_mut();
+            match queued.iter_mut().find(|item| item.id == id) {
+                Some(slot) => *slot = notification,
+                None => queued.push_back(notification),
+            }
         }
-
-        if self.visible.borrow().len() < self.max_visible() {
-            self.show_card(notification);
-        } else {
-            self.queued.borrow_mut().push_back(notification);
+        if self.held() {
+            self.core.send(NotificationCommand::StartTimeout(id));
         }
+        self.promote();
     }
 
     fn show_card(&self, notification: Notification) {
         tracing::info!(
             id = notification.id,
             app = %notification.app_name,
-            summary = %notification.summary,
             "notification card shown"
         );
         let card = self.build_card(notification.clone());
@@ -269,14 +280,13 @@ impl Inner {
     }
 
     fn build_card(&self, notification: Notification) -> Rc<NotificationCard> {
-        let timeout = i64::from(self.settings.borrow().display_timeout);
         let weak = self.self_weak.borrow().clone();
         let on_done: Rc<dyn Fn(u32)> = Rc::new(move |id| {
             if let Some(inner) = weak.upgrade() {
                 inner.finished(id);
             }
         });
-        NotificationCard::new(&notification, timeout, Rc::clone(&self.core), on_done)
+        NotificationCard::new(&notification, Rc::clone(&self.core), on_done)
     }
 
     /// Removes a card after its exit animation and promotes the next queued
@@ -292,10 +302,9 @@ impl Inner {
         self.sync_visibility();
     }
 
-    /// Shows queued notifications while there is room. DND keeps the queue
-    /// parked until it is turned off.
+    /// Shows queued notifications while there is room and popups are allowed.
     fn promote(&self) {
-        if self.dnd.get() {
+        if self.held() {
             return;
         }
         loop {
@@ -306,14 +315,6 @@ impl Inner {
                 break;
             };
             self.show_card(next);
-        }
-    }
-
-    fn dismiss_all(&self) {
-        self.queued.borrow_mut().clear();
-        let cards: Vec<Rc<NotificationCard>> = self.cards.borrow().values().cloned().collect();
-        for card in cards {
-            card.dismiss();
         }
     }
 

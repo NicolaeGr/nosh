@@ -7,6 +7,8 @@
 //! stays pinned to the card's left edge and the media label to its right edge,
 //! so they travel to opposite corners while the card grows.
 
+mod notifications;
+
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -18,10 +20,12 @@ use gtk::glib;
 use gtk::prelude::*;
 use gtk4 as gtk;
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
-use nosh_core::{Core, FeedCard, FeedPoint, FeedSnapshot, MediaModel, Notification, Urgency};
+use nosh_core::{
+    Core, FeedCard, FeedPoint, FeedSnapshot, MediaCommand, MediaModel, PanelFeedCommand,
+};
 
-use crate::notifications::{format_time, set_body_markup, NotificationHistory};
-use nosh_core::{MediaCommand, PanelFeedCommand};
+use crate::notifications::NotificationHistory;
+use notifications::NotificationsView;
 
 /// Panel size in logical pixels. The stylesheet uses a 12px root font. The
 /// calendar tab is wider than the media tab.
@@ -319,9 +323,12 @@ impl CenterPanelWindow {
         self.inner.calendar.set_feed(snapshot);
     }
 
-    /// Rebuilds the notification list after the history changed.
+    /// Rebuilds the notification list after it changed. A hidden panel waits,
+    /// because `open` rebuilds it anyway.
     pub fn refresh_notifications(&self) {
-        self.inner.notifications_view.refresh();
+        if self.is_open() {
+            self.inner.notifications_view.queue_refresh();
+        }
     }
 
     /// Updates the media tab and the header label. When the player stops, the
@@ -761,8 +768,8 @@ fn build_content(
     content.append(&header);
 
     let calendar = CalendarView::new(date);
-    let media_view = MediaView::new(core);
-    let notifications_view = NotificationsView::new(history);
+    let media_view = MediaView::new(Rc::clone(&core));
+    let notifications_view = NotificationsView::new(core, history);
 
     let stack = gtk::Stack::new();
     stack.add_css_class("CenterPanelStack");
@@ -803,219 +810,6 @@ fn build_calendar_page(
         .set_size_request(CALENDAR_COLUMN_WIDTH, -1);
     columns.append(calendar.widget());
     columns
-}
-
-/// The notifications column: a count, a scrolling list grouped by urgency,
-/// and a clear-all action.
-struct NotificationsView {
-    root: gtk::Box,
-    count: gtk::Label,
-    list: gtk::Box,
-    clear: gtk::Button,
-    history: Rc<NotificationHistory>,
-}
-
-impl NotificationsView {
-    fn new(history: Rc<NotificationHistory>) -> Rc<Self> {
-        let root = gtk::Box::new(gtk::Orientation::Vertical, 8);
-        root.add_css_class("CenterPanelNotifications");
-        root.set_hexpand(true);
-        root.set_vexpand(true);
-
-        let header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        let title = section_title("Notifications");
-        title.set_hexpand(true);
-        let count = gtk::Label::new(Some("0"));
-        count.add_css_class("CenterPanelSectionCount");
-        count.set_valign(gtk::Align::Center);
-        header.append(&title);
-        header.append(&count);
-        root.append(&header);
-
-        let list = gtk::Box::new(gtk::Orientation::Vertical, 6);
-        list.add_css_class("CenterPanelNotificationList");
-        list.set_vexpand(true);
-
-        let scroller = gtk::ScrolledWindow::new();
-        scroller.add_css_class("CenterPanelNotificationScroll");
-        scroller.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
-        scroller.set_propagate_natural_height(false);
-        scroller.set_vexpand(true);
-        scroller.set_child(Some(&list));
-        root.append(&scroller);
-
-        let clear = gtk::Button::with_label("Clear all");
-        clear.add_css_class("CenterPanelClearAll");
-        clear.set_focus_on_click(false);
-        clear.set_halign(gtk::Align::End);
-        root.append(&clear);
-
-        let view = Rc::new(Self {
-            root,
-            count,
-            list,
-            clear,
-            history,
-        });
-        let weak = Rc::downgrade(&view);
-        view.clear.connect_clicked(move |_| {
-            if let Some(view) = weak.upgrade() {
-                view.history.clear();
-                view.refresh();
-            }
-        });
-        view.refresh();
-        view
-    }
-
-    fn widget(&self) -> &gtk::Box {
-        &self.root
-    }
-
-    fn refresh(self: &Rc<Self>) {
-        while let Some(child) = self.list.first_child() {
-            self.list.remove(&child);
-        }
-
-        let entries = self.history.entries();
-        let count = self.history.len();
-        self.count.set_text(&count.to_string());
-        self.clear.set_sensitive(count > 0);
-
-        if entries.is_empty() {
-            let empty = gtk::Label::new(Some("No notifications"));
-            empty.add_css_class("CenterPanelEmpty");
-            empty.set_xalign(0.0);
-            self.list.append(&empty);
-            return;
-        }
-
-        for urgency in [Urgency::Critical, Urgency::Normal, Urgency::Low] {
-            let group: Vec<&Notification> = entries
-                .iter()
-                .filter(|notification| notification.urgency() == urgency)
-                .collect();
-            if group.is_empty() {
-                continue;
-            }
-            let heading = gtk::Label::new(Some(urgency_title(urgency)));
-            heading.add_css_class("CenterPanelGroupTitle");
-            heading.set_xalign(0.0);
-            self.list.append(&heading);
-            for notification in group {
-                self.list
-                    .append(&notification_row(notification, Rc::downgrade(self)));
-            }
-        }
-    }
-}
-
-fn urgency_title(urgency: Urgency) -> &'static str {
-    match urgency {
-        Urgency::Critical => "Critical",
-        Urgency::Normal => "Normal",
-        Urgency::Low => "Low",
-    }
-}
-
-fn notification_icon(notification: &Notification) -> gtk::Image {
-    if let Some(path) = notification.image_path() {
-        if std::path::Path::new(&path).is_file() {
-            let image = gtk::Image::from_file(&path);
-            image.set_pixel_size(12);
-            return image;
-        }
-    }
-
-    let app_icon = notification.app_icon.as_str();
-    if !app_icon.is_empty() {
-        let path = std::path::Path::new(app_icon);
-        if path.is_absolute() && path.is_file() {
-            let image = gtk::Image::from_file(path);
-            image.set_pixel_size(12);
-            return image;
-        }
-        return gtk::Image::from_icon_name(app_icon);
-    }
-
-    gtk::Image::from_icon_name("dialog-information-symbolic")
-}
-
-fn notification_row(
-    notification: &Notification,
-    view: std::rc::Weak<NotificationsView>,
-) -> gtk::Box {
-    let row = gtk::Box::new(gtk::Orientation::Vertical, 3);
-    row.add_css_class("CenterPanelNotification");
-    match notification.urgency() {
-        Urgency::Critical => row.add_css_class("critical"),
-        Urgency::Low => row.add_css_class("low"),
-        Urgency::Normal => {}
-    }
-
-    // The icon shares the first line with the sender, so the title and body
-    // keep the full width of the card.
-    let header = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    let icon = notification_icon(notification);
-    icon.add_css_class("CenterPanelNotificationIcon");
-    icon.set_valign(gtk::Align::Center);
-
-    let app = if notification.app_name.is_empty() {
-        "Notification"
-    } else {
-        notification.app_name.as_str()
-    };
-    let app_label = gtk::Label::new(Some(app));
-    app_label.add_css_class("CenterPanelNotificationApp");
-    app_label.set_xalign(0.0);
-    app_label.set_hexpand(true);
-    app_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    app_label.set_lines(1);
-
-    let time_label = gtk::Label::new(Some(&format_time(notification.time)));
-    time_label.add_css_class("CenterPanelNotificationTime");
-
-    let close = gtk::Button::new();
-    close.add_css_class("CenterPanelNotificationClose");
-    close.set_focus_on_click(false);
-    close.set_tooltip_text(Some("Dismiss"));
-    close.set_valign(gtk::Align::Center);
-    let close_icon = gtk::Image::from_icon_name("window-close-symbolic");
-    close.set_child(Some(&close_icon));
-    let id = notification.id;
-    close.connect_clicked(move |_| {
-        if let Some(view) = view.upgrade() {
-            view.history.remove(id);
-            view.refresh();
-        }
-    });
-
-    header.append(&icon);
-    header.append(&app_label);
-    header.append(&time_label);
-    header.append(&close);
-    row.append(&header);
-
-    let title_label = gtk::Label::new(Some(&notification.summary));
-    title_label.add_css_class("CenterPanelNotificationTitle");
-    title_label.set_xalign(0.0);
-    title_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    title_label.set_lines(1);
-    row.append(&title_label);
-
-    if !notification.body.is_empty() {
-        let body_label = gtk::Label::new(None);
-        body_label.add_css_class("CenterPanelNotificationBody");
-        body_label.set_xalign(0.0);
-        body_label.set_wrap(true);
-        body_label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
-        body_label.set_lines(2);
-        body_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        set_body_markup(&body_label, &notification.body);
-        row.append(&body_label);
-    }
-
-    row
 }
 
 /// The calendar side: a working month switcher, the day grid, and the panel

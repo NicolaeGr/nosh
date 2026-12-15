@@ -1,17 +1,17 @@
-//! Expired notifications kept for the centre panel.
+//! The notifications the centre panel lists.
 //!
-//! The daemon drops a notification when it expires. The UI keeps a copy of the
-//! ones that ran out on their own, so the panel can list them after the popup
-//! is gone. A notification the user dismisses or acts on is forgotten.
+//! This mirrors the core: the open notifications, including those that came
+//! in under do not disturb or the lock screen, and then the expired ones.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 
-use nosh_core::{ClosedReason, Notification};
+use nosh_core::{Notification, NotificationEvent};
 
 #[derive(Default)]
 pub struct NotificationHistory {
-    pending: RefCell<HashMap<u32, Notification>>,
+    /// Newest first.
+    open: RefCell<Vec<Notification>>,
+    /// Newest first.
     expired: RefCell<Vec<Notification>>,
 }
 
@@ -20,52 +20,58 @@ impl NotificationHistory {
         Self::default()
     }
 
-    /// Remembers a notification while it can still expire.
-    pub fn remember(&self, notification: &Notification) {
-        self.pending
-            .borrow_mut()
-            .insert(notification.id, notification.clone());
-    }
-
-    /// Resolves a notification. Expired ones move into the panel list, newest
-    /// first. Any other close reason drops them.
-    pub fn close(&self, id: u32, reason: ClosedReason) {
-        let Some(notification) = self.pending.borrow_mut().remove(&id) else {
-            return;
-        };
-        if reason != ClosedReason::Expired {
-            return;
-        }
-
+    /// Follows a core event and returns whether the list changed.
+    pub fn apply(&self, event: &NotificationEvent) -> bool {
+        let mut open = self.open.borrow_mut();
         let mut expired = self.expired.borrow_mut();
-        if expired.iter().all(|entry| entry.id != id) {
-            expired.insert(0, notification);
+        match event {
+            NotificationEvent::Snapshot(model) => {
+                *open = model.notifications.iter().rev().cloned().collect();
+                *expired = model.history.clone();
+            }
+            NotificationEvent::Received { notification, .. } => {
+                match open.iter_mut().find(|entry| entry.id == notification.id) {
+                    Some(entry) => *entry = notification.clone(),
+                    None => open.insert(0, notification.clone()),
+                }
+            }
+            NotificationEvent::Archived(notification) => {
+                open.retain(|entry| entry.id != notification.id);
+                expired.retain(|entry| entry.id != notification.id);
+                expired.insert(0, notification.clone());
+                expired.truncate(nosh_core::notifications::store::MAX_HISTORY);
+            }
+            NotificationEvent::Closed { id, .. } => {
+                let before = open.len();
+                open.retain(|entry| entry.id != *id);
+                return open.len() != before;
+            }
+            NotificationEvent::Forgotten(id) => expired.retain(|entry| entry.id != *id),
+            NotificationEvent::HistoryCleared => expired.clear(),
+            NotificationEvent::Invoked { .. }
+            | NotificationEvent::DndChanged { .. }
+            | NotificationEvent::Unavailable => return false,
         }
+        true
     }
 
-    /// The expired notifications, newest first.
+    /// Every listed notification, newest first within the open and then the
+    /// expired ones.
     pub fn entries(&self) -> Vec<Notification> {
-        self.expired.borrow().clone()
+        let mut entries = self.open.borrow().clone();
+        entries.extend(self.expired.borrow().iter().cloned());
+        entries
     }
 
-    /// Drops one expired notification from the panel list.
-    pub fn remove(&self, id: u32) {
-        self.expired.borrow_mut().retain(|entry| entry.id != id);
-    }
-
-    pub fn len(&self) -> usize {
-        self.expired.borrow().len()
-    }
-
-    pub fn clear(&self) {
-        self.expired.borrow_mut().clear();
+    pub fn is_open(&self, id: u32) -> bool {
+        self.open.borrow().iter().any(|entry| entry.id == id)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nosh_core::NotificationState;
+    use nosh_core::ClosedReason;
 
     fn notification(id: u32) -> Notification {
         Notification {
@@ -78,61 +84,68 @@ mod tests {
             hints: Default::default(),
             expire_timeout: -1,
             time: 0,
-            state: NotificationState::Received,
         }
     }
 
-    #[test]
-    fn an_expired_notification_moves_into_the_list() {
-        let history = NotificationHistory::new();
-        history.remember(&notification(1));
-        history.close(1, ClosedReason::Expired);
+    fn receive(history: &NotificationHistory, id: u32) {
+        history.apply(&NotificationEvent::Received {
+            notification: notification(id),
+            replaced: false,
+            suppress_popup: true,
+        });
+    }
 
-        assert_eq!(history.len(), 1);
-        assert_eq!(history.entries()[0].id, 1);
+    fn expire(history: &NotificationHistory, id: u32) {
+        history.apply(&NotificationEvent::Archived(notification(id)));
+        history.apply(&NotificationEvent::Closed {
+            id,
+            reason: ClosedReason::Expired,
+        });
+    }
+
+    fn ids(history: &NotificationHistory) -> Vec<u32> {
+        history.entries().iter().map(|entry| entry.id).collect()
     }
 
     #[test]
-    fn a_dismissed_notification_is_forgotten() {
+    fn open_notifications_come_before_expired_ones() {
         let history = NotificationHistory::new();
-        history.remember(&notification(1));
-        history.close(1, ClosedReason::DismissedByUser);
+        for id in [1, 2, 3, 4] {
+            receive(&history, id);
+        }
+        expire(&history, 4);
+        expire(&history, 2);
 
-        assert_eq!(history.len(), 0);
+        assert_eq!(ids(&history), [3, 1, 2, 4]);
+        assert!(history.is_open(3));
+        assert!(!history.is_open(4));
     }
 
     #[test]
-    fn newer_expirations_come_first() {
+    fn a_closed_notification_is_dropped() {
         let history = NotificationHistory::new();
+        receive(&history, 1);
+        let closed = NotificationEvent::Closed {
+            id: 1,
+            reason: ClosedReason::DismissedByUser,
+        };
+        assert!(history.apply(&closed));
+        assert!(!history.apply(&closed));
+        assert!(ids(&history).is_empty());
+    }
+
+    #[test]
+    fn forgetting_and_clearing_leave_the_open_ones() {
+        let history = NotificationHistory::new();
+        for id in [1, 2, 3, 4] {
+            receive(&history, id);
+        }
         for id in [1, 2, 3] {
-            history.remember(&notification(id));
-            history.close(id, ClosedReason::Expired);
+            expire(&history, id);
         }
-
-        let ids: Vec<u32> = history.entries().iter().map(|entry| entry.id).collect();
-        assert_eq!(ids, [3, 2, 1]);
-    }
-
-    #[test]
-    fn removing_one_entry_keeps_the_rest() {
-        let history = NotificationHistory::new();
-        for id in [1, 2, 3] {
-            history.remember(&notification(id));
-            history.close(id, ClosedReason::Expired);
-        }
-        history.remove(2);
-
-        let ids: Vec<u32> = history.entries().iter().map(|entry| entry.id).collect();
-        assert_eq!(ids, [3, 1]);
-    }
-
-    #[test]
-    fn clearing_leaves_no_entries() {
-        let history = NotificationHistory::new();
-        history.remember(&notification(1));
-        history.close(1, ClosedReason::Expired);
-        history.clear();
-
-        assert_eq!(history.len(), 0);
+        history.apply(&NotificationEvent::Forgotten(2));
+        assert_eq!(ids(&history), [4, 3, 1]);
+        history.apply(&NotificationEvent::HistoryCleared);
+        assert_eq!(ids(&history), [4]);
     }
 }

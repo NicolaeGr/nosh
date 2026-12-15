@@ -291,37 +291,27 @@ impl Ui {
     }
 
     fn apply_notification_event(&self, event: NotificationEvent) {
+        if self.notification_history.apply(&event) {
+            self.center_panel.refresh_notifications();
+        }
         match event {
             NotificationEvent::Snapshot(model) => {
-                for notification in &model.notifications {
-                    self.notification_history.remember(notification);
-                }
                 self.notifications.apply_snapshot(&model);
                 self.quick_settings.set_dnd(model.settings.dont_disturb);
-                self.center_panel.refresh_notifications();
             }
-            NotificationEvent::Received {
-                notification,
-                suppress_popup,
-                ..
-            } => {
-                self.notification_history.remember(&notification);
-                self.notifications.received(&notification, suppress_popup);
+            NotificationEvent::Received { notification, .. } => {
+                self.notifications.received(&notification);
             }
-            NotificationEvent::Closed { id, reason } => {
-                self.notifications.closed(id);
-                self.notification_history.close(id, reason);
-                self.center_panel.refresh_notifications();
-            }
+            NotificationEvent::Closed { id, .. } => self.notifications.closed(id),
             NotificationEvent::DndChanged { enabled } => {
                 self.notifications.set_dnd(enabled);
                 self.quick_settings.set_dnd(enabled);
             }
-            NotificationEvent::Invoked { .. } | NotificationEvent::BackendChanged { .. } => {}
-            NotificationEvent::Unavailable => {
-                self.notifications.set_dnd(false);
-                self.quick_settings.set_dnd_unavailable();
-            }
+            NotificationEvent::Archived(_)
+            | NotificationEvent::Forgotten(_)
+            | NotificationEvent::HistoryCleared
+            | NotificationEvent::Invoked { .. } => {}
+            NotificationEvent::Unavailable => self.quick_settings.set_dnd_unavailable(),
         }
     }
 

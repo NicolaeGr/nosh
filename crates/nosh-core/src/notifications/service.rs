@@ -1,26 +1,28 @@
 //! The notification service.
 //!
-//! Owns the daemon role, the store, DND, daemon timeouts, and persistence. The
-//! UI receives typed events and never sees D-Bus.
+//! Owns the daemon role, the store, the history, DND, every timeout, and
+//! persistence. The UI receives typed events and never sees D-Bus.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use async_channel::{Receiver, Sender};
+use async_channel::Receiver;
+use tokio::task::JoinHandle;
+use tokio::time::Instant;
 use zbus::Connection;
 
 use crate::backoff::{Backoff, RetryPolicy};
+use crate::error::NotificationError;
 use crate::event::Emitter;
 use crate::notifications::backend::{
     default_candidates, DaemonRole, IncomingRequest, NotificationBackendRef, NotificationCandidate,
     NotificationSession, NotifyRequest, NOTIFICATION_INTERFACE, NOTIFICATION_PATH,
 };
-use crate::notifications::image::normalize_image_hints;
+use crate::notifications::image::{normalize_image_hints, prune_cache};
 use crate::notifications::model::{
     parse_actions, sanitize_body, sanitize_label, ClosedReason, Notification, NotificationModel,
-    NotificationSettings, NotificationState, ACTION_DISMISS, ACTION_EXPIRE, HINT_ICON_DATA,
-    HINT_IMAGE_DATA_LEGACY,
+    NotificationSettings, ACTION_DISMISS, ACTION_EXPIRE, HINT_ICON_DATA, STORED_HINTS,
 };
 use crate::notifications::persistence;
 use crate::notifications::store::NotificationStore;
@@ -30,7 +32,10 @@ use crate::paths::NoshPaths;
 use crate::service::{seed, wait_or_closed};
 
 /// The debounce for state writes.
-pub const FLUSH_DELAY: Duration = Duration::from_millis(100);
+pub const FLUSH_DELAY: Duration = Duration::from_millis(500);
+/// A popup the pointer has left stays at least this long.
+const MIN_RESUME: Duration = Duration::from_secs(1);
+const SIGNAL_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone)]
 pub struct NotificationServiceConfig {
@@ -126,6 +131,9 @@ impl NotificationService {
             .await;
             store = outcome.store;
             settings = outcome.settings;
+            // The IDs belonged to the role that ended, so nobody can close
+            // these any more.
+            store.archive_live();
 
             if outcome.shutdown {
                 return;
@@ -183,20 +191,36 @@ impl NotificationService {
         };
         match persistence::load(&paths.notifications_store()) {
             Ok(state) => persistence::restore(&mut store, state),
-            Err(error) => tracing::warn!(%error, "the notification state could not be loaded"),
+            Err(error) => {
+                tracing::warn!(%error, "the notification state could not be loaded");
+                if matches!(error, NotificationError::Parse { .. }) {
+                    match persistence::set_aside(&paths.notifications_store()) {
+                        Ok(path) => {
+                            tracing::warn!(path = %path.display(), "kept the unreadable state file")
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, "the unreadable state file could not be kept")
+                        }
+                    }
+                }
+            }
         }
         store
     }
-}
-
-enum Wake {
-    Expire(u32),
 }
 
 struct SessionOutcome {
     store: NotificationStore,
     settings: NotificationSettings,
     shutdown: bool,
+}
+
+/// How far the timeout of a live notification has come. One without an entry
+/// has not started, or never expires.
+#[derive(Debug, Clone, Copy)]
+enum Timeout {
+    Running { deadline: Instant },
+    Paused { remaining: Duration },
 }
 
 struct SessionRunner {
@@ -207,9 +231,8 @@ struct SessionRunner {
     store: NotificationStore,
     cache_dir: Option<PathBuf>,
     store_path: Option<PathBuf>,
-    wake: Sender<Wake>,
-    timers: HashMap<u32, tokio::task::JoinHandle<()>>,
-    flush_dirty: bool,
+    timeouts: HashMap<u32, Timeout>,
+    dirty: bool,
     closed: bool,
 }
 
@@ -217,14 +240,13 @@ impl SessionRunner {
     async fn handle_request(&mut self, request: IncomingRequest) {
         match request {
             IncomingRequest::Notify(request) => self.notify(request).await,
-            IncomingRequest::Close(id) => self.close(id, ClosedReason::Closed).await,
+            IncomingRequest::Close { id, reply } => {
+                // An application may also take back one that already expired.
+                let found = self.close(id, ClosedReason::Closed).await || self.forget(id).await;
+                let _ = reply.send(found);
+            }
             IncomingRequest::ExternalClosed { id, reason } => {
-                let reason = ClosedReason::from_u32(reason);
-                self.cancel_timer(id);
-                if self.store.remove(id).is_some() {
-                    self.emit(NotificationEvent::Closed { id, reason }).await;
-                    self.flush_dirty = true;
-                }
+                self.close(id, ClosedReason::from_u32(reason)).await;
             }
             IncomingRequest::ExternalAction { id, action } => {
                 self.emit(NotificationEvent::Invoked { id, action }).await;
@@ -234,20 +256,50 @@ impl SessionRunner {
 
     async fn handle_command(&mut self, command: NotificationCommand) {
         match command {
-            NotificationCommand::Dismiss(id) => self.close(id, ClosedReason::DismissedByUser).await,
-            NotificationCommand::Expire(id) => self.close(id, ClosedReason::Expired).await,
-            NotificationCommand::Invoke { id, action } => self.invoke(id, action).await,
-            NotificationCommand::SetDnd(enabled) if self.settings.dont_disturb != enabled => {
-                self.settings.dont_disturb = enabled;
-                self.emit(NotificationEvent::DndChanged { enabled }).await;
+            NotificationCommand::Dismiss(id) => {
+                self.forward_dismiss(id).await;
+                self.close(id, ClosedReason::DismissedByUser).await;
             }
-            _ => {}
+            NotificationCommand::StartTimeout(id) => self.start_timeout(id),
+            NotificationCommand::StartAllTimeouts => {
+                let open: Vec<u32> = self.store.live().map(|entry| entry.id).collect();
+                for id in open {
+                    self.start_timeout(id);
+                }
+            }
+            NotificationCommand::PauseTimeout(id) => self.pause_timeout(id),
+            NotificationCommand::Invoke {
+                id,
+                action,
+                activation_token,
+            } => self.invoke(id, action, activation_token).await,
+            NotificationCommand::Forget(id) => {
+                self.forget(id).await;
+            }
+            NotificationCommand::ClearAll => {
+                let open: Vec<u32> = self.store.live().map(|entry| entry.id).collect();
+                for id in open {
+                    self.close(id, ClosedReason::DismissedByUser).await;
+                }
+                self.store.clear_history();
+                self.dirty = true;
+                self.emit(NotificationEvent::HistoryCleared).await;
+            }
+            NotificationCommand::SetDnd(enabled) => {
+                if self.settings.dont_disturb != enabled {
+                    self.settings.dont_disturb = enabled;
+                    self.emit(NotificationEvent::DndChanged { enabled }).await;
+                }
+            }
         }
     }
 
     async fn notify(&mut self, request: NotifyRequest) {
-        let timeout = self.settings.timeout_for(request.expire_timeout);
         let mut hints = request.hints;
+        if !request.app_icon.is_empty() {
+            // The icon name outranks the deprecated raw icon.
+            hints.remove(HINT_ICON_DATA);
+        }
         if let Some(cache_dir) = self.cache_dir.clone() {
             hints = tokio::task::spawn_blocking(move || {
                 normalize_image_hints(&mut hints, &cache_dir);
@@ -256,15 +308,16 @@ impl SessionRunner {
             .await
             .unwrap_or_default();
         }
-        hints.remove(HINT_IMAGE_DATA_LEGACY);
-        hints.remove(HINT_ICON_DATA);
+        hints.retain(|key, _| STORED_HINTS.contains(&key.as_str()));
 
-        let replaced = request.replaces_id != 0 && self.store.contains(request.replaces_id);
-        let id = if replaced {
+        // The specification returns `replaces_id` unchanged, also when that
+        // notification has already expired or was closed.
+        let id = if request.replaces_id != 0 {
             request.replaces_id
         } else {
             self.store.allocate_id()
         };
+        self.forget(id).await;
         let notification = Notification {
             id,
             app_name: sanitize_label(&request.app_name),
@@ -275,17 +328,14 @@ impl SessionRunner {
             hints,
             expire_timeout: request.expire_timeout,
             time: now(),
-            state: NotificationState::Received,
         };
 
-        self.store.insert(notification.clone());
-        tracing::info!(
-            id,
-            app = %notification.app_name,
-            summary = %notification.summary,
-            replaced,
-            "notification received"
-        );
+        self.timeouts.remove(&id);
+        let replaced = self.store.insert(notification.clone());
+        self.dirty = true;
+        // The text stays out of the log, because it can be private.
+        tracing::info!(id, app = %notification.app_name, replaced, "notification received");
+        let _ = request.reply.send(id);
 
         self.emit(NotificationEvent::Received {
             notification,
@@ -294,46 +344,54 @@ impl SessionRunner {
         })
         .await;
 
-        self.cancel_timer(id);
-        if !self.settings.ignore_timeout && timeout > 0 {
-            self.schedule_expiry(id, timeout);
-        }
-        self.flush_dirty = true;
-
-        let _ = request.reply.send(id);
-    }
-
-    async fn close(&mut self, id: u32, reason: ClosedReason) {
-        let removed = self.store.remove(id).is_some();
-        self.cancel_timer(id);
-
-        if removed {
-            if matches!(reason, ClosedReason::DismissedByUser) {
-                self.forward_dismiss(id).await;
-            }
-            self.emit_closed(id, reason).await;
-            self.emit(NotificationEvent::Closed { id, reason }).await;
-            self.flush_dirty = true;
-        } else if matches!(reason, ClosedReason::DismissedByUser) {
-            // A proxied daemon may hold notifications this process never saw.
-            self.forward_dismiss(id).await;
+        while let Some(oldest) = self.store.overflow() {
+            self.close(oldest, ClosedReason::Expired).await;
         }
     }
 
-    async fn expire(&mut self, id: u32) {
-        if self.store.contains(id) {
-            self.close(id, ClosedReason::Expired).await;
+    /// Ends a live notification and returns whether there was one. An expired
+    /// one goes into the history unless it is transient.
+    async fn close(&mut self, id: u32, reason: ClosedReason) -> bool {
+        let Some(notification) = self.store.remove(id) else {
+            return false;
+        };
+        self.timeouts.remove(&id);
+        self.dirty = true;
+
+        if matches!(self.role, DaemonRole::Owner) {
+            self.signal("NotificationClosed", &(id, reason.as_u32()))
+                .await;
         }
+        if reason == ClosedReason::Expired && !notification.is_transient() {
+            self.store.archive(notification.clone());
+            self.emit(NotificationEvent::Archived(notification)).await;
+        }
+        self.emit(NotificationEvent::Closed { id, reason }).await;
+        true
     }
 
-    async fn invoke(&mut self, id: u32, action: String) {
-        let Some(notification) = self.store.get(id).cloned() else {
+    /// Removes a history entry and returns whether there was one.
+    async fn forget(&mut self, id: u32) -> bool {
+        let found = self.store.forget(id);
+        if found {
+            self.dirty = true;
+            self.emit(NotificationEvent::Forgotten(id)).await;
+        }
+        found
+    }
+
+    async fn invoke(&mut self, id: u32, action: String, activation_token: Option<String>) {
+        let Some(notification) = self.store.get(id) else {
             return;
         };
         let resident = notification.is_resident();
 
         if matches!(self.role, DaemonRole::Owner) {
-            self.emit_action(id, &action).await;
+            // The token has to arrive before the action that uses it.
+            if let Some(token) = activation_token {
+                self.signal("ActivationToken", &(id, token)).await;
+            }
+            self.signal("ActionInvoked", &(id, action.as_str())).await;
         }
         self.emit(NotificationEvent::Invoked {
             id,
@@ -352,26 +410,39 @@ impl SessionRunner {
         }
     }
 
-    fn schedule_expiry(&mut self, id: u32, timeout_ms: i32) {
-        let wake = self.wake.clone();
-        let duration = Duration::from_millis(timeout_ms as u64);
-        let handle = tokio::spawn(async move {
-            tokio::time::sleep(duration).await;
-            let _ = wake.send(Wake::Expire(id)).await;
-        });
-        self.timers.insert(id, handle);
-    }
-
-    fn cancel_timer(&mut self, id: u32) {
-        if let Some(handle) = self.timers.remove(&id) {
-            handle.abort();
+    fn start_timeout(&mut self, id: u32) {
+        let Some(notification) = self.store.get(id) else {
+            return;
+        };
+        let duration = match self.timeouts.get(&id) {
+            Some(Timeout::Running { .. }) => return,
+            Some(Timeout::Paused { remaining }) => Some((*remaining).max(MIN_RESUME)),
+            None => self.settings.timeout_for(notification),
+        };
+        if let Some(duration) = duration {
+            let deadline = Instant::now() + duration;
+            self.timeouts.insert(id, Timeout::Running { deadline });
         }
     }
 
-    fn cancel_all_timers(&mut self) {
-        for (_, handle) in self.timers.drain() {
-            handle.abort();
+    fn pause_timeout(&mut self, id: u32) {
+        if let Some(timeout) = self.timeouts.get_mut(&id) {
+            if let Timeout::Running { deadline } = *timeout {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                *timeout = Timeout::Paused { remaining };
+            }
         }
+    }
+
+    /// The running timeout that ends first.
+    fn next_deadline(&self) -> Option<(Instant, u32)> {
+        self.timeouts
+            .iter()
+            .filter_map(|(id, timeout)| match timeout {
+                Timeout::Running { deadline } => Some((*deadline, *id)),
+                Timeout::Paused { .. } => None,
+            })
+            .min()
     }
 
     async fn emit(&mut self, event: NotificationEvent) {
@@ -380,74 +451,88 @@ impl SessionRunner {
         }
     }
 
-    async fn emit_closed(&mut self, id: u32, reason: ClosedReason) {
-        if !matches!(self.role, DaemonRole::Owner) {
-            return;
-        }
+    async fn signal<B>(&self, name: &'static str, body: &B)
+    where
+        B: serde::Serialize + zbus::DynamicType,
+    {
         let Some(connection) = &self.connection else {
             return;
         };
         let result = tokio::time::timeout(
-            Duration::from_secs(1),
+            SIGNAL_TIMEOUT,
             connection.emit_signal(
                 None::<&str>,
                 NOTIFICATION_PATH,
                 NOTIFICATION_INTERFACE,
-                "NotificationClosed",
-                &(id, reason.as_u32()),
+                name,
+                body,
             ),
         )
         .await;
-        if let Ok(Err(error)) = result {
-            tracing::debug!(%error, "the notification close signal was not delivered");
+        match result {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::debug!(%error, name, "a notification signal was not delivered")
+            }
+            Err(_) => tracing::debug!(name, "a notification signal timed out"),
         }
     }
 
-    async fn emit_action(&mut self, id: u32, action: &str) {
-        let Some(connection) = &self.connection else {
-            return;
-        };
-        let result = tokio::time::timeout(
-            Duration::from_secs(1),
-            connection.emit_signal(
-                None::<&str>,
-                NOTIFICATION_PATH,
-                NOTIFICATION_INTERFACE,
-                "ActionInvoked",
-                &(id, action),
-            ),
-        )
-        .await;
-        if let Ok(Err(error)) = result {
-            tracing::debug!(%error, "the notification action signal was not delivered");
-        }
-    }
-
-    async fn forward_dismiss(&mut self, id: u32) {
+    async fn forward_dismiss(&self, id: u32) {
         let DaemonRole::Proxy(proxy) = &self.role else {
             return;
         };
         let _ = tokio::time::timeout(
-            Duration::from_secs(1),
+            SIGNAL_TIMEOUT,
             proxy.call_method("CloseNotification", &(id,)),
         )
         .await;
     }
 
-    async fn persist(&mut self) {
-        let Some(path) = self.store_path.clone() else {
-            return;
-        };
+    /// Starts writing the current state on a blocking thread, so a slow disk
+    /// does not delay a `Notify` reply.
+    fn save(&mut self) -> Option<JoinHandle<()>> {
+        self.dirty = false;
+        let path = self.store_path.clone()?;
+        let cache_dir = self.cache_dir.clone();
         let store = self.store.clone();
-        match tokio::task::spawn_blocking(move || persistence::save(&path, &store)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => tracing::warn!(%error, "the notification state could not be saved"),
-            Err(error) => tracing::warn!(%error, "the notification state write panicked"),
-        }
+        Some(tokio::task::spawn_blocking(move || {
+            if let Err(error) = persistence::save(&path, &store) {
+                tracing::warn!(%error, "the notification state could not be saved");
+            }
+            if let Some(cache_dir) = cache_dir {
+                let used: HashSet<PathBuf> = store
+                    .live()
+                    .chain(store.history())
+                    .filter_map(Notification::image_path)
+                    .map(PathBuf::from)
+                    .collect();
+                prune_cache(&cache_dir, &used);
+            }
+        }))
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Sleeps until the instant, or forever without one.
+async fn sleep_until(instant: Option<Instant>) {
+    match instant {
+        Some(instant) => tokio::time::sleep_until(instant).await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn finish_save(saving: &mut Option<JoinHandle<()>>) {
+    match saving {
+        Some(task) => {
+            if let Err(error) = task.await {
+                tracing::warn!(%error, "the notification state write panicked");
+            }
+            *saving = None;
+        }
+        None => std::future::pending().await,
+    }
+}
+
 async fn run_session(
     session: NotificationSession,
     store: NotificationStore,
@@ -463,12 +548,7 @@ async fn run_session(
         incoming,
         role,
         task,
-        keepalive,
-        ..
     } = session;
-    let mut task = task;
-    let keepalive = keepalive;
-    let (wake, wake_events) = async_channel::unbounded();
     let mut runner = SessionRunner {
         connection,
         role,
@@ -477,16 +557,16 @@ async fn run_session(
         store,
         cache_dir: paths.map(NoshPaths::notifications_cache),
         store_path: paths.map(NoshPaths::notifications_store),
-        wake,
-        timers: HashMap::new(),
-        flush_dirty: false,
+        timeouts: HashMap::new(),
+        dirty: false,
         closed: false,
     };
 
-    let mut flush = Box::pin(tokio::time::sleep(Duration::from_secs(86_400)));
-    let mut flush_armed = false;
+    let mut flush_at: Option<Instant> = None;
+    let mut saving: Option<JoinHandle<()>> = None;
 
     let shutdown = loop {
+        let expiry = runner.next_deadline();
         tokio::select! {
             result = commands.recv() => {
                 let Ok(command) = result else { break true };
@@ -496,37 +576,38 @@ async fn run_session(
                 let Ok(request) = request else { break false };
                 runner.handle_request(request).await;
             }
-            wake = wake_events.recv() => {
-                if let Ok(Wake::Expire(id)) = wake {
-                    runner.expire(id).await;
+            _ = sleep_until(expiry.map(|(deadline, _)| deadline)) => {
+                if let Some((_, id)) = expiry {
+                    runner.close(id, ClosedReason::Expired).await;
                 }
             }
-            _ = &mut flush, if flush_armed => {
-                flush_armed = false;
-                runner.persist().await;
-                runner.flush_dirty = false;
+            _ = sleep_until(flush_at), if saving.is_none() => {
+                flush_at = None;
+                saving = runner.save();
             }
+            _ = finish_save(&mut saving) => {}
         }
 
         if runner.closed {
             break true;
         }
-        if runner.flush_dirty && !flush_armed {
-            flush
-                .as_mut()
-                .reset(tokio::time::Instant::now() + flush_delay);
-            flush_armed = true;
+        if runner.dirty && flush_at.is_none() {
+            flush_at = Some(Instant::now() + flush_delay);
         }
     };
 
-    if let Some(task) = task.take() {
+    if let Some(task) = task {
         task.abort();
     }
-    runner.cancel_all_timers();
-    if runner.flush_dirty {
-        runner.persist().await;
+    if saving.is_some() {
+        finish_save(&mut saving).await;
     }
-    drop(keepalive);
+    if runner.dirty {
+        saving = runner.save();
+        if saving.is_some() {
+            finish_save(&mut saving).await;
+        }
+    }
 
     SessionOutcome {
         store: runner.store,
@@ -541,7 +622,8 @@ async fn announce(
     settings: &NotificationSettings,
 ) -> Result<(), ()> {
     let model = NotificationModel {
-        notifications: store.snapshot(),
+        notifications: store.live().cloned().collect(),
+        history: store.history().to_vec(),
         settings: settings.clone(),
     };
     events
@@ -568,6 +650,7 @@ fn now() -> i64 {
 mod tests {
     use super::*;
     use crate::event::Event;
+    use async_channel::Sender;
     use async_trait::async_trait;
     use std::sync::Arc;
     use tokio::sync::oneshot;
@@ -684,9 +767,7 @@ mod tests {
                 connection: None,
                 incoming,
                 role: DaemonRole::Null,
-                capabilities: Arc::new(tokio::sync::RwLock::new(Vec::new())),
                 task: None,
-                keepalive: None,
             })
         }
     }
@@ -797,13 +878,11 @@ mod tests {
         harness.close().await;
     }
 
-    #[tokio::test]
-    async fn a_daemon_timeout_expires_the_notification() {
-        let harness = Harness::start(NotificationSettings::default());
-        let _ = harness.next_notification().await;
-        let id = harness.notify("short", 0, 20).await;
-        let _ = received(harness.next_notification().await);
-
+    async fn expect_expired(harness: &Harness, id: u32) {
+        match harness.next_notification().await {
+            NotificationEvent::Archived(notification) => assert_eq!(notification.id, id),
+            other => panic!("expected an archived event, got {other:?}"),
+        }
         assert_eq!(
             harness.next_notification().await,
             NotificationEvent::Closed {
@@ -811,25 +890,160 @@ mod tests {
                 reason: ClosedReason::Expired,
             }
         );
+    }
+
+    async fn expect_silence(harness: &Harness, duration: Duration) {
+        let event = tokio::time::timeout(duration, harness.events.recv()).await;
+        assert!(event.is_err(), "unexpected event {event:?}");
+    }
+
+    async fn send(harness: &Harness, command: NotificationCommand) {
+        harness.commands.send(command).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_timeout_starts_when_the_popup_is_shown() {
+        let harness = Harness::start(NotificationSettings::default());
+        let _ = harness.next_notification().await;
+        let id = harness.notify("short", 0, 20).await;
+        let _ = received(harness.next_notification().await);
+
+        expect_silence(&harness, Duration::from_millis(80)).await;
+        send(&harness, NotificationCommand::StartTimeout(id)).await;
+        expect_expired(&harness, id).await;
 
         harness.close().await;
     }
 
     #[tokio::test]
-    async fn ignore_timeout_disables_daemon_expiry() {
+    async fn a_zero_timeout_never_expires() {
         let settings = NotificationSettings {
-            ignore_timeout: true,
+            default_timeout: Duration::from_millis(10),
             ..NotificationSettings::default()
         };
         let harness = Harness::start(settings);
         let _ = harness.next_notification().await;
-        let _ = harness.notify("stays", 0, 10).await;
+        let forever = harness.notify("stays", 0, 0).await;
         let _ = received(harness.next_notification().await);
+        send(&harness, NotificationCommand::StartTimeout(forever)).await;
+        expect_silence(&harness, Duration::from_millis(80)).await;
 
-        let event = tokio::time::timeout(Duration::from_millis(100), harness.events.recv()).await;
-        assert!(event.is_err());
+        let default = harness.notify("default", 0, -1).await;
+        let _ = received(harness.next_notification().await);
+        send(&harness, NotificationCommand::StartTimeout(default)).await;
+        expect_expired(&harness, default).await;
 
         harness.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_paused_timeout_waits_and_then_continues() {
+        let harness = Harness::start(NotificationSettings::default());
+        let _ = harness.next_notification().await;
+        let id = harness.notify("hovered", 0, 60).await;
+        let _ = received(harness.next_notification().await);
+        send(&harness, NotificationCommand::StartTimeout(id)).await;
+        send(&harness, NotificationCommand::PauseTimeout(id)).await;
+        expect_silence(&harness, Duration::from_millis(150)).await;
+
+        send(&harness, NotificationCommand::StartTimeout(id)).await;
+        expect_expired(&harness, id).await;
+
+        harness.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_replacement_starts_over_without_the_old_timeout() {
+        let harness = Harness::start(NotificationSettings::default());
+        let _ = harness.next_notification().await;
+        let id = harness.notify("first", 0, 60).await;
+        let _ = received(harness.next_notification().await);
+        send(&harness, NotificationCommand::StartTimeout(id)).await;
+
+        harness.notify("second", id, 0).await;
+        let (_, replaced, _) = received(harness.next_notification().await);
+        assert!(replaced);
+        expect_silence(&harness, Duration::from_millis(150)).await;
+
+        harness.close().await;
+    }
+
+    #[tokio::test]
+    async fn replacing_an_expired_notification_takes_it_out_of_the_history() {
+        let harness = Harness::start(NotificationSettings::default());
+        let _ = harness.next_notification().await;
+        let id = harness.notify("first", 0, 1).await;
+        let _ = received(harness.next_notification().await);
+        send(&harness, NotificationCommand::StartTimeout(id)).await;
+        expect_expired(&harness, id).await;
+
+        assert_eq!(harness.notify("second", id, 0).await, id);
+        assert_eq!(
+            harness.next_notification().await,
+            NotificationEvent::Forgotten(id)
+        );
+        let (_, replaced, _) = received(harness.next_notification().await);
+        assert!(!replaced);
+
+        harness.close().await;
+    }
+
+    #[tokio::test]
+    async fn clearing_dismisses_open_ones_and_empties_the_history() {
+        let harness = Harness::start(NotificationSettings::default());
+        let _ = harness.next_notification().await;
+        let id = harness.notify("open", 0, 0).await;
+        let _ = received(harness.next_notification().await);
+
+        send(&harness, NotificationCommand::ClearAll).await;
+        assert_eq!(
+            harness.next_notification().await,
+            NotificationEvent::Closed {
+                id,
+                reason: ClosedReason::DismissedByUser,
+            }
+        );
+        assert_eq!(
+            harness.next_notification().await,
+            NotificationEvent::HistoryCleared
+        );
+
+        harness.close().await;
+    }
+
+    #[tokio::test]
+    async fn closing_reports_whether_the_notification_exists() {
+        let harness = Harness::start(NotificationSettings::default());
+        let _ = harness.next_notification().await;
+        let id = harness.notify("close me", 0, 0).await;
+
+        for expected in [true, false] {
+            let (reply, response) = oneshot::channel();
+            harness
+                .requests
+                .send(IncomingRequest::Close { id, reply })
+                .await
+                .unwrap();
+            assert_eq!(response.await.unwrap(), expected);
+        }
+
+        harness.close().await;
+    }
+
+    #[tokio::test]
+    async fn open_notifications_are_saved_at_shutdown_and_return_as_history() {
+        let harness = Harness::start(NotificationSettings::default());
+        let _ = harness.next_notification().await;
+        harness.notify("kept", 0, 0).await;
+        let path = harness._temp.path().join("state/notifications.json");
+        harness.commands.close();
+        let Harness { handle, _temp, .. } = harness;
+        handle.await.unwrap();
+
+        let mut store = NotificationStore::new();
+        persistence::restore(&mut store, persistence::load(&path).unwrap());
+        assert_eq!(store.live().count(), 0);
+        assert_eq!(store.history()[0].summary, "kept");
     }
 
     #[tokio::test]
@@ -844,6 +1058,7 @@ mod tests {
             .send(NotificationCommand::Invoke {
                 id,
                 action: "default".to_string(),
+                activation_token: None,
             })
             .await
             .unwrap();
@@ -868,11 +1083,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_resident_notification_survives_an_action() {
-        let settings = NotificationSettings {
-            ignore_timeout: true,
-            ..NotificationSettings::default()
-        };
-        let harness = Harness::start(settings);
+        let harness = Harness::start(NotificationSettings::default());
         let _ = harness.next_notification().await;
 
         let (reply, response) = oneshot::channel();
@@ -904,6 +1115,7 @@ mod tests {
             .send(NotificationCommand::Invoke {
                 id,
                 action: "default".to_string(),
+                activation_token: None,
             })
             .await
             .unwrap();

@@ -1,6 +1,7 @@
 //! Notification payloads and standard hint helpers.
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use zbus::OwnedVariant;
@@ -13,37 +14,37 @@ pub const SERVER_VENDOR: &str = "nosh";
 pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const SPEC_VERSION: &str = "1.2";
 
-/// The capabilities returned by `GetCapabilities`.
-pub const DEFAULT_CAPABILITIES: [&str; 9] = [
+/// The capabilities returned by `GetCapabilities`. Only what the shell really
+/// does: it plays no sounds and shows no images inside the body.
+pub const CAPABILITIES: [&str; 7] = [
     "action-icons",
     "actions",
     "body",
     "body-hyperlinks",
-    "body-images",
     "body-markup",
     "icon-static",
     "persistence",
-    "sound",
 ];
 
 pub const HINT_IMAGE_DATA: &str = "image-data";
 pub const HINT_IMAGE_DATA_LEGACY: &str = "image_data";
+pub const HINT_IMAGE_PATH_LEGACY: &str = "image_path";
 pub const HINT_ICON_DATA: &str = "icon_data";
 pub const HINT_IMAGE_PATH: &str = "image-path";
 pub const HINT_ACTION_ICONS: &str = "action-icons";
-pub const HINT_CATEGORY: &str = "category";
-pub const HINT_DESKTOP_ENTRY: &str = "desktop-entry";
 pub const HINT_RESIDENT: &str = "resident";
-pub const HINT_SOUND_FILE: &str = "sound-file";
-pub const HINT_SOUND_NAME: &str = "sound-name";
-pub const HINT_SUPPRESS_SOUND: &str = "suppress-sound";
 pub const HINT_TRANSIENT: &str = "transient";
 pub const HINT_URGENCY: &str = "urgency";
-pub const HINT_X: &str = "x";
-pub const HINT_Y: &str = "y";
-pub const HINT_BODY_IMAGES: &str = "body-images";
-pub const HINT_BODY_HYPERLINKS: &str = "body-hyperlinks";
-pub const HINT_ACTIVATION_TOKEN: &str = "activation-token";
+
+/// The hints the store keeps. The rest are dropped on arrival, so a client
+/// cannot grow the state file with payloads nothing reads.
+pub const STORED_HINTS: [&str; 5] = [
+    HINT_IMAGE_PATH,
+    HINT_ACTION_ICONS,
+    HINT_RESIDENT,
+    HINT_TRANSIENT,
+    HINT_URGENCY,
+];
 
 /// The action id freedesktop clients use to dismiss a notification.
 pub const ACTION_DISMISS: &str = "dismiss";
@@ -52,6 +53,7 @@ pub const ACTION_EXPIRE: &str = "expire";
 
 const MAX_LABEL_CHARS: usize = 256;
 const MAX_BODY_BYTES: usize = 64 * 1024;
+const MAX_ACTIONS: usize = 16;
 
 /// One notification held by the store.
 #[derive(Debug, Clone, PartialEq)]
@@ -63,11 +65,10 @@ pub struct Notification {
     pub body: String,
     pub actions: Vec<NotificationAction>,
     pub hints: HashMap<String, OwnedVariant>,
-    /// Milliseconds. `-1` means the server default.
+    /// Milliseconds. `0` means never, and `-1` the server default.
     pub expire_timeout: i32,
     /// Unix seconds.
     pub time: i64,
-    pub state: NotificationState,
 }
 
 impl Notification {
@@ -95,37 +96,9 @@ impl Notification {
         hint_string(&self.hints, HINT_IMAGE_PATH).filter(|path| !path.is_empty())
     }
 
-    pub fn category(&self) -> Option<String> {
-        hint_string(&self.hints, HINT_CATEGORY).filter(|value| !value.is_empty())
-    }
-
-    pub fn desktop_entry(&self) -> Option<String> {
-        hint_string(&self.hints, HINT_DESKTOP_ENTRY).filter(|value| !value.is_empty())
-    }
-
     pub fn action_icons(&self) -> bool {
         hint_bool(&self.hints, HINT_ACTION_ICONS).unwrap_or(false)
     }
-
-    pub fn suppress_sound(&self) -> bool {
-        hint_bool(&self.hints, HINT_SUPPRESS_SOUND).unwrap_or(false)
-    }
-
-    pub fn activation_token(&self) -> Option<String> {
-        hint_string(&self.hints, HINT_ACTIVATION_TOKEN).filter(|value| !value.is_empty())
-    }
-
-    pub fn position_hint(&self) -> Option<(i32, i32)> {
-        let x = hint_i32(&self.hints, HINT_X)?;
-        let y = hint_i32(&self.hints, HINT_Y)?;
-        Some((x, y))
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum NotificationState {
-    Received,
-    Displayed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -189,44 +162,36 @@ impl Urgency {
 /// The settings the daemon and the UI read.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NotificationSettings {
-    pub ignore_timeout: bool,
     pub dont_disturb: bool,
-    /// Milliseconds. Negative means no timeout.
-    pub default_timeout: i32,
+    /// How long a popup stays when its application leaves that to the server.
+    pub default_timeout: Duration,
     pub max_visible: usize,
-    /// Milliseconds. The UI card lifetime.
-    pub display_timeout: i32,
     pub position: Corner,
     pub monitor_policy: MonitorPolicy,
-    pub server_capabilities: Vec<String>,
 }
 
 impl Default for NotificationSettings {
     fn default() -> Self {
         Self {
-            ignore_timeout: false,
             dont_disturb: false,
-            default_timeout: -1,
+            default_timeout: Duration::from_secs(5),
             max_visible: 3,
-            display_timeout: 5000,
             position: Corner::TopRight,
             monitor_policy: MonitorPolicy::Farthest,
-            server_capabilities: DEFAULT_CAPABILITIES
-                .iter()
-                .map(|value| value.to_string())
-                .collect(),
         }
     }
 }
 
 impl NotificationSettings {
-    /// The timeout in milliseconds, where `-1` selects the default and a
-    /// negative default means no timeout.
-    pub fn timeout_for(&self, expire_timeout: i32) -> i32 {
-        if expire_timeout >= 0 {
-            expire_timeout
-        } else {
-            self.default_timeout
+    /// How long the notification may stay once its popup is shown. `None`
+    /// means until someone closes it. A critical notification that asks for no
+    /// timeout of its own also stays.
+    pub fn timeout_for(&self, notification: &Notification) -> Option<Duration> {
+        match notification.expire_timeout {
+            0 => None,
+            timeout if timeout > 0 => Some(Duration::from_millis(timeout as u64)),
+            _ if notification.urgency() == Urgency::Critical => None,
+            _ => Some(self.default_timeout),
         }
     }
 }
@@ -234,30 +199,11 @@ impl NotificationSettings {
 /// The notification state shipped to the UI.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NotificationModel {
+    /// The notifications that are still open, oldest first.
     pub notifications: Vec<Notification>,
+    /// The expired ones, newest first.
+    pub history: Vec<Notification>,
     pub settings: NotificationSettings,
-}
-
-impl NotificationModel {
-    pub fn dont_disturb(&self) -> bool {
-        self.settings.dont_disturb
-    }
-
-    pub fn upsert(&mut self, notification: Notification) {
-        if let Some(existing) = self
-            .notifications
-            .iter_mut()
-            .find(|entry| entry.id == notification.id)
-        {
-            *existing = notification;
-        } else {
-            self.notifications.push(notification);
-        }
-    }
-
-    pub fn remove(&mut self, id: u32) {
-        self.notifications.retain(|entry| entry.id != id);
-    }
 }
 
 /// Builds actions from the flat `id, label, id, label` array. A trailing
@@ -265,9 +211,10 @@ impl NotificationModel {
 pub fn parse_actions(raw: &[String]) -> Vec<NotificationAction> {
     raw.chunks_exact(2)
         .filter(|pair| !pair[0].is_empty())
+        .take(MAX_ACTIONS)
         .map(|pair| NotificationAction {
             id: pair[0].clone(),
-            label: pair[1].clone(),
+            label: sanitize_label(&pair[1]),
         })
         .collect()
 }
@@ -323,46 +270,44 @@ pub fn hint_u8(hints: &HashMap<String, OwnedVariant>, key: &str) -> Option<u8> {
     None
 }
 
-pub fn hint_i32(hints: &HashMap<String, OwnedVariant>, key: &str) -> Option<i32> {
-    let value = hints.get(key)?;
-    if let Ok(value) = i32::try_from(value) {
-        return Some(value);
-    }
-    if let Ok(value) = u32::try_from(value) {
-        return Some(value.min(i32::MAX as u32) as i32);
-    }
-    if let Ok(value) = i64::try_from(value) {
-        return Some(value.clamp(i32::MIN as i64, i32::MAX as i64) as i32);
-    }
-    if let Ok(value) = u64::try_from(value) {
-        return Some(value.min(i32::MAX as u64) as i32);
-    }
-    None
-}
-
 pub fn hint_string(hints: &HashMap<String, OwnedVariant>, key: &str) -> Option<String> {
     let value = hints.get(key)?;
     String::try_from(value.clone()).ok()
 }
 
 /// A command for the notification service.
+///
+/// The service owns every timeout, but only the UI knows when a popup is on
+/// screen. A timeout therefore starts with [`Self::StartTimeout`], so a
+/// notification that waits behind others does not expire unseen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NotificationCommand {
+    /// The user closed the notification.
     Dismiss(u32),
-    /// The popup timeout ran out. The notification expired without the user
-    /// acting on it.
-    Expire(u32),
+    /// The popup is on screen. Starts the timeout, or continues a paused one.
+    StartTimeout(u32),
+    /// Popups are held back, by do not disturb or the lock screen. Starts the
+    /// timeout of every open notification, since none may get its popup.
+    StartAllTimeouts,
+    /// The pointer is over the popup. Stops the timeout where it is.
+    PauseTimeout(u32),
     Invoke {
         id: u32,
         action: String,
+        /// An xdg-activation token that lets the application raise its window.
+        activation_token: Option<String>,
     },
+    /// Removes one expired notification from the history.
+    Forget(u32),
+    /// Dismisses every open notification and empties the history.
+    ClearAll,
     SetDnd(bool),
 }
 
 /// The notification daemon and store.
 #[derive(Debug, Clone, PartialEq)]
 pub enum NotificationEvent {
-    /// Fresh state after startup, a reconnect, or a backend change.
+    /// Fresh state after startup or a reconnect.
     Snapshot(NotificationModel),
     /// A notification was stored. `suppress_popup` is true under DND.
     Received {
@@ -370,11 +315,17 @@ pub enum NotificationEvent {
         replaced: bool,
         suppress_popup: bool,
     },
-    /// A notification left the store.
+    /// A notification is no longer open. An expired one that goes into the
+    /// history is announced with `Archived` first.
     Closed {
         id: u32,
         reason: ClosedReason,
     },
+    /// An expired notification was put at the front of the history.
+    Archived(Notification),
+    /// A notification left the history.
+    Forgotten(u32),
+    HistoryCleared,
     /// An action was invoked from this shell.
     Invoked {
         id: u32,
@@ -382,9 +333,6 @@ pub enum NotificationEvent {
     },
     DndChanged {
         enabled: bool,
-    },
-    BackendChanged {
-        backend: &'static str,
     },
     Unavailable,
 }
@@ -439,19 +387,33 @@ mod tests {
         assert!(parse_actions(&raw).is_empty());
     }
 
+    fn notification(expire_timeout: i32, urgency: u8) -> Notification {
+        Notification {
+            id: 1,
+            app_name: "Mail".to_string(),
+            app_icon: String::new(),
+            summary: "New mail".to_string(),
+            body: String::new(),
+            actions: Vec::new(),
+            hints: HashMap::from([(HINT_URGENCY.to_string(), value(urgency))]),
+            expire_timeout,
+            time: 0,
+        }
+    }
+
     #[test]
-    fn the_timeout_falls_back_only_for_negative_values() {
-        let mut settings = NotificationSettings {
-            default_timeout: 8000,
+    fn zero_never_expires_and_minus_one_is_the_default() {
+        let settings = NotificationSettings {
+            default_timeout: Duration::from_secs(8),
             ..NotificationSettings::default()
         };
+        let timeout = |expire, urgency| settings.timeout_for(&notification(expire, urgency));
 
-        assert_eq!(settings.timeout_for(500), 500);
-        assert_eq!(settings.timeout_for(0), 0);
-        assert_eq!(settings.timeout_for(-1), 8000);
-
-        settings.default_timeout = -1;
-        assert_eq!(settings.timeout_for(-1), -1);
+        assert_eq!(timeout(500, 1), Some(Duration::from_millis(500)));
+        assert_eq!(timeout(0, 1), None);
+        assert_eq!(timeout(-1, 1), Some(Duration::from_secs(8)));
+        assert_eq!(timeout(-1, 2), None);
+        assert_eq!(timeout(500, 2), Some(Duration::from_millis(500)));
     }
 
     #[test]
@@ -469,37 +431,17 @@ mod tests {
 
     #[test]
     fn hints_are_read_with_their_standard_types() {
-        let mut hints = HashMap::new();
-        hints.insert(HINT_URGENCY.to_string(), value(2u8));
-        hints.insert(HINT_TRANSIENT.to_string(), value(true));
-        hints.insert(HINT_RESIDENT.to_string(), value(false));
-        hints.insert(HINT_CATEGORY.to_string(), value("email".to_string()));
-        hints.insert(
-            HINT_DESKTOP_ENTRY.to_string(),
-            value("thunderbird".to_string()),
-        );
-        hints.insert(HINT_X.to_string(), value(10i32));
-        hints.insert(HINT_Y.to_string(), value(20i32));
-
-        let notification = Notification {
-            id: 1,
-            app_name: "Mail".to_string(),
-            app_icon: String::new(),
-            summary: "New mail".to_string(),
-            body: String::new(),
-            actions: Vec::new(),
-            hints,
-            expire_timeout: -1,
-            time: 0,
-            state: NotificationState::Received,
-        };
+        let mut notification = notification(-1, 2);
+        notification
+            .hints
+            .insert(HINT_TRANSIENT.to_string(), value(true));
+        notification
+            .hints
+            .insert(HINT_RESIDENT.to_string(), value(false));
 
         assert_eq!(notification.urgency(), Urgency::Critical);
         assert!(notification.is_transient());
         assert!(!notification.is_resident());
-        assert_eq!(notification.category().as_deref(), Some("email"));
-        assert_eq!(notification.desktop_entry().as_deref(), Some("thunderbird"));
-        assert_eq!(notification.position_hint(), Some((10, 20)));
     }
 
     #[test]
@@ -525,19 +467,5 @@ mod tests {
             sanitize_body("hello\u{0} <b>world</b>\nnext"),
             "hello <b>world</b>\nnext"
         );
-    }
-
-    #[test]
-    fn the_default_settings_match_the_spec() {
-        let settings = NotificationSettings::default();
-
-        assert!(!settings.ignore_timeout);
-        assert!(!settings.dont_disturb);
-        assert_eq!(settings.default_timeout, -1);
-        assert_eq!(settings.max_visible, 3);
-        assert_eq!(settings.display_timeout, 5000);
-        assert_eq!(settings.position, Corner::TopRight);
-        assert_eq!(settings.monitor_policy, MonitorPolicy::Farthest);
-        assert_eq!(settings.server_capabilities.len(), 9);
     }
 }

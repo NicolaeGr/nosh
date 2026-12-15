@@ -12,7 +12,6 @@ use async_channel::{Receiver, Sender};
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use tokio::sync::oneshot;
-use tokio::sync::RwLock;
 use zbus::fdo::{DBusProxy, RequestNameFlags, RequestNameReply};
 use zbus::names::WellKnownName;
 use zbus::object_server::SignalEmitter;
@@ -20,7 +19,7 @@ use zbus::{interface, Connection, OwnedVariant, Proxy};
 
 use crate::error::BackendError;
 use crate::notifications::model::{
-    DEFAULT_CAPABILITIES, SERVER_NAME, SERVER_VENDOR, SERVER_VERSION, SPEC_VERSION,
+    CAPABILITIES, SERVER_NAME, SERVER_VENDOR, SERVER_VERSION, SPEC_VERSION,
 };
 
 pub const NOTIFICATION_SERVICE: &str = "org.freedesktop.Notifications";
@@ -29,6 +28,8 @@ pub const NOTIFICATION_INTERFACE: &str = "org.freedesktop.Notifications";
 
 /// The longest a probe or a proxy call may take.
 const CALL_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long the null role lasts before the other roles are tried again.
+const NULL_ROLE_RETRY: Duration = Duration::from_secs(30);
 
 /// A `Notify` call waiting for an ID from the service.
 pub struct NotifyRequest {
@@ -46,8 +47,12 @@ pub struct NotifyRequest {
 /// A request entering the service from the daemon role.
 pub enum IncomingRequest {
     Notify(NotifyRequest),
-    /// A client called `CloseNotification`.
-    Close(u32),
+    /// A client called `CloseNotification`. The reply says whether the
+    /// notification was there.
+    Close {
+        id: u32,
+        reply: oneshot::Sender<bool>,
+    },
     /// A proxied daemon reported a close.
     ExternalClosed {
         id: u32,
@@ -73,10 +78,7 @@ pub struct NotificationSession {
     pub connection: Option<Connection>,
     pub incoming: Receiver<IncomingRequest>,
     pub role: DaemonRole,
-    pub capabilities: Arc<RwLock<Vec<String>>>,
     pub task: Option<tokio::task::JoinHandle<()>>,
-    /// Keeps the request channel open when the backend has no task.
-    pub keepalive: Option<Sender<IncomingRequest>>,
 }
 
 #[async_trait]
@@ -120,32 +122,18 @@ impl NotificationCandidate {
 /// The default candidate list, most specific first.
 pub fn default_candidates() -> Vec<NotificationCandidate> {
     vec![
-        NotificationCandidate::new("own-daemon", || Arc::new(OwnDaemonBackend::new())),
+        NotificationCandidate::new("own-daemon", || Arc::new(OwnDaemonBackend)),
         NotificationCandidate::new("existing-daemon-proxy", || {
             Arc::new(ExistingDaemonProxyBackend)
         }),
-        NotificationCandidate::new("null-notification", || Arc::new(NullNotificationBackend)),
+        NotificationCandidate::new("null-notification", || {
+            Arc::new(NullNotificationBackend::default())
+        }),
     ]
 }
 
 /// Owns the notification name and implements the freedesktop daemon.
-pub struct OwnDaemonBackend {
-    capabilities: Arc<RwLock<Vec<String>>>,
-}
-
-impl OwnDaemonBackend {
-    pub fn new() -> Self {
-        Self {
-            capabilities: default_capabilities(),
-        }
-    }
-}
-
-impl Default for OwnDaemonBackend {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+pub struct OwnDaemonBackend;
 
 #[async_trait]
 impl NotificationBackend for OwnDaemonBackend {
@@ -164,6 +152,23 @@ impl NotificationBackend for OwnDaemonBackend {
 
     async fn start(&self) -> Result<NotificationSession, BackendError> {
         let connection = session_connection().await?;
+        // The object goes first: a client may call as soon as the name exists.
+        let (requests_tx, incoming) = async_channel::unbounded();
+        let interface = NotificationsInterface {
+            requests: requests_tx,
+        };
+        if connection
+            .object_server()
+            .at(NOTIFICATION_PATH, interface)
+            .await
+            .map_err(unavailable)?
+            .is_some()
+        {
+            return Err(BackendError::Unavailable(
+                "the notification object path is already exported".to_string(),
+            ));
+        }
+
         let dbus = DBusProxy::new(&connection).await.map_err(unavailable)?;
         let name = WellKnownName::try_from(NOTIFICATION_SERVICE).map_err(invalid_name)?;
         let reply = dbus
@@ -180,31 +185,12 @@ impl NotificationBackend for OwnDaemonBackend {
             )));
         }
 
-        let (requests_tx, incoming) = async_channel::unbounded();
-        let interface = NotificationsInterface {
-            requests: requests_tx,
-            capabilities: Arc::clone(&self.capabilities),
-        };
-        if connection
-            .object_server()
-            .at(NOTIFICATION_PATH, interface)
-            .await
-            .map_err(unavailable)?
-            .is_some()
-        {
-            return Err(BackendError::Unavailable(
-                "the notification object path is already exported".to_string(),
-            ));
-        }
-
         Ok(NotificationSession {
             name: self.name(),
             connection: Some(connection),
             incoming,
             role: DaemonRole::Owner,
-            capabilities: Arc::clone(&self.capabilities),
             task: None,
-            keepalive: None,
         })
     }
 }
@@ -312,16 +298,24 @@ impl NotificationBackend for ExistingDaemonProxyBackend {
             connection: Some(connection),
             incoming,
             role: DaemonRole::Proxy(proxy),
-            capabilities: default_capabilities(),
             task: Some(task),
-            keepalive: None,
         })
     }
 }
 
-/// Keeps the shell alive when no daemon role is available. Requests cannot
-/// arrive because no name is owned.
-pub struct NullNotificationBackend;
+/// Stands in while no daemon role is available. Requests cannot arrive because
+/// no name is owned. The role ends by itself so the others are retried.
+pub struct NullNotificationBackend {
+    pub retry: Duration,
+}
+
+impl Default for NullNotificationBackend {
+    fn default() -> Self {
+        Self {
+            retry: NULL_ROLE_RETRY,
+        }
+    }
+}
 
 #[async_trait]
 impl NotificationBackend for NullNotificationBackend {
@@ -335,22 +329,25 @@ impl NotificationBackend for NullNotificationBackend {
 
     async fn start(&self) -> Result<NotificationSession, BackendError> {
         let (requests_tx, incoming) = async_channel::unbounded();
+        let retry = self.retry;
         tracing::info!("no notification daemon role is available; notifications are logged only");
         Ok(NotificationSession {
             name: self.name(),
             connection: None,
             incoming,
             role: DaemonRole::Null,
-            capabilities: default_capabilities(),
-            task: None,
-            keepalive: Some(requests_tx),
+            task: Some(tokio::spawn(async move {
+                // Dropping the sender ends the session, and the service then
+                // tries every role again.
+                tokio::time::sleep(retry).await;
+                drop(requests_tx);
+            })),
         })
     }
 }
 
 struct NotificationsInterface {
     requests: Sender<IncomingRequest>,
-    capabilities: Arc<RwLock<Vec<String>>>,
 }
 
 #[interface(name = "org.freedesktop.Notifications")]
@@ -390,12 +387,21 @@ impl NotificationsInterface {
         response.await.unwrap_or(0)
     }
 
-    async fn close_notification(&self, id: u32) {
-        let _ = self.requests.send(IncomingRequest::Close(id)).await;
+    async fn close_notification(&self, id: u32) -> zbus::fdo::Result<()> {
+        let (reply, response) = oneshot::channel();
+        let sent = self
+            .requests
+            .send(IncomingRequest::Close { id, reply })
+            .await;
+        if sent.is_ok() && response.await.unwrap_or(false) {
+            return Ok(());
+        }
+        // The specification asks for an error without a message.
+        Err(zbus::fdo::Error::Failed(String::new()))
     }
 
-    async fn get_capabilities(&self) -> Vec<String> {
-        self.capabilities.read().await.clone()
+    async fn get_capabilities(&self) -> Vec<&'static str> {
+        CAPABILITIES.to_vec()
     }
 
     async fn get_server_information(&self) -> (String, String, String, String) {
@@ -424,15 +430,6 @@ impl NotificationsInterface {
         id: u32,
         token: &str,
     ) -> zbus::Result<()>;
-}
-
-fn default_capabilities() -> Arc<RwLock<Vec<String>>> {
-    Arc::new(RwLock::new(
-        DEFAULT_CAPABILITIES
-            .iter()
-            .map(|value| value.to_string())
-            .collect(),
-    ))
 }
 
 async fn session_connection() -> Result<Connection, BackendError> {
@@ -470,13 +467,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_null_backend_always_starts_and_keeps_the_channel_open() {
-        let session = NullNotificationBackend.start().await.unwrap();
+    async fn the_null_role_stays_open_and_then_ends() {
+        let backend = NullNotificationBackend {
+            retry: Duration::from_millis(50),
+        };
+        let session = backend.start().await.unwrap();
 
         assert_eq!(session.name, "null-notification");
         assert!(session.connection.is_none());
         assert!(matches!(session.role, DaemonRole::Null));
-        assert!(session.keepalive.is_some());
-        assert!(session.incoming.is_empty());
+        assert!(!session.incoming.is_closed());
+        assert!(session.incoming.recv().await.is_err());
     }
 }

@@ -1,12 +1,11 @@
 //! End-to-end daemon test on a private session bus.
 //!
-//! Run with:
-//!
-//! ```sh
-//! dbus-run-session -- cargo test -p nosh-core --test notifications_dbus -- --ignored
-//! ```
+//! The test starts its own `dbus-daemon`, so it never meets the daemon of the
+//! session it runs in. Without that program it is skipped.
 
 use std::collections::HashMap;
+use std::io::{BufRead, BufReader};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
@@ -17,9 +16,42 @@ use nosh_core::{
 };
 use zbus::OwnedVariant;
 
+/// A private session bus that stops with the test.
+struct PrivateBus(Child);
+
+impl PrivateBus {
+    fn start() -> Option<Self> {
+        let mut child = Command::new("dbus-daemon")
+            .args(["--session", "--nofork", "--print-address"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .ok()?;
+        let mut address = String::new();
+        let stdout = child.stdout.take()?;
+        let bus = Self(child);
+        BufReader::new(stdout).read_line(&mut address).ok()?;
+        if address.trim().is_empty() {
+            return None;
+        }
+        // This file holds a single test, so nothing else reads the variable.
+        std::env::set_var("DBUS_SESSION_BUS_ADDRESS", address.trim());
+        Some(bus)
+    }
+}
+
+impl Drop for PrivateBus {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 #[tokio::test]
-#[ignore = "requires a private session bus"]
 async fn the_daemon_answers_the_freedesktop_interface() {
+    let Some(_bus) = PrivateBus::start() else {
+        eprintln!("skipped: dbus-daemon could not be started");
+        return;
+    };
     let temp = tempfile::tempdir().unwrap();
     let paths = NoshPaths {
         config_dir: temp.path().join("config"),
@@ -122,6 +154,9 @@ async fn the_daemon_answers_the_freedesktop_interface() {
     assert_eq!(closed_id, id);
     assert_eq!(reason, 2);
 
+    let unknown = proxy.call_method("CloseNotification", &(id,)).await;
+    assert!(unknown.is_err(), "closing a closed notification must fail");
+
     commands.close();
     let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
 }
@@ -146,9 +181,7 @@ async fn next_notification_event(events: &async_channel::Receiver<Event>) -> Not
         if let Event::Notifications(event) = event {
             if matches!(
                 event,
-                NotificationEvent::Snapshot(_)
-                    | NotificationEvent::BackendChanged { .. }
-                    | NotificationEvent::Unavailable
+                NotificationEvent::Snapshot(_) | NotificationEvent::Unavailable
             ) {
                 continue;
             }

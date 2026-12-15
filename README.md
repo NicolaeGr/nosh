@@ -15,7 +15,7 @@
 </p>
 
 > [!NOTE]
-> nosh is at 0.2.16. I use it every day, but parts of it still need work. If something breaks, open an issue with your compositor, monitor layout, and the steps that led to it.
+> nosh is at 0.2.17. I use it every day, but parts of it still need work. If something breaks, open an issue with your compositor, monitor layout, and the steps that led to it.
 
 ## Why I built it
 
@@ -106,6 +106,8 @@ Install only what you use. A missing service does not stop the shell; the module
 | `awww`                                        | only the wallpaper menu example in this README        |
 
 nosh claims `org.freedesktop.Notifications` at startup. Stop another notification daemon if you want its cards.
+
+A popup stays for the time its application asks for, or 5 seconds when it leaves that open. Critical ones, and those that ask to never expire, stay until you close them. Hovering a popup pauses its time, and clicking it runs the default action. What arrives under do not disturb or the lock screen goes to the centre panel, which also keeps the last 100 expired notifications across restarts.
 
 The polkit prompt is optional. If another agent already handles the session, nosh leaves it alone. If you use your own locker and your own polkit agent, you can skip the PAM step and the nosh prompt together.
 

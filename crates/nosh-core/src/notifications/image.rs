@@ -4,33 +4,49 @@
 //! an `image-path` pointing at a cached PNG. Unsupported formats are dropped
 //! with a debug log, not converted.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use sha2::{Digest, Sha256};
 use zbus::{OwnedVariant, Variant};
 
-use crate::notifications::model::{HINT_IMAGE_DATA, HINT_IMAGE_PATH};
+use crate::notifications::model::{
+    HINT_ICON_DATA, HINT_IMAGE_DATA, HINT_IMAGE_DATA_LEGACY, HINT_IMAGE_PATH,
+    HINT_IMAGE_PATH_LEGACY,
+};
 
 /// The largest accepted source image, in pixels per side.
 pub const MAX_DIMENSION: u32 = 4096;
 /// The largest accepted raw pixel payload.
 pub const MAX_RAW_BYTES: usize = 32 * 1024 * 1024;
+/// An unreferenced image this new is kept, because the notification it belongs
+/// to may not be in the store yet.
+const PRUNE_AGE: Duration = Duration::from_secs(300);
 
 type RawImageData = (i32, i32, i32, bool, i32, i32, Vec<u8>);
 
-/// Replaces `image-data` and the deprecated `image_data` hint with an
-/// `image-path`. Returns the cached path when one was written.
+/// Replaces the raw image hints with an `image-path`, in the order the
+/// specification ranks them: `image-data`, a given path, then `icon_data`.
+/// Returns the cached path when one was written.
 pub fn normalize_image_hints(
     hints: &mut HashMap<String, OwnedVariant>,
     cache_dir: &Path,
 ) -> Option<PathBuf> {
     let raw = hints
         .remove(HINT_IMAGE_DATA)
-        .or_else(|| hints.remove("image_data"));
-    hints.remove("icon_data");
+        .or_else(|| hints.remove(HINT_IMAGE_DATA_LEGACY));
+    hints.remove(HINT_IMAGE_DATA_LEGACY);
+    let icon = hints.remove(HINT_ICON_DATA);
+    if let Some(path) = hints.remove(HINT_IMAGE_PATH_LEGACY) {
+        hints.entry(HINT_IMAGE_PATH.to_string()).or_insert(path);
+    }
 
-    let raw = raw?;
+    let raw = match raw {
+        Some(raw) => raw,
+        None if hints.contains_key(HINT_IMAGE_PATH) => return None,
+        None => icon?,
+    };
     match cache_image_value(&raw, cache_dir) {
         Ok(Some(path)) => {
             hints.insert(
@@ -84,8 +100,10 @@ pub fn cache_image_value(
     if stride < row_bytes {
         return Err("the row stride is smaller than one row".to_string());
     }
+    // The last row may come without its padding.
     let expected = stride
-        .checked_mul(height as usize)
+        .checked_mul(height as usize - 1)
+        .and_then(|bytes| bytes.checked_add(row_bytes))
         .ok_or_else(|| "the image dimensions overflow".to_string())?;
     if data.len() < expected {
         return Err("the image data is shorter than its dimensions".to_string());
@@ -106,6 +124,15 @@ pub fn cache_image_value(
     let path = cache_dir.join(format!("{hash}.png"));
 
     if path.exists() {
+        // Marks the file as fresh, so `prune_cache` does not take it before
+        // the new notification is stored.
+        let touched = std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .and_then(|file| file.set_modified(SystemTime::now()));
+        if let Err(error) = touched {
+            tracing::debug!(%error, "a cached notification image could not be touched");
+        }
         return Ok(Some(path));
     }
 
@@ -118,6 +145,35 @@ pub fn cache_image_value(
     }
 
     Ok(Some(path))
+}
+
+/// Deletes the cached images that no stored notification uses.
+pub fn prune_cache(cache_dir: &Path, used: &HashSet<PathBuf>) {
+    prune_older_than(cache_dir, used, PRUNE_AGE);
+}
+
+fn prune_older_than(cache_dir: &Path, used: &HashSet<PathBuf>, age: Duration) {
+    let Ok(entries) = std::fs::read_dir(cache_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let ours = name.ends_with(".png") || name.ends_with(".png.tmp");
+        if !ours || used.contains(&path) {
+            continue;
+        }
+        let old = entry
+            .metadata()
+            .and_then(|metadata| metadata.modified())
+            .is_ok_and(|modified| modified.elapsed().is_ok_and(|elapsed| elapsed >= age));
+        if old {
+            if let Err(error) = std::fs::remove_file(&path) {
+                tracing::debug!(%error, "an unused notification image could not be removed");
+            }
+        }
+    }
 }
 
 fn encode_png(width: u32, height: u32, channels: usize, pixels: &[u8]) -> Result<Vec<u8>, String> {
@@ -192,6 +248,58 @@ mod tests {
         );
 
         assert!(normalize_image_hints(&mut hints, directory.path()).is_some());
+    }
+
+    #[test]
+    fn the_last_row_may_lack_its_padding() {
+        let directory = tempfile::tempdir().unwrap();
+        let value = image_value(2, 2, 8, 8, 3, vec![0; 8 + 6]);
+        assert!(cache_image_value(&value, directory.path())
+            .unwrap()
+            .is_some());
+
+        let value = image_value(2, 2, 8, 8, 3, vec![0; 8 + 5]);
+        assert!(cache_image_value(&value, directory.path()).is_err());
+    }
+
+    #[test]
+    fn icon_data_is_used_only_without_a_path() {
+        let directory = tempfile::tempdir().unwrap();
+        let icon = || image_value(1, 1, 3, 8, 3, vec![1, 2, 3]);
+
+        let mut hints = HashMap::from([(HINT_ICON_DATA.to_string(), icon())]);
+        assert!(normalize_image_hints(&mut hints, directory.path()).is_some());
+
+        let given = OwnedVariant::try_from(Variant::from("/given.png".to_string())).unwrap();
+        let mut hints = HashMap::from([
+            (HINT_ICON_DATA.to_string(), icon()),
+            (HINT_IMAGE_PATH_LEGACY.to_string(), given),
+        ]);
+        assert!(normalize_image_hints(&mut hints, directory.path()).is_none());
+        let path = String::try_from(hints[HINT_IMAGE_PATH].clone()).unwrap();
+        assert_eq!(path, "/given.png");
+    }
+
+    #[test]
+    fn pruning_keeps_used_and_new_images() {
+        let directory = tempfile::tempdir().unwrap();
+        let cache = |pixel: u8| {
+            cache_image_value(
+                &image_value(1, 1, 3, 8, 3, vec![pixel; 3]),
+                directory.path(),
+            )
+            .unwrap()
+            .unwrap()
+        };
+        let (used, unused) = (cache(1), cache(2));
+        let keep = HashSet::from([used.clone()]);
+
+        prune_cache(directory.path(), &keep);
+        assert!(unused.exists());
+
+        prune_older_than(directory.path(), &keep, Duration::ZERO);
+        assert!(used.exists());
+        assert!(!unused.exists());
     }
 
     #[test]

@@ -1,5 +1,9 @@
 //! The in-memory notification store.
 //!
+//! Live notifications are the ones their application can still close, replace,
+//! or get an action from. A live one that expires moves to the history, which
+//! the centre panel lists. Both are capped.
+//!
 //! IDs start at 1. A replacement reuses the existing ID and keeps its position
 //! in the list.
 
@@ -7,10 +11,17 @@ use std::collections::BTreeMap;
 
 use crate::notifications::model::Notification;
 
+/// The most notifications that may be live at once.
+pub const MAX_LIVE: usize = 100;
+/// The most expired notifications the history keeps.
+pub const MAX_HISTORY: usize = 100;
+
 #[derive(Debug, Clone)]
 pub struct NotificationStore {
     next_id: u32,
-    entries: BTreeMap<u32, Notification>,
+    live: BTreeMap<u32, Notification>,
+    /// Newest first.
+    history: Vec<Notification>,
 }
 
 impl Default for NotificationStore {
@@ -23,29 +34,18 @@ impl NotificationStore {
     pub fn new() -> Self {
         Self {
             next_id: 1,
-            entries: BTreeMap::new(),
+            live: BTreeMap::new(),
+            history: Vec::new(),
         }
-    }
-
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
     }
 
     pub fn next_id(&self) -> u32 {
         self.next_id
     }
 
-    pub fn set_next_id(&mut self, next_id: u32) {
-        self.next_id = next_id.max(1);
-    }
-
     pub fn allocate_id(&mut self) -> u32 {
         let mut id = self.next_id.max(1);
-        while self.entries.contains_key(&id) {
+        while self.live.contains_key(&id) || self.in_history(id) {
             id = id.wrapping_add(1).max(1);
         }
         self.next_id = id.wrapping_add(1).max(1);
@@ -53,59 +53,87 @@ impl NotificationStore {
     }
 
     pub fn contains(&self, id: u32) -> bool {
-        self.entries.contains_key(&id)
+        self.live.contains_key(&id)
     }
 
     pub fn get(&self, id: u32) -> Option<&Notification> {
-        self.entries.get(&id)
+        self.live.get(&id)
     }
 
-    pub fn get_mut(&mut self, id: u32) -> Option<&mut Notification> {
-        self.entries.get_mut(&id)
-    }
-
-    /// Inserts the notification and returns whether it replaced an existing one.
+    /// Inserts the notification and returns whether it replaced a live one.
     pub fn insert(&mut self, notification: Notification) -> bool {
-        let replaced = self.entries.insert(notification.id, notification).is_some();
-        if !replaced {
-            self.next_id = self.next_id.max(1);
-        }
-        replaced
+        self.live.insert(notification.id, notification).is_some()
     }
 
     pub fn remove(&mut self, id: u32) -> Option<Notification> {
-        self.entries.remove(&id)
+        self.live.remove(&id)
     }
 
-    /// The visible order: by ID, which is the arrival order.
-    pub fn snapshot(&self) -> Vec<Notification> {
-        self.entries.values().cloned().collect()
+    /// The oldest live ID, when more than [`MAX_LIVE`] are live.
+    pub fn overflow(&self) -> Option<u32> {
+        (self.live.len() > MAX_LIVE)
+            .then(|| self.live.keys().next().copied())
+            .flatten()
     }
 
-    /// Replaces the store with restored notifications and moves `next_id` above
-    /// the highest restored ID.
-    pub fn restore(&mut self, notifications: Vec<Notification>, next_id: u32) {
-        self.entries.clear();
-        for notification in notifications {
-            self.entries.insert(notification.id, notification);
+    /// The live notifications by ID, which is the arrival order.
+    pub fn live(&self) -> impl DoubleEndedIterator<Item = &Notification> {
+        self.live.values()
+    }
+
+    /// The expired notifications, newest first.
+    pub fn history(&self) -> &[Notification] {
+        &self.history
+    }
+
+    pub fn in_history(&self, id: u32) -> bool {
+        self.history.iter().any(|entry| entry.id == id)
+    }
+
+    /// Puts an expired notification at the front of the history and drops the
+    /// oldest entries above the cap.
+    pub fn archive(&mut self, notification: Notification) {
+        self.history.retain(|entry| entry.id != notification.id);
+        self.history.insert(0, notification);
+        self.history.truncate(MAX_HISTORY);
+    }
+
+    /// Moves every live notification into the history, except transient ones.
+    pub fn archive_live(&mut self) {
+        for (_, notification) in std::mem::take(&mut self.live) {
+            if !notification.is_transient() {
+                self.archive(notification);
+            }
         }
-        let highest = self.entries.keys().next_back().copied().unwrap_or(0);
-        self.next_id = next_id.max(highest.saturating_add(1)).max(1);
     }
 
-    pub fn clear(&mut self) {
-        self.entries.clear();
+    /// Removes one history entry and returns whether it was there.
+    pub fn forget(&mut self, id: u32) -> bool {
+        let before = self.history.len();
+        self.history.retain(|entry| entry.id != id);
+        self.history.len() != before
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = &Notification> {
-        self.entries.values()
+    pub fn clear_history(&mut self) {
+        self.history.clear();
+    }
+
+    /// Replaces the store with notifications from an earlier run. They all
+    /// become history: their popups were already shown, and the applications
+    /// behind them hold IDs from a daemon that is gone.
+    pub fn restore(&mut self, mut notifications: Vec<Notification>, next_id: u32) {
+        let highest = notifications.iter().map(|entry| entry.id).max();
+        notifications.sort_by_key(|entry| std::cmp::Reverse((entry.time, entry.id)));
+        notifications.truncate(MAX_HISTORY);
+        self.live.clear();
+        self.history = notifications;
+        self.next_id = next_id.max(highest.unwrap_or(0).saturating_add(1)).max(1);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::notifications::model::NotificationState;
 
     fn notification(id: u32) -> Notification {
         Notification {
@@ -117,63 +145,72 @@ mod tests {
             actions: Vec::new(),
             hints: Default::default(),
             expire_timeout: -1,
-            time: 0,
-            state: NotificationState::Received,
+            time: i64::from(id),
         }
     }
 
-    #[test]
-    fn ids_start_at_one_and_increase() {
-        let mut store = NotificationStore::new();
-        let first = store.allocate_id();
-        store.insert(notification(first));
-        let second = store.allocate_id();
-
-        assert_eq!((first, second), (1, 2));
-        assert_eq!(store.next_id(), 3);
+    fn ids<'a>(entries: impl IntoIterator<Item = &'a Notification>) -> Vec<u32> {
+        entries.into_iter().map(|entry| entry.id).collect()
     }
 
     #[test]
-    fn allocation_skips_existing_ids() {
+    fn ids_are_assigned_in_order() {
         let mut store = NotificationStore::new();
-        store.insert(notification(1));
-        store.insert(notification(2));
-        store.set_next_id(2);
+        assert_eq!(store.allocate_id(), 1);
+        assert_eq!(store.allocate_id(), 2);
+    }
 
+    #[test]
+    fn a_replacement_keeps_the_position() {
+        let mut store = NotificationStore::new();
+        for id in [1, 2, 3] {
+            assert!(!store.insert(notification(id)));
+        }
+        assert!(store.insert(notification(2)));
+        assert_eq!(ids(store.live()), [1, 2, 3]);
+    }
+
+    #[test]
+    fn ids_wrap_past_the_maximum_and_skip_used_ones() {
+        let mut store = NotificationStore::new();
+        store.next_id = u32::MAX;
+        store.insert(notification(1));
+        store.archive(notification(2));
+        assert_eq!(store.allocate_id(), u32::MAX);
         assert_eq!(store.allocate_id(), 3);
     }
 
     #[test]
-    fn replacing_keeps_the_id_and_position() {
+    fn the_history_is_newest_first_and_capped() {
         let mut store = NotificationStore::new();
-        store.insert(notification(1));
-        store.insert(notification(2));
-
-        let mut replacement = notification(1);
-        replacement.summary = "new".to_string();
-        assert!(store.insert(replacement));
-
-        let snapshot = store.snapshot();
-        assert_eq!(snapshot.len(), 2);
-        assert_eq!(snapshot[0].id, 1);
-        assert_eq!(snapshot[0].summary, "new");
+        let total = MAX_HISTORY as u32 + 5;
+        for id in 1..=total {
+            store.archive(notification(id));
+        }
+        assert_eq!(store.history().len(), MAX_HISTORY);
+        assert_eq!(store.history()[0].id, total);
+        assert!(!store.in_history(5));
+        assert!(store.forget(total));
+        assert!(!store.forget(total));
     }
 
     #[test]
-    fn restore_moves_the_next_id_above_the_highest_entry() {
+    fn too_many_live_notifications_report_the_oldest() {
         let mut store = NotificationStore::new();
-        store.restore(vec![notification(3), notification(7)], 2);
-
-        assert_eq!(store.next_id(), 8);
-        assert_eq!(store.len(), 2);
+        for id in 1..=MAX_LIVE as u32 {
+            store.insert(notification(id));
+        }
+        assert_eq!(store.overflow(), None);
+        store.insert(notification(MAX_LIVE as u32 + 1));
+        assert_eq!(store.overflow(), Some(1));
     }
 
     #[test]
-    fn removing_returns_the_notification() {
+    fn restored_notifications_are_history_and_move_the_next_id() {
         let mut store = NotificationStore::new();
-        store.insert(notification(4));
-
-        assert_eq!(store.remove(4).map(|entry| entry.id), Some(4));
-        assert!(store.remove(4).is_none());
+        store.restore(vec![notification(3), notification(9)], 4);
+        assert_eq!(store.live().count(), 0);
+        assert_eq!(ids(store.history()), [9, 3]);
+        assert_eq!(store.allocate_id(), 10);
     }
 }

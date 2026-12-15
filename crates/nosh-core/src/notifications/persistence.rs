@@ -1,18 +1,19 @@
 //! Notification state persistence.
 //!
 //! Only non-transient notifications are written. The file is replaced
-//! atomically: a temporary file in the same directory is renamed over the
-//! destination.
+//! atomically: a temporary file in the same directory is synced and renamed
+//! over the destination.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 use zbus::{OwnedVariant, Variant};
 
 use crate::error::NotificationError;
-use crate::notifications::model::{Notification, NotificationAction, NotificationState};
+use crate::notifications::model::{Notification, NotificationAction};
 use crate::notifications::store::NotificationStore;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -56,7 +57,6 @@ impl PersistedNotification {
             hints: json_to_hints(self.hints),
             expire_timeout: self.expire_timeout,
             time: self.time,
-            state: NotificationState::Received,
         }
     }
 }
@@ -104,7 +104,9 @@ pub fn save(path: &Path, store: &NotificationStore) -> Result<(), NotificationEr
     let state = PersistedState {
         next_id: store.next_id(),
         notifications: store
+            .history()
             .iter()
+            .chain(store.live())
             .filter(|notification| !notification.is_transient())
             .map(PersistedNotification::from)
             .collect(),
@@ -127,7 +129,7 @@ pub fn save(path: &Path, store: &NotificationStore) -> Result<(), NotificationEr
     }
 
     let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
-    if let Err(error) = std::fs::write(&tmp, &bytes) {
+    if let Err(error) = write_synced(&tmp, &bytes) {
         let _ = std::fs::remove_file(&tmp);
         return Err(NotificationError::Write {
             path: path.display().to_string(),
@@ -143,6 +145,22 @@ pub fn save(path: &Path, store: &NotificationStore) -> Result<(), NotificationEr
     }
 
     Ok(())
+}
+
+/// Writes the bytes and waits for the disk. Without the sync, a power loss
+/// after the rename could leave an empty file.
+fn write_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut file = std::fs::File::create(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+/// Moves an unreadable state file aside, so the next save does not overwrite
+/// what may still be recovered by hand. Returns the new path.
+pub fn set_aside(path: &Path) -> std::io::Result<PathBuf> {
+    let target = path.with_extension("json.corrupt");
+    std::fs::rename(path, &target)?;
+    Ok(target)
 }
 
 fn hints_to_json(hints: &HashMap<String, OwnedVariant>) -> HashMap<String, Json> {
@@ -287,7 +305,6 @@ mod tests {
             hints,
             expire_timeout: 5000,
             time: 1_700_000_000,
-            state: NotificationState::Received,
         }
     }
 
@@ -314,7 +331,7 @@ mod tests {
         restore(&mut restored, state);
 
         assert_eq!(restored.next_id(), 3);
-        let entries = restored.snapshot();
+        let entries = restored.history();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].summary, "summary");
         assert_eq!(entries[0].body, "<b>body</b>");
@@ -327,7 +344,6 @@ mod tests {
             entries[0].image_path().as_deref(),
             Some("/tmp/notification.png")
         );
-        assert_eq!(entries[0].desktop_entry().as_deref(), Some("app"));
         assert_eq!(
             crate::notifications::model::hint_bool(&entries[0].hints, "unknown-flag"),
             Some(true)
@@ -364,7 +380,7 @@ mod tests {
         let mut store = NotificationStore::new();
         restore(&mut store, load(&path).unwrap());
 
-        assert!(store.is_empty());
+        assert!(store.history().is_empty());
         assert_eq!(store.next_id(), 4);
     }
 
@@ -375,6 +391,26 @@ mod tests {
         std::fs::write(&path, b"{not json").unwrap();
 
         assert!(matches!(load(&path), Err(NotificationError::Parse { .. })));
+
+        let aside = set_aside(&path).unwrap();
+        assert!(!path.exists());
+        assert_eq!(std::fs::read(aside).unwrap(), b"{not json");
+    }
+
+    #[test]
+    fn live_and_expired_notifications_are_both_saved() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("notifications.json");
+        let mut store = NotificationStore::new();
+        store.archive(notification(1, false));
+        store.insert(notification(2, false));
+
+        save(&path, &store).unwrap();
+        let mut restored = NotificationStore::new();
+        restore(&mut restored, load(&path).unwrap());
+
+        let ids: Vec<u32> = restored.history().iter().map(|entry| entry.id).collect();
+        assert_eq!(ids, [2, 1]);
     }
 
     #[test]

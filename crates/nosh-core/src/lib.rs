@@ -111,10 +111,9 @@ pub use network::{
 pub use notifications::NotificationCommand;
 pub use notifications::NotificationEvent;
 pub use notifications::{
-    parse_actions, restore as restore_notifications, ClosedReason, DaemonRole, Notification,
-    NotificationAction, NotificationBackend, NotificationBackendRef, NotificationCandidate,
-    NotificationModel, NotificationService, NotificationServiceConfig, NotificationSettings,
-    NotificationState, NotificationStore, OwnDaemonBackend, Urgency, DEFAULT_CAPABILITIES,
+    ClosedReason, Notification, NotificationAction, NotificationBackend, NotificationBackendRef,
+    NotificationCandidate, NotificationModel, NotificationService, NotificationServiceConfig,
+    NotificationSettings, Urgency,
 };
 pub use origin::ChangeOrigin;
 pub use panel_feed::PanelFeedCommand;

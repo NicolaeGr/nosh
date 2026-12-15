@@ -249,6 +249,9 @@ impl Ui {
             Event::Network(NetworkEvent::OperationFailed(message)) => {
                 self.quick_settings.set_network_error(&message);
             }
+            Event::Network(NetworkEvent::ActivationFailed(failure)) => {
+                self.quick_settings.set_activation_failure(&failure);
+            }
             Event::Network(event) => self.update(|state| state.apply_network(event)),
             Event::Tray(event) => self.update(|state| state.apply_tray(event)),
             Event::Media(MediaEvent::WriteFailed(message)) => {

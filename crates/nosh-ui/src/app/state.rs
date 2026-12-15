@@ -245,6 +245,7 @@ impl ShellState {
             NetworkEvent::Snapshot(model) | NetworkEvent::Changed(model) => self.network = model,
             NetworkEvent::Unavailable => self.network = NetworkModel::default(),
             NetworkEvent::OperationFailed(_)
+            | NetworkEvent::ActivationFailed(_)
             | NetworkEvent::ScanStarted
             | NetworkEvent::ScanFinished => return Update::none(),
         }

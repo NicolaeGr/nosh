@@ -8,6 +8,8 @@ use gtk4 as gtk;
 use nosh_core::{volume_icon, AudioEndpoint, AudioModel, BrightnessDevice, Core, EndpointKind};
 use nosh_core::{AudioCommand, BrightnessCommand};
 
+use super::level::LevelSlider;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Dropdown {
     None,
@@ -114,9 +116,7 @@ impl Sliders {
 
 struct BrightnessRow {
     root: gtk::Box,
-    slider: gtk::Scale,
-    value: gtk::Label,
-    updating: Rc<Cell<bool>>,
+    slider: LevelSlider,
 }
 
 impl BrightnessRow {
@@ -127,37 +127,15 @@ impl BrightnessRow {
         let icon = gtk::Image::from_icon_name("display-brightness-symbolic");
         icon.add_css_class("SliderIcon");
 
-        let slider = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 100.0, 1.0);
-        slider.add_css_class("QuickSlider");
-        slider.set_draw_value(false);
-        slider.set_hexpand(true);
-
-        let value = gtk::Label::new(Some("0%"));
-        value.add_css_class("SliderValue");
-        value.set_width_chars(4);
-        value.set_xalign(1.0);
+        let slider = LevelSlider::new(100.0, None, move |percent| {
+            core.send(BrightnessCommand::Set(percent));
+        });
 
         root.append(&icon);
-        root.append(&slider);
-        root.append(&value);
+        root.append(slider.scale());
+        root.append(slider.value_label());
 
-        let updating = Rc::new(Cell::new(false));
-        {
-            let updating = Rc::clone(&updating);
-            slider.connect_value_changed(move |scale| {
-                if updating.get() {
-                    return;
-                }
-                core.send(BrightnessCommand::Set(scale.value()));
-            });
-        }
-
-        Self {
-            root,
-            slider,
-            value,
-            updating,
-        }
+        Self { root, slider }
     }
 
     fn widget(&self) -> &gtk::Box {
@@ -171,12 +149,9 @@ impl BrightnessRow {
         };
 
         self.root.set_visible(true);
-        self.updating.set(true);
-        let percent = device.pending_percent.unwrap_or(device.percent);
-        self.slider.set_value(percent.round());
-        self.value.set_text(&percent_text(percent));
-        self.slider.set_sensitive(device.available);
-        self.updating.set(false);
+        self.slider
+            .report(device.pending_percent.unwrap_or(device.percent));
+        self.slider.scale().set_sensitive(device.available);
     }
 }
 
@@ -186,14 +161,12 @@ struct SliderBlock {
     root: gtk::Box,
     icon: gtk::Image,
     mute: gtk::Button,
-    slider: gtk::Scale,
-    value: gtk::Label,
+    slider: LevelSlider,
     expand: gtk::Button,
     revealer: gtk::Revealer,
     list: gtk::Box,
     rows: RefCell<Vec<EndpointRow>>,
     row_ids: RefCell<Vec<u32>>,
-    updating: Rc<Cell<bool>>,
 }
 
 impl SliderBlock {
@@ -225,22 +198,18 @@ impl SliderBlock {
         mute.set_valign(gtk::Align::Center);
         mute.set_child(Some(&icon));
         mute.set_tooltip_text(Some("Mute"));
-        let slider = gtk::Scale::with_range(
-            gtk::Orientation::Horizontal,
-            0.0,
-            (kind.max_volume() * 100.0).round(),
-            1.0,
-        );
-        slider.add_css_class("QuickSlider");
-        slider.set_draw_value(false);
-        slider.set_hexpand(true);
-        let value = gtk::Label::new(Some("0%"));
-        value.add_css_class("SliderValue");
-        value.set_width_chars(4);
-        value.set_xalign(1.0);
+        let slider = {
+            let core = Rc::clone(&core);
+            volume_slider(kind, move |volume| {
+                core.send(match kind {
+                    EndpointKind::Sink => AudioCommand::SetVolume(volume),
+                    EndpointKind::Source => AudioCommand::SetSourceVolume(volume),
+                });
+            })
+        };
         body.append(&mute);
-        body.append(&slider);
-        body.append(&value);
+        body.append(slider.scale());
+        body.append(slider.value_label());
 
         let list = gtk::Box::new(gtk::Orientation::Vertical, 9);
         list.add_css_class("SliderDropdown");
@@ -255,25 +224,9 @@ impl SliderBlock {
         root.append(&body);
         root.append(&revealer);
 
-        let updating = Rc::new(Cell::new(false));
         {
             let core = Rc::clone(&core);
             mute.connect_clicked(move |_| core.send(AudioCommand::ToggleMute(kind)));
-        }
-        {
-            let updating = Rc::clone(&updating);
-            let core = Rc::clone(&core);
-            slider.connect_value_changed(move |scale| {
-                if updating.get() {
-                    return;
-                }
-                let volume = scale.value() / 100.0;
-                let command = match kind {
-                    EndpointKind::Sink => AudioCommand::SetVolume(volume),
-                    EndpointKind::Source => AudioCommand::SetSourceVolume(volume),
-                };
-                core.send(command);
-            });
         }
 
         Self {
@@ -283,13 +236,11 @@ impl SliderBlock {
             icon,
             mute,
             slider,
-            value,
             expand,
             revealer,
             list,
             rows: RefCell::new(Vec::new()),
             row_ids: RefCell::new(Vec::new()),
-            updating,
         }
     }
 
@@ -311,36 +262,30 @@ impl SliderBlock {
     }
 
     fn render(&self, model: &AudioModel) {
-        self.updating.set(true);
         match model.default_for(self.kind) {
             Some(endpoint) => {
-                self.slider.set_sensitive(true);
+                self.slider.scale().set_sensitive(true);
                 self.mute.set_sensitive(true);
                 self.mute
                     .set_tooltip_text(Some(if endpoint.muted { "Unmute" } else { "Mute" }));
-                self.slider.set_value((endpoint.volume * 100.0).round());
-                self.value.set_text(&percent_text(endpoint.volume * 100.0));
+                self.slider.report(endpoint.volume * 100.0);
                 self.icon.set_icon_name(Some(volume_icon(
                     self.kind,
                     endpoint.volume,
                     endpoint.muted,
                 )));
-                set_overamp(&self.slider, self.kind, endpoint.volume);
             }
             None => {
-                self.slider.set_sensitive(false);
+                self.slider.scale().set_sensitive(false);
                 self.mute.set_sensitive(false);
                 self.mute.set_tooltip_text(Some("Mute"));
-                self.slider.set_value(0.0);
-                self.value.set_text("—");
+                self.slider.clear();
                 self.icon.set_icon_name(Some(match self.kind {
                     EndpointKind::Sink => "audio-volume-muted-symbolic",
                     EndpointKind::Source => "microphone-sensitivity-muted-symbolic",
                 }));
-                self.slider.remove_css_class("overamp");
             }
         }
-        self.updating.set(false);
 
         let endpoints = model.endpoints(self.kind);
         let ids: Vec<u32> = endpoints.iter().map(|endpoint| endpoint.id).collect();
@@ -376,10 +321,8 @@ struct EndpointRow {
     icon: gtk::Image,
     mute: gtk::Button,
     muted: Rc<Cell<bool>>,
-    slider: gtk::Scale,
-    value: gtk::Label,
+    slider: LevelSlider,
     default: gtk::Button,
-    updating: Rc<Cell<bool>>,
 }
 
 impl EndpointRow {
@@ -410,43 +353,21 @@ impl EndpointRow {
         mute.set_valign(gtk::Align::Center);
         mute.set_child(Some(&icon));
         mute.set_tooltip_text(Some("Mute"));
-        let slider = gtk::Scale::with_range(
-            gtk::Orientation::Horizontal,
-            0.0,
-            (kind.max_volume() * 100.0).round(),
-            1.0,
-        );
-        slider.add_css_class("QuickSlider");
-        slider.set_draw_value(false);
-        slider.set_hexpand(true);
-        let value = gtk::Label::new(Some("0%"));
-        value.add_css_class("SliderValue");
-        value.set_width_chars(4);
-        value.set_xalign(1.0);
+        let slider = {
+            let core = Rc::clone(&core);
+            let id = endpoint.id;
+            volume_slider(kind, move |volume| {
+                core.send(AudioCommand::SetEndpointVolume { kind, id, volume });
+            })
+        };
         body.append(&mute);
-        body.append(&slider);
-        body.append(&value);
+        body.append(slider.scale());
+        body.append(slider.value_label());
 
         root.append(&head);
         root.append(&body);
         parent.append(&root);
 
-        let updating = Rc::new(Cell::new(false));
-        {
-            let updating = Rc::clone(&updating);
-            let core = Rc::clone(&core);
-            let id = endpoint.id;
-            slider.connect_value_changed(move |scale| {
-                if updating.get() {
-                    return;
-                }
-                core.send(AudioCommand::SetEndpointVolume {
-                    kind,
-                    id,
-                    volume: scale.value() / 100.0,
-                });
-            });
-        }
         {
             let id = endpoint.id;
             let core = Rc::clone(&core);
@@ -476,16 +397,13 @@ impl EndpointRow {
             mute,
             muted,
             slider,
-            value,
             default,
-            updating,
         };
         row.render(endpoint);
         row
     }
 
     fn render(&self, endpoint: &AudioEndpoint) {
-        self.updating.set(true);
         self.muted.set(endpoint.muted);
         self.icon.set_icon_name(Some(volume_icon(
             self.kind,
@@ -494,9 +412,7 @@ impl EndpointRow {
         )));
         self.mute
             .set_tooltip_text(Some(if endpoint.muted { "Unmute" } else { "Mute" }));
-        self.slider.set_value((endpoint.volume * 100.0).round());
-        self.value.set_text(&percent_text(endpoint.volume * 100.0));
-        set_overamp(&self.slider, self.kind, endpoint.volume);
+        self.slider.report(endpoint.volume * 100.0);
         if endpoint.is_default {
             self.root.add_css_class("is-default");
             self.default.add_css_class("is-default");
@@ -504,7 +420,6 @@ impl EndpointRow {
             self.root.remove_css_class("is-default");
             self.default.remove_css_class("is-default");
         }
-        self.updating.set(false);
     }
 }
 
@@ -516,20 +431,18 @@ fn endpoint_name(endpoint: &AudioEndpoint) -> String {
     }
 }
 
-fn percent_text(percent: f64) -> String {
-    format!("{:.0}%", percent.max(0.0))
+/// A slider for a volume, where 1.0 is 100 percent.
+fn volume_slider(kind: EndpointKind, on_change: impl Fn(f64) + 'static) -> LevelSlider {
+    LevelSlider::new(
+        (kind.max_volume() * 100.0).round(),
+        overamp_from(kind),
+        move |percent| on_change(percent / 100.0),
+    )
 }
 
-fn set_overamp(scale: &gtk::Scale, kind: EndpointKind, volume: f64) {
-    if overamp(kind, volume) {
-        scale.add_css_class("overamp");
-    } else {
-        scale.remove_css_class("overamp");
-    }
-}
-
-fn overamp(kind: EndpointKind, volume: f64) -> bool {
-    kind == EndpointKind::Sink && (volume * 100.0).round() >= 101.0
+/// The first percentage that amplifies the signal. A microphone has none.
+fn overamp_from(kind: EndpointKind) -> Option<f64> {
+    (kind == EndpointKind::Sink).then_some(101.0)
 }
 
 fn master_device(devices: &[BrightnessDevice]) -> Option<&BrightnessDevice> {
@@ -543,17 +456,6 @@ fn master_device(devices: &[BrightnessDevice]) -> Option<&BrightnessDevice> {
 mod tests {
     use super::*;
     use nosh_core::{MAX_SOURCE_VOLUME, MAX_VOLUME};
-
-    #[test]
-    fn percentages_are_whole_numbers() {
-        assert_eq!(percent_text(0.0), "0%");
-        assert_eq!(percent_text(42.4), "42%");
-        assert_eq!(percent_text(42.6), "43%");
-        assert_eq!(percent_text(-4.0), "0%");
-        assert_eq!(percent_text(100.0), "100%");
-        assert_eq!(percent_text(101.0), "101%");
-        assert_eq!(percent_text(140.0), "140%");
-    }
 
     #[test]
     fn endpoint_names_prefer_the_description() {
@@ -579,11 +481,8 @@ mod tests {
     }
 
     #[test]
-    fn overamp_starts_above_one_hundred_percent() {
-        assert!(!overamp(EndpointKind::Sink, 1.0));
-        assert!(!overamp(EndpointKind::Sink, 1.004));
-        assert!(!overamp(EndpointKind::Sink, 1.005));
-        assert!(overamp(EndpointKind::Sink, 1.01));
-        assert!(!overamp(EndpointKind::Source, 1.5));
+    fn only_outputs_overamplify() {
+        assert_eq!(overamp_from(EndpointKind::Sink), Some(101.0));
+        assert_eq!(overamp_from(EndpointKind::Source), None);
     }
 }

@@ -177,7 +177,9 @@ pub fn security_from_flags(flags: u32, wpa_flags: u32, rsn_flags: u32) -> Securi
     if rsn_flags & WPA_KEY_MGMT_EAP_SUITE_B_192 != 0 {
         return SecurityType::Wpa3SuiteB192;
     }
-    if rsn_flags & WPA_KEY_MGMT_SAE != 0 {
+    // A WPA2/WPA3 transition network advertises both SAE and PSK. A `wpa-psk`
+    // profile works on it and on every client, so PSK wins there.
+    if rsn_flags & WPA_KEY_MGMT_SAE != 0 && rsn_flags & WPA_KEY_MGMT_PSK == 0 {
         return SecurityType::Wpa3Sae;
     }
     if rsn_flags & (WPA_KEY_MGMT_OWE | WPA_KEY_MGMT_OWE_TM) != 0 {
@@ -255,7 +257,13 @@ impl SecurityType {
 pub struct AccessPointModel {
     /// Stable internal id, built from the SSID, mode, and security.
     pub id: String,
+    /// The SSID for display, escaped like NetworkManager does. `None` for a
+    /// hidden network.
     pub ssid: Option<String>,
+    /// The SSID as the access point sends it. Commands carry these bytes, so
+    /// a name that is not UTF-8 still reaches the right network. Empty for a
+    /// hidden network.
+    pub ssid_bytes: Vec<u8>,
     pub bssid: Option<String>,
     pub mode: WifiMode,
     pub security: SecurityType,
@@ -270,33 +278,25 @@ pub struct AccessPointModel {
 }
 
 impl AccessPointModel {
-    /// A single BSSID. `group_access_points` folds members into one row.
-    pub fn member(
-        ssid: Option<String>,
-        bssid: Option<String>,
-        mode: WifiMode,
-        security: SecurityType,
-        strength: u8,
-        frequency: u32,
-        bandwidth: u32,
-        max_bitrate: u32,
-        has_saved_profile: bool,
-        active: bool,
-    ) -> Self {
+    /// A single BSSID with no signal yet. Fill in the rest with struct update
+    /// syntax; `group_access_points` folds members into one row.
+    pub fn new(ssid_bytes: &[u8], mode: WifiMode, security: SecurityType) -> Self {
+        let ssid = Some(ssid_to_utf8(ssid_bytes)).filter(|ssid| !ssid.is_empty());
         Self {
             id: group_key(ssid.as_deref(), mode, security),
             ssid,
-            bssid,
+            ssid_bytes: ssid_bytes.to_vec(),
+            bssid: None,
             mode,
             security,
-            strength,
-            frequency,
-            bandwidth,
-            max_bitrate,
+            strength: 0,
+            frequency: 0,
+            bandwidth: 0,
+            max_bitrate: 0,
             requires_password: security.requires_password(),
-            has_saved_profile,
+            has_saved_profile: false,
             access_point_count: 1,
-            active,
+            active: false,
         }
     }
 
@@ -686,7 +686,7 @@ pub fn ssid_to_utf8(bytes: &[u8]) -> String {
         let remaining = &bytes[index..];
         match std::str::from_utf8(remaining) {
             Ok(text) => {
-                out.push_str(&text.chars().next().unwrap_or_default().to_string());
+                out.push(text.chars().next().unwrap_or_default());
                 index += text.chars().next().map(char::len_utf8).unwrap_or(1);
             }
             Err(error) => {
@@ -706,6 +706,74 @@ pub fn ssid_to_utf8(bytes: &[u8]) -> String {
     out
 }
 
+/// What a failed activation was for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActivationTarget {
+    /// A Wi-Fi network, by its raw SSID.
+    Wifi { ssid: Vec<u8> },
+    /// A VPN or WireGuard profile, by its UUID.
+    Vpn { uuid: String },
+}
+
+/// A connection NetworkManager accepted and then could not bring up, such as
+/// a Wi-Fi network that refused the password.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActivationFailure {
+    pub target: ActivationTarget,
+    /// A short sentence for the user.
+    pub reason: String,
+    /// The secrets were missing or refused, so asking for the password again
+    /// can fix it.
+    pub needs_password: bool,
+}
+
+impl ActivationFailure {
+    /// A Wi-Fi device that went to the failed state, from the
+    /// `NMDeviceStateReason` it gave.
+    pub fn wifi(ssid: Vec<u8>, reason: u32) -> Self {
+        let (text, needs_password) = match reason {
+            7 => ("The network needs a password", true),
+            8 | 10 => ("The network refused the password", true),
+            11 => (
+                "The network did not answer in time. Check the password",
+                true,
+            ),
+            9 => ("NetworkManager rejected the Wi-Fi settings", false),
+            5 | 15 | 16 | 17 => ("The network gave no IP address", false),
+            53 => ("The network is out of range", false),
+            _ => ("Connecting to the network failed", false),
+        };
+        Self {
+            target: ActivationTarget::Wifi { ssid },
+            reason: text.to_string(),
+            needs_password,
+        }
+    }
+
+    /// A VPN whose active connection went away while it came up, from the
+    /// `NMActiveConnectionStateReason` it gave. `None` for a deliberate stop.
+    pub fn vpn(uuid: String, reason: u32) -> Option<Self> {
+        let (text, needs_password) = match reason {
+            1 | 2 => return None,
+            3 => ("The network under the VPN went away", false),
+            4 => ("The VPN service stopped", false),
+            5 => ("The VPN gave an invalid IP configuration", false),
+            6 => ("The VPN did not connect in time", false),
+            7 => ("The VPN service did not start in time", false),
+            8 => ("The VPN service failed to start", false),
+            9 => ("The VPN needs a password or a key", true),
+            10 => ("The VPN refused the login", true),
+            11 => ("The VPN profile was removed", false),
+            _ => ("Connecting the VPN failed", false),
+        };
+        Some(Self {
+            target: ActivationTarget::Vpn { uuid },
+            reason: text.to_string(),
+            needs_password,
+        })
+    }
+}
+
 /// A command for the network service.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NetworkCommand {
@@ -715,11 +783,15 @@ pub enum NetworkCommand {
     /// Whether the model carries the access point list. False while the
     /// dropdown is closed, so the bus and the radio stay quiet.
     WifiSetDetails(bool),
+    /// Connect to a network by its raw SSID. A password updates a saved
+    /// profile or creates a new one.
     WifiActivate {
-        ssid: String,
+        ssid: Vec<u8>,
         password: Option<String>,
     },
     WifiDeactivate,
+    /// Delete every saved profile for this raw SSID.
+    WifiForget(Vec<u8>),
     WiredSetEnabled {
         interface: String,
         enabled: bool,
@@ -740,8 +812,11 @@ pub enum NetworkEvent {
     ScanStarted,
     /// A scan finished or timed out.
     ScanFinished,
-    /// A user action failed, for example a wrong password.
+    /// A user action failed before NetworkManager accepted it.
     OperationFailed(String),
+    /// A connection NetworkManager started failed while it came up, for
+    /// example a Wi-Fi network that refused the password.
+    ActivationFailed(ActivationFailure),
     /// NetworkManager is missing or the connection is down.
     Unavailable,
 }
@@ -758,26 +833,28 @@ mod tests {
         security: SecurityType,
         active: bool,
     ) -> AccessPointModel {
-        AccessPointModel::member(
-            ssid.map(str::to_string),
-            Some(bssid.to_string()),
-            mode,
-            security,
+        AccessPointModel {
+            bssid: Some(bssid.to_string()),
             strength,
-            2412,
-            20_000,
-            54_000,
-            false,
+            frequency: 2412,
+            bandwidth: 20_000,
+            max_bitrate: 54_000,
             active,
-        )
+            ..AccessPointModel::new(ssid.unwrap_or("").as_bytes(), mode, security)
+        }
     }
 
     #[test]
     fn strong_security_flags_win_in_helper_order() {
-        // SAE also carries PSK for transition mode. SAE wins.
+        // SAE alone is WPA3. A transition network also carries PSK and
+        // connects as WPA2.
+        assert_eq!(
+            security_from_flags(0, 0, WPA_KEY_MGMT_SAE),
+            SecurityType::Wpa3Sae
+        );
         assert_eq!(
             security_from_flags(0, 0, WPA_KEY_MGMT_SAE | WPA_KEY_MGMT_PSK),
-            SecurityType::Wpa3Sae
+            SecurityType::Wpa2Psk
         );
         assert_eq!(
             security_from_flags(0, 0, WPA_KEY_MGMT_EAP_SUITE_B_192),
@@ -961,6 +1038,44 @@ mod tests {
         assert_eq!(ssid_to_utf8(b"a\x00b"), "a\\x00b");
         assert_eq!(ssid_to_utf8(b"a\xffb"), "a\\xffb");
         assert_eq!(ssid_to_utf8(b"a\\b"), "a\\\\b");
+    }
+
+    #[test]
+    fn a_network_keeps_its_raw_ssid_next_to_the_escaped_name() {
+        let network =
+            AccessPointModel::new(b"caf\xff", WifiMode::Infrastructure, SecurityType::Wpa2Psk);
+        assert_eq!(network.display_name(), "caf\\xff");
+        assert_eq!(network.ssid_bytes, b"caf\xff");
+
+        let hidden = AccessPointModel::new(b"", WifiMode::Infrastructure, SecurityType::None);
+        assert_eq!(hidden.ssid, None);
+        assert!(hidden.ssid_bytes.is_empty());
+    }
+
+    #[test]
+    fn activation_failures_say_when_a_password_helps() {
+        let failure = ActivationFailure::wifi(b"home".to_vec(), 7);
+        assert!(failure.needs_password);
+        assert_eq!(
+            failure.target,
+            ActivationTarget::Wifi {
+                ssid: b"home".to_vec()
+            }
+        );
+        assert!(ActivationFailure::wifi(b"home".to_vec(), 8).needs_password);
+        assert!(!ActivationFailure::wifi(b"home".to_vec(), 17).needs_password);
+
+        assert!(ActivationFailure::vpn("uuid".to_string(), 2).is_none());
+        assert!(
+            ActivationFailure::vpn("uuid".to_string(), 10)
+                .unwrap()
+                .needs_password
+        );
+        assert!(
+            !ActivationFailure::vpn("uuid".to_string(), 6)
+                .unwrap()
+                .needs_password
+        );
     }
 
     #[test]

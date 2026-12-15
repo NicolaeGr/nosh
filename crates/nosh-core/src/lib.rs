@@ -102,10 +102,11 @@ pub use network::NetworkCommand;
 pub use network::NetworkEvent;
 pub use network::{
     group_access_points, read_rfkill_devices, rfkill_available, security_from_flags, signal_icon,
-    sort_networks, ssid_to_utf8, wifi_icon, AccessPointModel, AirplaneModeModel, Connectivity,
-    DeviceState, NetworkBackend, NetworkBackendEvent, NetworkBackendRef, NetworkManagerBackend,
-    NetworkModel, NetworkService, NetworkServiceConfig, RfkillDevice, RfkillKind, SecurityType,
-    VpnKind, VpnModel, VpnProfileModel, WifiMode, WifiModel, WiredDeviceModel, RFKILL_ROOT,
+    sort_networks, ssid_to_utf8, wifi_icon, AccessPointModel, ActivationFailure, ActivationTarget,
+    AirplaneModeModel, Connectivity, DeviceState, NetworkBackend, NetworkBackendEvent,
+    NetworkBackendRef, NetworkManagerBackend, NetworkModel, NetworkService, NetworkServiceConfig,
+    RfkillDevice, RfkillKind, SecurityType, VpnKind, VpnModel, VpnProfileModel, WifiMode,
+    WifiModel, WiredDeviceModel, RFKILL_ROOT,
 };
 pub use notifications::NotificationCommand;
 pub use notifications::NotificationEvent;

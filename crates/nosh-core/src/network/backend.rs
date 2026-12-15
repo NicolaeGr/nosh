@@ -9,7 +9,7 @@ use async_channel::Sender;
 use async_trait::async_trait;
 
 use crate::error::BackendError;
-use crate::network::model::{NetworkModel, SecurityType};
+use crate::network::model::{ActivationFailure, NetworkModel, SecurityType};
 
 /// A change reported by a running backend.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,6 +18,10 @@ pub enum NetworkBackendEvent {
     Changed,
     /// NetworkManager came back. The next read is a fresh snapshot.
     Reconnected,
+    /// A Wi-Fi scan finished: the device's `LastScan` moved.
+    ScanFinished,
+    /// A connection started by this backend failed while it came up.
+    ActivationFailed(ActivationFailure),
 }
 
 /// Reads and writes the network state.
@@ -44,12 +48,15 @@ pub trait NetworkBackend: Send + Sync {
     /// security type itself so the command stays small.
     async fn activate_wifi(
         &self,
-        ssid: &str,
+        ssid: &[u8],
         password: Option<&str>,
         security: Option<SecurityType>,
     ) -> Result<(), BackendError>;
 
     async fn deactivate_wifi(&self) -> Result<(), BackendError>;
+
+    /// Delete every saved Wi-Fi profile for this SSID.
+    async fn forget_wifi(&self, ssid: &[u8]) -> Result<(), BackendError>;
 
     /// Turn a wired interface off with `Device.Disconnect` and back on with the
     /// first available connection.

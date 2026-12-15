@@ -4,7 +4,7 @@
 //! control, so later rows move down while it is open. Only one is open at a
 //! time; the owner closes the others before opening a new one.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -19,6 +19,8 @@ pub(crate) struct Dropdown {
     after: gtk::Widget,
     indicator: Option<gtk::Button>,
     open: Rc<Cell<bool>>,
+    /// The pending removal of the collapsed revealer.
+    removal: Rc<RefCell<Option<glib::SourceId>>>,
 }
 
 impl Dropdown {
@@ -40,6 +42,7 @@ impl Dropdown {
             after: after.clone().upcast(),
             indicator: indicator.cloned(),
             open: Rc::new(Cell::new(false)),
+            removal: Rc::default(),
         }
     }
 
@@ -56,6 +59,9 @@ impl Dropdown {
             return;
         }
         self.open.set(open);
+        if let Some(removal) = self.removal.borrow_mut().take() {
+            removal.remove();
+        }
 
         if let Some(indicator) = &self.indicator {
             if open {
@@ -79,13 +85,12 @@ impl Dropdown {
         // Pull the revealer out once it has collapsed, so the rows below move
         // back up. Reopening during the animation cancels the removal.
         let revealer = self.revealer.clone();
-        let still_open = Rc::clone(&self.open);
-        glib::timeout_add_local_once(Duration::from_millis(320), move || {
-            if still_open.get() {
-                return;
-            }
+        let removal = Rc::clone(&self.removal);
+        let source = glib::timeout_add_local_once(Duration::from_millis(320), move || {
+            removal.borrow_mut().take();
             revealer.set_visible(false);
             revealer.unparent();
         });
+        *self.removal.borrow_mut() = Some(source);
     }
 }

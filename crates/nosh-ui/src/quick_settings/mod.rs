@@ -7,7 +7,9 @@
 
 mod dropdown;
 mod header;
+mod level;
 mod network;
+mod rows;
 mod sliders;
 mod toggles;
 
@@ -20,8 +22,8 @@ use gtk::prelude::*;
 use gtk4 as gtk;
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use nosh_core::{
-    AudioModel, BatteryModel, BrightnessDevice, Core, IdleInhibitState, NetworkModel,
-    PowerProfilesModel,
+    ActivationFailure, AudioModel, BatteryModel, BrightnessDevice, Core, IdleInhibitState,
+    NetworkModel, PowerProfilesModel,
 };
 
 use header::Header;
@@ -207,6 +209,10 @@ impl QuickSettingsWindow {
 
     pub fn set_network(&self, model: &NetworkModel) {
         self.inner.toggles.render_network(model);
+    }
+
+    pub fn set_activation_failure(&self, failure: &ActivationFailure) {
+        self.inner.toggles.show_activation_failure(failure);
     }
 
     pub fn set_network_error(&self, message: &str) {

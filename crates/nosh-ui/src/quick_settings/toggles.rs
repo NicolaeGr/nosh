@@ -9,10 +9,14 @@ use std::rc::Rc;
 
 use gtk::prelude::*;
 use gtk4 as gtk;
-use nosh_core::{Core, IdleInhibitState, NetworkModel, PowerProfile, PowerProfilesModel};
+use nosh_core::{
+    ssid_to_utf8, ActivationFailure, ActivationTarget, Core, IdleInhibitState, NetworkModel,
+    PowerProfile, PowerProfilesModel,
+};
 
 use super::dropdown::Dropdown;
-use super::network::{NetworkPanel, VpnPanel};
+use super::network::{connected_ssid, NetworkPanel, SharedModel, VpnPanel};
+use super::rows::{message_label, set_message};
 use nosh_core::{IdleInhibitCommand, NetworkCommand, NotificationCommand, PowerProfileCommand};
 
 pub struct Toggles {
@@ -23,7 +27,13 @@ pub struct Toggles {
     vpn: Toggle,
     network: Rc<NetworkPanel>,
     vpn_page: Rc<VpnPanel>,
-    network_model: Rc<RefCell<NetworkModel>>,
+    network_model: SharedModel,
+    /// Whether a network model was shown yet.
+    network_rendered: Cell<bool>,
+    /// The last network error, while neither network page is open.
+    network_message: gtk::Label,
+    /// The connection the last network error was about.
+    network_failure: RefCell<Option<ActivationTarget>>,
     caffeine: Toggle,
     caffeine_active: Rc<Cell<bool>>,
     dnd: Toggle,
@@ -71,9 +81,6 @@ impl Toggles {
         kde.set_available(false, "KDE Connect support is not available yet");
         dnd.set_available(false, "Notifications are not available yet");
         airplane.set_available(false, "Airplane mode is not available");
-        airplane.set_tooltip(Some(
-            "Disables Wi-Fi, mobile, and Bluetooth radios. Wired connections stay on.",
-        ));
 
         // Hidden until the daemon reports a state.
         power.widget().set_visible(false);
@@ -85,6 +92,8 @@ impl Toggles {
         for row in [&row0, &row1, &row2, &row3] {
             root.append(row);
         }
+        let network_message = message_label();
+        root.append(&network_message);
 
         let power_list = gtk::Box::new(gtk::Orientation::Vertical, 2);
         power_list.add_css_class("PowerProfileList");
@@ -92,14 +101,28 @@ impl Toggles {
         let power_dropdown = Dropdown::new(&root, &row2, power.disclosure());
         power_dropdown.set_child(&power_list);
 
-        let network = NetworkPanel::new(Rc::clone(&core), &root, &row0, wifi.disclosure());
-        let vpn_page = VpnPanel::new(Rc::clone(&core), &root, &row1, vpn.disclosure());
-        let network_model = Rc::new(RefCell::new(NetworkModel::default()));
+        let network_model = SharedModel::default();
+        let network = NetworkPanel::new(
+            Rc::clone(&core),
+            Rc::clone(&network_model),
+            &root,
+            &row0,
+            wifi.disclosure(),
+        );
+        let vpn_page = VpnPanel::new(
+            Rc::clone(&core),
+            Rc::clone(&network_model),
+            &root,
+            &row1,
+            vpn.disclosure(),
+        );
 
         {
             let core = Rc::clone(&core);
             let airplane_model = Rc::clone(&network_model);
+            let message = network_message.clone();
             airplane.button().connect_clicked(move |_| {
+                set_message(&message, "");
                 let enabled = airplane_model.borrow().airplane.enabled;
                 core.send(NetworkCommand::AirplaneModeSet(!enabled));
             });
@@ -109,7 +132,9 @@ impl Toggles {
             let network = Rc::clone(&network);
             let vpn_page = Rc::clone(&vpn_page);
             let power = power_dropdown.clone();
+            let message = network_message.clone();
             Rc::new(move || {
+                set_message(&message, "");
                 let open = !network.is_open();
                 vpn_page.set_open(false);
                 power.set_open(false);
@@ -129,7 +154,9 @@ impl Toggles {
             let network = Rc::clone(&network);
             let vpn_page = Rc::clone(&vpn_page);
             let power = power_dropdown.clone();
+            let message = network_message.clone();
             Rc::new(move || {
+                set_message(&message, "");
                 let open = !vpn_page.is_open();
                 network.set_open(false);
                 power.set_open(false);
@@ -188,6 +215,9 @@ impl Toggles {
             network,
             vpn_page,
             network_model,
+            network_rendered: Cell::new(false),
+            network_message,
+            network_failure: RefCell::new(None),
             caffeine,
             caffeine_active,
             dnd,
@@ -298,7 +328,17 @@ impl Toggles {
 
     /// Renders the network toggles from the core state.
     pub fn render_network(&self, model: &NetworkModel) {
-        *self.network_model.borrow_mut() = model.clone();
+        let previous = Rc::clone(&self.network_model.borrow());
+        if self.network_rendered.replace(true) && *previous == *model {
+            // The core repeats the state after a command failed, to take back
+            // a switch that moved on the click.
+            self.network.sync_switches();
+            return;
+        }
+        *self.network_model.borrow_mut() = Rc::new(model.clone());
+        if resolves(self.network_failure.borrow().as_ref(), &previous, model) {
+            self.clear_network_error();
+        }
 
         let airplane = &model.airplane;
         self.airplane.set_available(
@@ -314,17 +354,17 @@ impl Toggles {
         } else {
             "Off"
         });
-        self.airplane.set_tooltip(Some(
-            "Disables Wi-Fi, mobile, and Bluetooth radios. Wired connections stay on.",
-        ));
+        if airplane.available {
+            self.airplane.set_tooltip(Some(
+                "Disables Wi-Fi, mobile, and Bluetooth radios. Wired connections stay on.",
+            ));
+        }
 
         let wifi = &model.wifi;
         // The toggle opens the network page, which also controls wired devices.
         // Keep it usable when NetworkManager is up but no Wi-Fi radio exists.
         self.wifi
             .set_available(model.available, "NetworkManager is not available");
-        self.wifi
-            .set_on(wifi.available && wifi.enabled && !airplane.enabled);
         let wired = model.wired.iter().find(|device| device.connected);
         let icon: &str = if airplane.enabled {
             airplane.icon_name()
@@ -359,12 +399,13 @@ impl Toggles {
             wifi.active_ssid.as_deref().unwrap_or("Disconnected")
         });
 
-        let vpn = &model.vpn;
-        let tooltip = match vpn.active_name() {
-            Some(vpn) => format!("{} · VPN: {vpn}", model.summary()),
-            None => model.summary().to_string(),
-        };
-        self.wifi.set_tooltip(Some(&tooltip));
+        if model.available {
+            let tooltip = match model.vpn.active_name() {
+                Some(vpn) => format!("{} · VPN: {vpn}", model.summary()),
+                None => model.summary().to_string(),
+            };
+            self.wifi.set_tooltip(Some(&tooltip));
+        }
 
         let vpn = &model.vpn;
         self.vpn.set_available(
@@ -380,19 +421,58 @@ impl Toggles {
         } else {
             "Off"
         });
-        self.vpn.set_tooltip(Some(if vpn.profiles.is_empty() {
-            "No VPN profiles configured in NetworkManager"
-        } else {
-            "Open the VPN list to choose a connection"
-        }));
+        if !vpn.profiles.is_empty() {
+            self.vpn
+                .set_tooltip(Some("Open the VPN list to choose a connection"));
+        }
 
-        self.network.render(model);
-        self.vpn_page.render(model);
+        self.network.render();
+        self.vpn_page.render();
     }
 
+    /// Show an error on the open network page, or below the toggles while
+    /// both pages are closed.
     pub fn show_network_error(&self, message: &str) {
-        self.network.show_message(message);
-        self.vpn_page.show_message(message);
+        self.network_failure.borrow_mut().take();
+        self.place_network_error(message);
+        self.network.sync_switches();
+    }
+
+    /// A connection that NetworkManager started did not come up.
+    pub fn show_activation_failure(&self, failure: &ActivationFailure) {
+        let name = match &failure.target {
+            ActivationTarget::Wifi { ssid } => {
+                self.network.activation_failed(ssid, failure.needs_password);
+                ssid_to_utf8(ssid)
+            }
+            ActivationTarget::Vpn { uuid } => self
+                .network_model
+                .borrow()
+                .vpn
+                .profiles
+                .iter()
+                .find(|profile| &profile.uuid == uuid)
+                .map_or_else(|| "VPN".to_string(), |profile| profile.name.clone()),
+        };
+        self.place_network_error(&format!("{name}: {}", failure.reason));
+        *self.network_failure.borrow_mut() = Some(failure.target.clone());
+    }
+
+    fn place_network_error(&self, message: &str) {
+        self.clear_network_error();
+        if self.network.is_open() {
+            self.network.show_message(message);
+        } else if self.vpn_page.is_open() {
+            self.vpn_page.show_message(message);
+        } else {
+            set_message(&self.network_message, message);
+        }
+    }
+
+    fn clear_network_error(&self) {
+        self.network.show_message("");
+        self.vpn_page.show_message("");
+        set_message(&self.network_message, "");
     }
 
     pub fn close_dropdowns(&self) {
@@ -442,6 +522,41 @@ impl Toggles {
         }
 
         *self.power_rows.borrow_mut() = rows;
+    }
+}
+
+/// Whether the step from `old` to `new` makes the last error stale. After a
+/// failed activation only that connection coming up does: NetworkManager goes
+/// back to the previous network by itself.
+fn resolves(failed: Option<&ActivationTarget>, old: &NetworkModel, new: &NetworkModel) -> bool {
+    let wifi_up = connected_ssid(new).filter(|ssid| connected_ssid(old) != Some(*ssid));
+    let vpn_up = |uuid: &str| {
+        let active = |model: &NetworkModel| {
+            model
+                .vpn
+                .profiles
+                .iter()
+                .any(|profile| profile.uuid == uuid && profile.active)
+        };
+        active(new) && !active(old)
+    };
+    match failed {
+        Some(ActivationTarget::Wifi { ssid }) => wifi_up == Some(ssid_to_utf8(ssid).as_str()),
+        Some(ActivationTarget::Vpn { uuid }) => vpn_up(uuid),
+        None => {
+            let wired = |model: &NetworkModel| -> Vec<(String, bool)> {
+                model
+                    .wired
+                    .iter()
+                    .map(|device| (device.interface.clone(), device.enabled))
+                    .collect()
+            };
+            wifi_up.is_some()
+                || new.vpn.profiles.iter().any(|profile| vpn_up(&profile.uuid))
+                || old.wifi.enabled != new.wifi.enabled
+                || old.airplane.enabled != new.airplane.enabled
+                || wired(old) != wired(new)
+        }
     }
 }
 
@@ -581,5 +696,49 @@ impl Toggle {
 
     fn set_icon(&self, icon_name: &str) {
         self.icon.set_icon_name(Some(icon_name));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nosh_core::DeviceState;
+
+    fn on(ssid: &str, state: DeviceState) -> NetworkModel {
+        let mut model = NetworkModel::default();
+        model.wifi.enabled = true;
+        model.wifi.active_ssid = Some(ssid.to_string());
+        model.wifi.state = state;
+        model
+    }
+
+    #[test]
+    fn falling_back_to_the_old_network_keeps_the_error() {
+        let failed = ActivationTarget::Wifi {
+            ssid: b"cafe".to_vec(),
+        };
+        let connecting = on("cafe", DeviceState::NeedAuth);
+        let home = on("home", DeviceState::Activated);
+        let cafe = on("cafe", DeviceState::Activated);
+
+        assert!(!resolves(Some(&failed), &connecting, &home));
+        assert!(resolves(Some(&failed), &connecting, &cafe));
+        assert!(!resolves(Some(&failed), &home, &connecting));
+    }
+
+    #[test]
+    fn a_later_success_clears_a_general_error() {
+        let home = on("home", DeviceState::Activated);
+        assert!(!resolves(None, &home, &home));
+
+        let mut off = home.clone();
+        off.wifi.enabled = false;
+        assert!(resolves(None, &home, &off));
+        assert!(resolves(None, &on("home", DeviceState::IpConfig), &home));
+
+        // Signal strength alone says nothing about the command.
+        let mut weaker = home.clone();
+        weaker.wifi.active_strength = Some(10);
+        assert!(!resolves(None, &home, &weaker));
     }
 }

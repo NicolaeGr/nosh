@@ -18,8 +18,9 @@ pub use model::NetworkCommand;
 pub use model::NetworkEvent;
 pub use model::{
     group_access_points, security_from_flags, signal_icon, sort_networks, ssid_to_utf8, wifi_icon,
-    AccessPointModel, AirplaneModeModel, Connectivity, DeviceState, NetworkModel, SecurityType,
-    VpnKind, VpnModel, VpnProfileModel, WifiMode, WifiModel, WiredDeviceModel,
+    AccessPointModel, ActivationFailure, ActivationTarget, AirplaneModeModel, Connectivity,
+    DeviceState, NetworkModel, SecurityType, VpnKind, VpnModel, VpnProfileModel, WifiMode,
+    WifiModel, WiredDeviceModel,
 };
 pub use nm::{
     NetworkManagerBackend, NM_ACTIVE_INTERFACE, NM_AP_INTERFACE, NM_CONNECTION_INTERFACE,

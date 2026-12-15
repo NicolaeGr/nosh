@@ -6,32 +6,51 @@
 //! costs no bus traffic and no radio scans.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use gtk::prelude::*;
 use gtk4 as gtk;
-use nosh_core::{AccessPointModel, Core, NetworkModel, VpnProfileModel, WiredDeviceModel};
+use nosh_core::{
+    ssid_to_utf8, AccessPointModel, Core, DeviceState, NetworkCommand, NetworkModel,
+    VpnProfileModel, WiredDeviceModel,
+};
 
 use super::dropdown::Dropdown;
-use nosh_core::NetworkCommand;
+use super::rows::{
+    empty_state, icon_button, message_label, row_labels, section, set_class, set_message,
+    InlineForm, Row, RowButton, RowList,
+};
+
+/// The last network state, shared by the toggles and both pages.
+pub(crate) type SharedModel = Rc<RefCell<Rc<NetworkModel>>>;
 
 pub struct NetworkPanel {
     dropdown: Dropdown,
-    list: gtk::Box,
+    airplane_note: gtk::Label,
+    wired: RowList<WiredRow>,
+    wired_empty: gtk::Label,
+    wifi: RowList<WifiRow>,
+    wifi_empty: gtk::Label,
     message: gtk::Label,
     wifi_switch: gtk::Switch,
-    password: gtk::Box,
-    password_label: gtk::Label,
+    password: InlineForm,
     password_entry: gtk::PasswordEntry,
-    password_target: RefCell<Option<(String, String)>>,
+    forget: InlineForm,
+    /// The raw SSID the open form is for.
+    form_ssid: RefCell<Option<Vec<u8>>>,
+    /// Networks that refused the password in their saved profile. A click on
+    /// one asks for the password instead of failing the same way again.
+    refused: RefCell<HashSet<Vec<u8>>>,
     core: Rc<Core>,
     updating: Cell<bool>,
-    model: RefCell<NetworkModel>,
+    model: SharedModel,
 }
 
 impl NetworkPanel {
     pub fn new(
         core: Rc<Core>,
+        model: SharedModel,
         container: &gtk::Box,
         after: &impl IsA<gtk::Widget>,
         indicator: Option<&gtk::Button>,
@@ -61,8 +80,22 @@ impl NetworkPanel {
         header.append(&wifi_switch);
         header.append(&refresh);
 
+        let airplane_note = empty_state("Airplane mode is on. Wired connections stay available.");
+        airplane_note.set_visible(false);
+        let wired = RowList::new();
+        let wired_empty = empty_state("No wired devices");
+        let wifi = RowList::new();
+        let wifi_empty = empty_state("");
+
         let list = gtk::Box::new(gtk::Orientation::Vertical, 1);
         list.add_css_class("NetworkList");
+        list.append(&airplane_note);
+        list.append(&section("Wired"));
+        list.append(&wired_empty);
+        list.append(wired.widget());
+        list.append(&section("Wi-Fi"));
+        list.append(&wifi_empty);
+        list.append(wifi.widget());
 
         let scrolled = gtk::ScrolledWindow::new();
         scrolled.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
@@ -71,40 +104,15 @@ impl NetworkPanel {
         scrolled.set_propagate_natural_height(true);
         scrolled.set_child(Some(&list));
 
-        let message = gtk::Label::new(None);
-        message.add_css_class("NetworkMessage");
-        message.set_xalign(0.0);
-        message.set_wrap(true);
-        message.set_wrap_mode(gtk::pango::WrapMode::WordChar);
-        message.set_max_width_chars(34);
-        message.set_visible(false);
-
-        let password = gtk::Box::new(gtk::Orientation::Vertical, 4);
-        password.add_css_class("NetworkPassword");
-        password.set_visible(false);
-
-        let password_label = gtk::Label::new(None);
-        password_label.add_css_class("NetworkName");
-        password_label.set_xalign(0.0);
-        password_label.set_wrap(true);
-        password_label.set_max_width_chars(34);
+        let message = message_label();
 
         let password_entry = gtk::PasswordEntry::new();
         password_entry.set_placeholder_text(Some("Password"));
-
-        let password_actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        password_actions.set_halign(gtk::Align::End);
-        let password_cancel = gtk::Button::with_label("Cancel");
-        password_cancel.add_css_class("NetworkPasswordButton");
-        let password_connect = gtk::Button::with_label("Connect");
-        password_connect.add_css_class("NetworkPasswordButton");
-        password_connect.add_css_class("suggested-action");
-        password_actions.append(&password_cancel);
-        password_actions.append(&password_connect);
-
-        password.append(&password_label);
-        password.append(&password_entry);
-        password.append(&password_actions);
+        let password = InlineForm::new(&password_entry, "Connect", "suggested-action");
+        let forget = InlineForm::confirm(
+            "The saved password and settings are deleted. Connecting again needs the password.",
+            "Forget",
+        );
 
         content.append(&header);
         content.append(&scrolled);
@@ -115,45 +123,81 @@ impl NetworkPanel {
 
         let panel = Rc::new(Self {
             dropdown,
-            list,
+            airplane_note,
+            wired,
+            wired_empty,
+            wifi,
+            wifi_empty,
             message,
-            wifi_switch: wifi_switch.clone(),
+            wifi_switch,
             password,
-            password_label,
-            password_entry: password_entry.clone(),
-            password_target: RefCell::new(None),
+            password_entry,
+            forget,
+            form_ssid: RefCell::new(None),
+            refused: RefCell::new(HashSet::new()),
             core,
             updating: Cell::new(false),
-            model: RefCell::new(NetworkModel::default()),
+            model,
         });
 
         {
             let panel = Rc::clone(&panel);
-            password_cancel.connect_clicked(move |_| panel.cancel_password());
-        }
-        {
-            let panel = Rc::clone(&panel);
-            password_connect.connect_clicked(move |_| panel.submit_password());
-        }
-        {
-            let panel = Rc::clone(&panel);
-            password_entry.connect_activate(move |_| panel.submit_password());
-        }
-
-        {
-            let panel = Rc::clone(&panel);
-            refresh.connect_clicked(move |_| panel.scan());
-        }
-        {
-            let panel = Rc::clone(&panel);
-            wifi_switch.connect_active_notify(move |switch| {
-                if panel.updating.get() {
-                    return;
+            panel.clone().password.connect_cancel(move || {
+                // The next click tries the saved password again.
+                if let Some(ssid) = panel.close_form() {
+                    panel.refused.borrow_mut().remove(&ssid);
                 }
-                panel
-                    .core
-                    .send(NetworkCommand::WifiSetEnabled(switch.is_active()));
             });
+        }
+        {
+            let panel = Rc::clone(&panel);
+            panel
+                .clone()
+                .password
+                .connect_accept(move || panel.submit_password());
+        }
+        {
+            let panel = Rc::clone(&panel);
+            panel
+                .clone()
+                .password_entry
+                .connect_activate(move |_| panel.submit_password());
+        }
+        {
+            let panel = Rc::clone(&panel);
+            panel.clone().forget.connect_cancel(move || {
+                panel.close_form();
+            });
+        }
+        {
+            let panel = Rc::clone(&panel);
+            panel.clone().forget.connect_accept(move || {
+                if let Some(ssid) = panel.close_form() {
+                    panel.refused.borrow_mut().remove(&ssid);
+                    panel.core.send(NetworkCommand::WifiForget(ssid));
+                }
+            });
+        }
+        {
+            let panel = Rc::clone(&panel);
+            refresh.connect_clicked(move |_| {
+                panel.scan();
+            });
+        }
+        {
+            let panel = Rc::clone(&panel);
+            panel
+                .clone()
+                .wifi_switch
+                .connect_active_notify(move |switch| {
+                    if panel.updating.get() {
+                        return;
+                    }
+                    panel.show_message("");
+                    panel
+                        .core
+                        .send(NetworkCommand::WifiSetEnabled(switch.is_active()));
+                });
         }
 
         panel
@@ -169,277 +213,415 @@ impl NetworkPanel {
             return;
         }
         if !open {
-            self.cancel_password();
+            self.close_form();
             self.dropdown.set_open(false);
             self.core.send(NetworkCommand::WifiSetDetails(false));
             return;
         }
 
-        self.message.set_visible(false);
-        let model = self.model.borrow().clone();
-        if model.wifi.available && model.wifi.enabled && !model.airplane.enabled {
-            self.core.send(NetworkCommand::WifiScan);
-        } else {
+        self.show_message("");
+        if !self.scan() {
             self.core.send(NetworkCommand::WifiSetDetails(true));
         }
-        self.rebuild(&model);
         self.dropdown.set_open(true);
+        self.render();
     }
 
-    pub fn render(self: &Rc<Self>, model: &NetworkModel) {
-        *self.model.borrow_mut() = model.clone();
-
-        self.updating.set(true);
-        self.wifi_switch.set_active(model.wifi.enabled);
-        self.wifi_switch
-            .set_sensitive(model.wifi.available && !model.airplane.enabled);
-        self.updating.set(false);
+    /// Show the shared model.
+    pub fn render(self: &Rc<Self>) {
+        let model = Rc::clone(&self.model.borrow());
+        if let Some(ssid) = connected_ssid(&model) {
+            self.refused
+                .borrow_mut()
+                .retain(|refused| ssid_to_utf8(refused) != ssid);
+            // It came up after all, for example on a retry.
+            let asking = self.form_ssid.borrow().as_deref().map(ssid_to_utf8);
+            if asking.as_deref() == Some(ssid) && self.password.widget().parent().is_some() {
+                self.close_form();
+            }
+        }
+        // Wi-Fi can come back on inside airplane mode, as on a phone. On a
+        // machine whose only radio is Wi-Fi, turning it off is airplane mode.
+        self.wifi_switch.set_sensitive(model.wifi.available);
+        self.sync_switches();
 
         if !self.dropdown.is_open() {
             return;
         }
-        if self.password_target.borrow().is_some() {
-            // Keep the entry's text and focus while a scan lands. The form is
-            // removed by cancel or submit, which rebuilds the list.
-            return;
+
+        self.airplane_note.set_visible(model.airplane.enabled);
+        self.wired_empty.set_visible(model.wired.is_empty());
+        self.wired
+            .update(&model.wired, || WiredRow::new(Rc::downgrade(self)));
+
+        let wifi = &model.wifi;
+        let empty = if !wifi.available {
+            "No Wi-Fi hardware"
+        } else if !wifi.enabled {
+            "Wi-Fi is off"
+        } else if !wifi.access_points.is_empty() {
+            ""
+        } else if wifi.scanning {
+            "Scanning for networks"
+        } else {
+            "No Wi-Fi networks available"
+        };
+        set_message(&self.wifi_empty, empty);
+        let usable = wifi.available && wifi.enabled;
+        if !usable {
+            self.close_form();
         }
-        self.rebuild(model);
+        let entries: Vec<WifiEntry> = wifi
+            .access_points
+            .iter()
+            .filter(|_| usable)
+            .map(|network| WifiEntry {
+                network: network.clone(),
+                state: network.active.then_some(wifi.state),
+            })
+            .collect();
+        self.wifi
+            .update(&entries, || WifiRow::new(Rc::downgrade(self)));
+    }
+
+    /// Put every switch back to what the core last reported. A switch moves
+    /// on the click, before the command has run.
+    pub fn sync_switches(&self) {
+        let enabled = self.model.borrow().wifi.enabled;
+        self.updating.set(true);
+        self.wifi_switch.set_active(enabled);
+        self.updating.set(false);
+        self.wired.for_each(WiredRow::sync);
     }
 
     pub fn show_message(&self, text: &str) {
-        self.message.set_text(text);
-        self.message.set_visible(!text.is_empty());
+        set_message(&self.message, text);
     }
 
-    fn scan(&self) {
-        let model = self.model.borrow();
-        if model.wifi.available && model.wifi.enabled && !model.airplane.enabled {
+    /// A network did not come up. When its password was refused, ask for it
+    /// now if the page is open, or on the next click.
+    pub fn activation_failed(self: &Rc<Self>, ssid: &[u8], needs_password: bool) {
+        if !needs_password {
+            return;
+        }
+        self.refused.borrow_mut().insert(ssid.to_vec());
+        // Leave a form the user is already filling in alone.
+        if !self.dropdown.is_open() || self.form_ssid.borrow().is_some() {
+            return;
+        }
+        let model = Rc::clone(&self.model.borrow());
+        let network = model
+            .wifi
+            .access_points
+            .iter()
+            .find(|network| network.ssid_bytes == ssid && network.requires_password);
+        if let Some(network) = network {
+            self.ask_password(network);
+        }
+    }
+
+    /// Returns whether a scan makes sense now, and asks for it.
+    fn scan(&self) -> bool {
+        let usable = {
+            let model = self.model.borrow();
+            model.wifi.available && model.wifi.enabled && !model.airplane.enabled
+        };
+        if usable {
             self.core.send(NetworkCommand::WifiScan);
         }
+        usable
     }
 
-    fn rebuild(self: &Rc<Self>, model: &NetworkModel) {
-        while let Some(child) = self.list.first_child() {
-            self.list.remove(&child);
-        }
-
-        if model.airplane.enabled {
-            self.list.append(&empty_state(
-                "Airplane mode is on. Wired connections stay available.",
-            ));
-        }
-
-        section(&self.list, "Wired");
-        if model.wired.is_empty() {
-            self.list.append(&empty_state("No wired devices"));
-        } else {
-            for device in &model.wired {
-                self.list.append(&self.wired_row(device));
-            }
-        }
-
-        section(&self.list, "Wi-Fi");
-        if !model.wifi.available {
-            self.list.append(&empty_state("No Wi-Fi hardware"));
-        } else if !model.wifi.enabled {
-            self.list.append(&empty_state("Wi-Fi is off"));
-        } else if model.wifi.access_points.is_empty() {
-            self.list.append(&empty_state(if model.wifi.scanning {
-                "Scanning for networks"
-            } else {
-                "No Wi-Fi networks available"
-            }));
-        } else {
-            let target = self.password_target.borrow().clone();
-            let mut inserted = false;
-            for network in &model.wifi.access_points {
-                self.list.append(&self.wifi_row(network));
-                if !inserted {
-                    if let Some((id, _)) = &target {
-                        if network.id == *id && !network.active {
-                            self.password.set_visible(true);
-                            self.list.append(&self.password);
-                            inserted = true;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    fn wired_row(self: &Rc<Self>, device: &WiredDeviceModel) -> gtk::Widget {
-        let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        row.add_css_class("NetworkItem");
-
-        let name = gtk::Label::new(Some(device.title()));
-        name.add_css_class("NetworkName");
-        name.set_xalign(0.0);
-        name.set_hexpand(true);
-        name.set_ellipsize(gtk::pango::EllipsizeMode::End);
-
-        let status = gtk::Label::new(Some(&wired_status(device)));
-        status.add_css_class("NetworkStatus");
-        status.set_xalign(1.0);
-        status.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        if device.connected {
-            status.add_css_class("Connected");
-        }
-
-        let toggle = gtk::Switch::new();
-        toggle.add_css_class("NetworkSwitch");
-        toggle.set_active(device.enabled);
-        toggle.set_valign(gtk::Align::Center);
-        toggle.set_tooltip_text(Some(if device.enabled {
-            "Turn off this wired interface"
-        } else {
-            "Turn on this wired interface"
-        }));
-
-        {
-            let core = Rc::clone(&self.core);
-            let interface = device.interface.clone();
-            toggle.connect_active_notify(move |switch| {
-                core.send(NetworkCommand::WiredSetEnabled {
-                    interface: interface.clone(),
-                    enabled: switch.is_active(),
-                });
-            });
-        }
-
-        row.append(&name);
-        row.append(&status);
-        row.append(&toggle);
-        row.upcast()
-    }
-
-    fn wifi_row(self: &Rc<Self>, network: &AccessPointModel) -> gtk::Widget {
-        let button = gtk::Button::new();
-        button.add_css_class("NetworkItem");
-        if network.active {
-            button.add_css_class("is-active");
-        }
-
-        let content = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        let name = gtk::Label::new(Some(network.display_name()));
-        name.add_css_class("NetworkName");
-        name.set_xalign(0.0);
-        name.set_hexpand(true);
-        name.set_ellipsize(gtk::pango::EllipsizeMode::End);
-
-        let status = gtk::Label::new(Some(&wifi_status(network)));
-        status.add_css_class("NetworkStatus");
-        status.set_xalign(1.0);
-        if network.active {
-            status.add_css_class("Connected");
-        }
-
-        content.append(&name);
-        content.append(&status);
-
-        if network.active {
-            let check = gtk::Image::from_icon_name("object-select-symbolic");
-            check.add_css_class("NetworkCheck");
-            content.append(&check);
-        } else if network.requires_password {
-            let lock = gtk::Image::from_icon_name("changes-prevent-symbolic");
-            lock.add_css_class("NetworkLock");
-            lock.set_tooltip_text(Some(network.security.label()));
-            content.append(&lock);
-        }
-
-        button.set_child(Some(&content));
-
-        let panel = Rc::clone(self);
-        let network = network.clone();
-        button.connect_clicked(move |_| {
-            if network.active {
-                panel.core.send(NetworkCommand::WifiDeactivate);
-                return;
-            }
-
-            let Some(ssid) = network.ssid.clone() else {
-                panel.show_message("Hidden networks need an existing connection profile.");
-                return;
-            };
-
-            if network.has_saved_profile || !network.requires_password {
-                panel.core.send(NetworkCommand::WifiActivate {
-                    ssid,
+    fn network_clicked(&self, network: &AccessPointModel) {
+        self.show_message("");
+        let refused = self.refused.borrow().contains(&network.ssid_bytes);
+        match click_action(network, refused) {
+            ClickAction::Disconnect => self.core.send(NetworkCommand::WifiDeactivate),
+            ClickAction::Connect => {
+                self.close_form();
+                self.core.send(NetworkCommand::WifiActivate {
+                    ssid: network.ssid_bytes.clone(),
                     password: None,
                 });
-            } else if network.security.is_enterprise() {
-                panel.show_message(
-                    "Enterprise networks need an existing 802.1X profile. Create one in NetworkManager first.",
-                );
-            } else {
-                panel.prompt_password(network.id.clone(), ssid);
             }
-        });
-
-        button.upcast()
+            ClickAction::AskPassword => self.ask_password(network),
+            ClickAction::Explain(text) => self.show_message(text),
+        }
     }
 
-    fn prompt_password(self: &Rc<Self>, id: String, ssid: String) {
-        *self.password_target.borrow_mut() = Some((id, ssid.clone()));
-        self.password_label
-            .set_text(&format!("Password for {ssid}"));
-        self.password_entry.set_text("");
-        self.password.set_visible(true);
-        self.message.set_visible(false);
-        let model = self.model.borrow().clone();
-        self.rebuild(&model);
+    fn ask_password(&self, network: &AccessPointModel) {
+        self.password
+            .set_title(&format!("Password for {}", network.display_name()));
+        self.open_form(network, &self.password);
         self.password_entry.grab_focus();
     }
 
-    fn clear_password(&self) {
-        self.password_target.borrow_mut().take();
+    fn ask_forget(&self, network: &AccessPointModel) {
+        self.show_message("");
+        self.forget
+            .set_title(&format!("Forget {}?", network.display_name()));
+        self.open_form(network, &self.forget);
+        self.forget.focus_cancel();
+    }
+
+    fn open_form(&self, network: &AccessPointModel, form: &InlineForm) {
+        self.close_form();
+        *self.form_ssid.borrow_mut() = Some(network.ssid_bytes.clone());
+        self.wifi.show_form(&network.id, form.widget());
+    }
+
+    /// Returns the SSID the form was for.
+    fn close_form(&self) -> Option<Vec<u8>> {
+        let ssid = self.form_ssid.borrow_mut().take()?;
+        self.wifi.hide_form();
         self.password_entry.set_text("");
-        self.password.set_visible(false);
+        Some(ssid)
     }
 
-    fn cancel_password(self: &Rc<Self>) {
-        if self.password_target.borrow().is_none() {
-            return;
-        }
-        self.clear_password();
-        let model = self.model.borrow().clone();
-        self.rebuild(&model);
-    }
-
-    fn submit_password(self: &Rc<Self>) {
+    fn submit_password(&self) {
         let password = self.password_entry.text().to_string();
         if password.is_empty() {
             self.password_entry.grab_focus();
             return;
         }
-        let Some((_, ssid)) = self.password_target.borrow_mut().take() else {
+        let Some(ssid) = self.close_form() else {
             return;
         };
-        self.clear_password();
+        self.show_message("");
+        self.refused.borrow_mut().remove(&ssid);
         self.core.send(NetworkCommand::WifiActivate {
             ssid,
             password: Some(password),
         });
-        let model = self.model.borrow().clone();
-        self.rebuild(&model);
+    }
+}
+
+/// What a click on a Wi-Fi network does.
+#[derive(Debug, PartialEq, Eq)]
+enum ClickAction {
+    Disconnect,
+    Connect,
+    AskPassword,
+    Explain(&'static str),
+}
+
+/// `refused` says that the network refused the saved password.
+fn click_action(network: &AccessPointModel, refused: bool) -> ClickAction {
+    if network.active {
+        ClickAction::Disconnect
+    } else if network.ssid_bytes.is_empty() {
+        ClickAction::Explain("Hidden networks need an existing connection profile.")
+    } else if network.security.is_enterprise() && !network.has_saved_profile {
+        ClickAction::Explain(
+            "Enterprise networks need an existing 802.1X profile. Create one in NetworkManager first.",
+        )
+    } else if network.requires_password && (refused || !network.has_saved_profile) {
+        ClickAction::AskPassword
+    } else {
+        ClickAction::Connect
+    }
+}
+
+/// The network Wi-Fi is fully connected to. `active_ssid` alone is already set
+/// while it connects.
+pub(crate) fn connected_ssid(model: &NetworkModel) -> Option<&str> {
+    model
+        .wifi
+        .active_ssid
+        .as_deref()
+        .filter(|_| model.wifi.state.is_active())
+}
+
+struct WiredRow {
+    root: gtk::Box,
+    name: gtk::Label,
+    status: gtk::Label,
+    toggle: gtk::Switch,
+    model: Rc<RefCell<Option<WiredDeviceModel>>>,
+    updating: Rc<Cell<bool>>,
+}
+
+impl WiredRow {
+    fn new(panel: std::rc::Weak<NetworkPanel>) -> Self {
+        let root = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        root.add_css_class("NetworkItem");
+        let (name, status) = row_labels();
+        status.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        let toggle = gtk::Switch::new();
+        toggle.add_css_class("NetworkSwitch");
+        toggle.set_valign(gtk::Align::Center);
+        root.append(&name);
+        root.append(&status);
+        root.append(&toggle);
+
+        let model: Rc<RefCell<Option<WiredDeviceModel>>> = Rc::default();
+        let updating = Rc::new(Cell::new(false));
+        {
+            let model = Rc::clone(&model);
+            let updating = Rc::clone(&updating);
+            toggle.connect_active_notify(move |switch| {
+                if updating.get() {
+                    return;
+                }
+                let interface = model
+                    .borrow()
+                    .as_ref()
+                    .map(|device| device.interface.clone());
+                if let (Some(panel), Some(interface)) = (panel.upgrade(), interface) {
+                    panel.show_message("");
+                    panel.core.send(NetworkCommand::WiredSetEnabled {
+                        interface,
+                        enabled: switch.is_active(),
+                    });
+                }
+            });
+        }
+
+        Self {
+            root,
+            name,
+            status,
+            toggle,
+            model,
+            updating,
+        }
+    }
+
+    fn sync(&self) {
+        let enabled = self.model.borrow().as_ref().map(|device| device.enabled);
+        if let Some(enabled) = enabled {
+            self.updating.set(true);
+            self.toggle.set_active(enabled);
+            self.updating.set(false);
+        }
+    }
+}
+
+impl Row for WiredRow {
+    type Model = WiredDeviceModel;
+
+    fn key(device: &WiredDeviceModel) -> &str {
+        &device.interface
+    }
+
+    fn widget(&self) -> gtk::Widget {
+        self.root.clone().upcast()
+    }
+
+    fn update(&self, device: &WiredDeviceModel) {
+        if self.model.borrow().as_ref() != Some(device) {
+            *self.model.borrow_mut() = Some(device.clone());
+            self.name.set_text(device.title());
+            self.status.set_text(&wired_status(device));
+            set_class(&self.status, "Connected", device.connected);
+            self.toggle.set_tooltip_text(Some(if device.enabled {
+                "Turn off this wired interface"
+            } else {
+                "Turn on this wired interface"
+            }));
+        }
+        self.sync();
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct WifiEntry {
+    network: AccessPointModel,
+    /// The device state, for the network it is on.
+    state: Option<DeviceState>,
+}
+
+struct WifiRow {
+    root: gtk::Box,
+    row: RowButton,
+    lock: gtk::Image,
+    forget: gtk::Button,
+    entry: Rc<RefCell<Option<WifiEntry>>>,
+}
+
+impl WifiRow {
+    fn new(panel: std::rc::Weak<NetworkPanel>) -> Self {
+        let root = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+        let row = RowButton::new();
+        let lock = gtk::Image::from_icon_name("changes-prevent-symbolic");
+        lock.add_css_class("NetworkLock");
+        row.content.append(&lock);
+        let forget = icon_button("user-trash-symbolic", "Forget this network");
+        forget.set_valign(gtk::Align::Center);
+        root.append(&row.button);
+        root.append(&forget);
+
+        let entry: Rc<RefCell<Option<WifiEntry>>> = Rc::default();
+        let on_click = |action: fn(&NetworkPanel, &AccessPointModel)| {
+            let panel = panel.clone();
+            let entry = Rc::clone(&entry);
+            move |_: &gtk::Button| {
+                let network = entry.borrow().as_ref().map(|entry| entry.network.clone());
+                if let (Some(panel), Some(network)) = (panel.upgrade(), network) {
+                    action(&panel, &network);
+                }
+            }
+        };
+        row.button
+            .connect_clicked(on_click(NetworkPanel::network_clicked));
+        forget.connect_clicked(on_click(NetworkPanel::ask_forget));
+
+        Self {
+            root,
+            row,
+            lock,
+            forget,
+            entry,
+        }
+    }
+}
+
+impl Row for WifiRow {
+    type Model = WifiEntry;
+
+    fn key(entry: &WifiEntry) -> &str {
+        &entry.network.id
+    }
+
+    fn widget(&self) -> gtk::Widget {
+        self.root.clone().upcast()
+    }
+
+    fn update(&self, entry: &WifiEntry) {
+        if self.entry.borrow().as_ref() == Some(entry) {
+            return;
+        }
+        *self.entry.borrow_mut() = Some(entry.clone());
+        let network = &entry.network;
+        self.row.update(
+            network.display_name(),
+            &wifi_status(entry),
+            network.active,
+            entry.state.is_some_and(DeviceState::is_active),
+        );
+        self.lock
+            .set_visible(!network.active && network.requires_password);
+        self.lock.set_tooltip_text(Some(network.security.label()));
+        self.forget.set_visible(network.has_saved_profile);
     }
 }
 
 /// The VPN page. It has no scan and no side effects on open.
 pub struct VpnPanel {
     dropdown: Dropdown,
-    list: gtk::Box,
+    list: RowList<VpnRow>,
+    empty: gtk::Label,
     message: gtk::Label,
-    confirm: gtk::Box,
-    confirm_label: gtk::Label,
+    confirm: InlineForm,
     confirm_uuid: RefCell<Option<String>>,
     core: Rc<Core>,
-    model: RefCell<NetworkModel>,
+    model: SharedModel,
 }
 
 impl VpnPanel {
     pub fn new(
         core: Rc<Core>,
+        model: SharedModel,
         container: &gtk::Box,
         after: &impl IsA<gtk::Widget>,
         indicator: Option<&gtk::Button>,
@@ -453,51 +635,22 @@ impl VpnPanel {
         title.set_xalign(0.0);
         title.add_css_class("NetworkHeader");
 
-        let list = gtk::Box::new(gtk::Orientation::Vertical, 1);
-        list.add_css_class("NetworkList");
+        let list = RowList::new();
+        let empty = empty_state("No VPN profiles configured");
+        let column = gtk::Box::new(gtk::Orientation::Vertical, 1);
+        column.add_css_class("NetworkList");
+        column.append(&section("Connections"));
+        column.append(&empty);
+        column.append(list.widget());
 
-        let message = gtk::Label::new(None);
-        message.add_css_class("NetworkMessage");
-        message.set_xalign(0.0);
-        message.set_wrap(true);
-        message.set_visible(false);
-
-        let confirm = gtk::Box::new(gtk::Orientation::Vertical, 6);
-        confirm.add_css_class("NetworkPassword");
-        confirm.add_css_class("NetworkConfirm");
-        confirm.set_visible(false);
-
-        let confirm_label = gtk::Label::new(None);
-        confirm_label.add_css_class("NetworkName");
-        confirm_label.set_xalign(0.0);
-        confirm_label.set_wrap(true);
-        confirm_label.set_max_width_chars(34);
-
-        let confirm_detail = gtk::Label::new(Some(
+        let message = message_label();
+        let confirm = InlineForm::confirm(
             "NetworkManager did not start this tunnel, so it cannot start it again. You may need to start it from its own system service.",
-        ));
-        confirm_detail.add_css_class("NetworkConfirmDetail");
-        confirm_detail.set_xalign(0.0);
-        confirm_detail.set_wrap(true);
-        confirm_detail.set_wrap_mode(gtk::pango::WrapMode::WordChar);
-        confirm_detail.set_max_width_chars(34);
-
-        let confirm_actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        confirm_actions.set_halign(gtk::Align::End);
-        let confirm_cancel = gtk::Button::with_label("Cancel");
-        confirm_cancel.add_css_class("NetworkPasswordButton");
-        let confirm_stop = gtk::Button::with_label("Stop Anyway");
-        confirm_stop.add_css_class("NetworkPasswordButton");
-        confirm_stop.add_css_class("destructive-action");
-        confirm_actions.append(&confirm_cancel);
-        confirm_actions.append(&confirm_stop);
-
-        confirm.append(&confirm_label);
-        confirm.append(&confirm_detail);
-        confirm.append(&confirm_actions);
+            "Stop Anyway",
+        );
 
         content.append(&title);
-        content.append(&list);
+        content.append(&column);
         content.append(&message);
 
         let dropdown = Dropdown::new(container, after, indicator);
@@ -506,21 +659,27 @@ impl VpnPanel {
         let panel = Rc::new(Self {
             dropdown,
             list,
+            empty,
             message,
             confirm,
-            confirm_label,
             confirm_uuid: RefCell::new(None),
             core,
-            model: RefCell::new(NetworkModel::default()),
+            model,
         });
 
         {
             let panel = Rc::clone(&panel);
-            confirm_cancel.connect_clicked(move |_| panel.cancel_confirm());
+            panel.clone().confirm.connect_cancel(move || {
+                panel.close_confirm();
+            });
         }
         {
             let panel = Rc::clone(&panel);
-            confirm_stop.connect_clicked(move |_| panel.submit_confirm());
+            panel.clone().confirm.connect_accept(move || {
+                if let Some(uuid) = panel.close_confirm() {
+                    panel.core.send(NetworkCommand::VpnDeactivate(uuid));
+                }
+            });
         }
 
         panel
@@ -535,174 +694,122 @@ impl VpnPanel {
             return;
         }
         if !open {
-            self.clear_confirm();
+            self.close_confirm();
             self.dropdown.set_open(false);
             return;
         }
-        self.message.set_visible(false);
-        let model = self.model.borrow().clone();
-        self.rebuild(&model);
+        self.show_message("");
         self.dropdown.set_open(true);
+        self.render();
     }
 
-    pub fn render(self: &Rc<Self>, model: &NetworkModel) {
-        *self.model.borrow_mut() = model.clone();
+    /// Show the shared model.
+    pub fn render(self: &Rc<Self>) {
         if !self.dropdown.is_open() {
             return;
         }
-        if self.confirm_uuid.borrow().is_some() {
-            // Keep the confirmation open while state changes arrive.
-            return;
+        let model = Rc::clone(&self.model.borrow());
+        let profiles = &model.vpn.profiles;
+        let confirm = self.confirm_uuid.borrow().clone();
+        if let Some(uuid) = confirm {
+            // The tunnel went down by itself: nothing left to confirm.
+            if !profiles
+                .iter()
+                .any(|profile| profile.uuid == uuid && profile.active && profile.external)
+            {
+                self.close_confirm();
+            }
         }
-        self.rebuild(model);
+        self.empty.set_visible(profiles.is_empty());
+        self.list
+            .update(profiles, || VpnRow::new(Rc::downgrade(self)));
     }
 
     pub fn show_message(&self, text: &str) {
-        self.message.set_text(text);
-        self.message.set_visible(!text.is_empty());
+        set_message(&self.message, text);
     }
 
-    fn rebuild(self: &Rc<Self>, model: &NetworkModel) {
-        while let Some(child) = self.list.first_child() {
-            self.list.remove(&child);
-        }
-
-        section(&self.list, "Connections");
-        if model.vpn.profiles.is_empty() {
-            self.list.append(&empty_state("No VPN profiles configured"));
-        } else {
-            let confirm_uuid = self.confirm_uuid.borrow().clone();
-            for profile in &model.vpn.profiles {
-                self.list.append(&self.vpn_row(profile));
-                if confirm_uuid.as_deref() == Some(profile.uuid.as_str())
-                    && profile.active
-                    && profile.external
-                {
-                    self.confirm.set_visible(true);
-                    self.list.append(&self.confirm);
-                }
-            }
-        }
-    }
-
-    fn vpn_row(self: &Rc<Self>, profile: &VpnProfileModel) -> gtk::Widget {
-        let button = gtk::Button::new();
-        button.add_css_class("NetworkItem");
-        if profile.active {
-            button.add_css_class("is-active");
-        }
-
-        let content = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        let name = gtk::Label::new(Some(&profile.name));
-        name.add_css_class("NetworkName");
-        name.set_xalign(0.0);
-        name.set_hexpand(true);
-        name.set_ellipsize(gtk::pango::EllipsizeMode::End);
-
-        let status = gtk::Label::new(Some(profile.status()));
-        status.add_css_class("NetworkStatus");
-        status.set_xalign(1.0);
-        if profile.active {
-            status.add_css_class("Connected");
-        } else if profile.activation_failed.is_some() {
-            status.add_css_class("Failed");
-        }
-
-        content.append(&name);
-        content.append(&status);
-        if profile.active {
-            let check = gtk::Image::from_icon_name("object-select-symbolic");
-            check.add_css_class("NetworkCheck");
-            content.append(&check);
-        }
-        button.set_child(Some(&content));
-
-        let core = Rc::clone(&self.core);
-        let panel = Rc::clone(self);
-        let dialog_name = profile.name.clone();
+    fn profile_clicked(&self, profile: &VpnProfileModel) {
+        self.show_message("");
+        self.close_confirm();
         let uuid = profile.uuid.clone();
-        let active = profile.active;
-        let external = profile.external;
-        if external && active {
-            button.set_tooltip_text(Some(
-                "This tunnel was started outside NetworkManager. Stopping it may require its system service.",
-            ));
+        if profile.active && profile.external {
+            self.confirm.set_title(&format!("Stop {}?", profile.name));
+            self.list.show_form(&uuid, self.confirm.widget());
+            *self.confirm_uuid.borrow_mut() = Some(uuid);
+            self.confirm.focus_cancel();
+        } else if profile.active {
+            self.core.send(NetworkCommand::VpnDeactivate(uuid));
+        } else {
+            self.core.send(NetworkCommand::VpnActivate(uuid));
         }
-        button.connect_clicked(move |_| {
-            if active && external {
-                panel.prompt_confirm(uuid.clone(), &dialog_name);
-                return;
-            }
-            core.send(if active {
-                NetworkCommand::VpnDeactivate(uuid.clone())
-            } else {
-                NetworkCommand::VpnActivate(uuid.clone())
+    }
+
+    fn close_confirm(&self) -> Option<String> {
+        let uuid = self.confirm_uuid.borrow_mut().take()?;
+        self.list.hide_form();
+        Some(uuid)
+    }
+}
+
+struct VpnRow {
+    row: RowButton,
+    profile: Rc<RefCell<Option<VpnProfileModel>>>,
+}
+
+impl VpnRow {
+    fn new(panel: std::rc::Weak<VpnPanel>) -> Self {
+        let row = RowButton::new();
+        let profile: Rc<RefCell<Option<VpnProfileModel>>> = Rc::default();
+        {
+            let profile = Rc::clone(&profile);
+            row.button.connect_clicked(move |_| {
+                let profile = profile.borrow().clone();
+                if let (Some(panel), Some(profile)) = (panel.upgrade(), profile) {
+                    panel.profile_clicked(&profile);
+                }
             });
-        });
+        }
+        Self { row, profile }
+    }
+}
 
-        button.upcast()
+impl Row for VpnRow {
+    type Model = VpnProfileModel;
+
+    fn key(profile: &VpnProfileModel) -> &str {
+        &profile.uuid
     }
 
-    fn prompt_confirm(self: &Rc<Self>, uuid: String, name: &str) {
-        *self.confirm_uuid.borrow_mut() = Some(uuid);
-        self.confirm_label.set_text(&format!("Stop {name}?"));
-        self.confirm.set_visible(true);
-        self.message.set_visible(false);
-        let model = self.model.borrow().clone();
-        self.rebuild(&model);
+    fn widget(&self) -> gtk::Widget {
+        self.row.button.clone().upcast()
     }
 
-    fn clear_confirm(&self) {
-        self.confirm_uuid.borrow_mut().take();
-        self.confirm.set_visible(false);
-    }
-
-    fn cancel_confirm(self: &Rc<Self>) {
-        if self.confirm_uuid.borrow().is_none() {
+    fn update(&self, profile: &VpnProfileModel) {
+        if self.profile.borrow().as_ref() == Some(profile) {
             return;
         }
-        self.clear_confirm();
-        let model = self.model.borrow().clone();
-        self.rebuild(&model);
+        *self.profile.borrow_mut() = Some(profile.clone());
+        self.row.update(
+            &profile.name,
+            profile.status(),
+            profile.active,
+            profile.active,
+        );
+        self.row
+            .set_failed(!profile.active && profile.activation_failed.is_some());
+        self.row.button.set_tooltip_text(
+            (profile.active && profile.external).then_some(
+                "This tunnel was started outside NetworkManager. Stopping it may require its system service.",
+            ),
+        );
     }
-
-    fn submit_confirm(self: &Rc<Self>) {
-        let Some(uuid) = self.confirm_uuid.borrow_mut().take() else {
-            return;
-        };
-        self.clear_confirm();
-        self.core.send(NetworkCommand::VpnDeactivate(uuid));
-        let model = self.model.borrow().clone();
-        self.rebuild(&model);
-    }
 }
 
-fn icon_button(icon: &str, tooltip: &str) -> gtk::Button {
-    let button = gtk::Button::new();
-    button.add_css_class("NetworkIconButton");
-    button.set_child(Some(&gtk::Image::from_icon_name(icon)));
-    button.set_tooltip_text(Some(tooltip));
-    button
-}
-
-fn section(list: &gtk::Box, title: &str) {
-    let label = gtk::Label::new(Some(title));
-    label.add_css_class("NetworkSection");
-    label.set_xalign(0.0);
-    list.append(&label);
-}
-
-fn empty_state(text: &str) -> gtk::Label {
-    let label = gtk::Label::new(Some(text));
-    label.add_css_class("NetworkEmpty");
-    label.set_xalign(0.0);
-    label.set_wrap(true);
-    label
-}
-
-fn wifi_status(network: &AccessPointModel) -> String {
-    if network.active {
-        "Connected".to_string()
+fn wifi_status(entry: &WifiEntry) -> String {
+    let network = &entry.network;
+    if let Some(state) = entry.state {
+        state.label().to_string()
     } else if network.access_point_count > 1 {
         format!("{}% · {} APs", network.strength, network.access_point_count)
     } else {
@@ -724,4 +831,49 @@ fn wired_status(device: &WiredDeviceModel) -> String {
         status = "No cable".to_string();
     }
     status
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nosh_core::{SecurityType, WifiMode};
+
+    fn network(security: SecurityType, saved: bool) -> AccessPointModel {
+        AccessPointModel {
+            has_saved_profile: saved,
+            ..AccessPointModel::new(b"home", WifiMode::Infrastructure, security)
+        }
+    }
+
+    #[test]
+    fn a_refused_password_is_asked_for_again() {
+        let saved = network(SecurityType::Wpa2Psk, true);
+        assert_eq!(click_action(&saved, false), ClickAction::Connect);
+        assert_eq!(click_action(&saved, true), ClickAction::AskPassword);
+
+        let new = network(SecurityType::Wpa2Psk, false);
+        assert_eq!(click_action(&new, false), ClickAction::AskPassword);
+        let open = network(SecurityType::None, false);
+        assert_eq!(click_action(&open, false), ClickAction::Connect);
+    }
+
+    #[test]
+    fn an_enterprise_network_needs_a_profile() {
+        let new = network(SecurityType::Wpa2Enterprise, false);
+        assert!(matches!(click_action(&new, false), ClickAction::Explain(_)));
+        // A password alone cannot repair its profile.
+        let saved = network(SecurityType::Wpa2Enterprise, true);
+        assert_eq!(click_action(&saved, true), ClickAction::Connect);
+    }
+
+    #[test]
+    fn a_network_that_is_still_connecting_does_not_read_as_connected() {
+        let mut entry = WifiEntry {
+            network: network(SecurityType::Wpa2Psk, true),
+            state: Some(DeviceState::NeedAuth),
+        };
+        assert_eq!(wifi_status(&entry), "Authenticating");
+        entry.state = Some(DeviceState::Activated);
+        assert_eq!(wifi_status(&entry), "Connected");
+    }
 }

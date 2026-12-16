@@ -1,4 +1,5 @@
 mod battery;
+mod bluetooth;
 mod idle_inhibitor;
 mod media;
 mod network;
@@ -9,6 +10,7 @@ mod volume;
 mod workspaces;
 
 pub use battery::Battery;
+pub use bluetooth::Bluetooth;
 pub use idle_inhibitor::IdleInhibitor;
 pub use network::Network;
 pub use stats::SystemStats;
@@ -25,7 +27,7 @@ use gtk::prelude::*;
 use gtk4 as gtk;
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use nosh_core::{
-    AudioModel, BatteryModel, Core, IdleInhibitState, MediaModel, NetworkModel,
+    AudioModel, BatteryModel, BluetoothModel, Core, IdleInhibitState, MediaModel, NetworkModel,
     SystemStats as StatsSnapshot, TrayItemModel, TrayMenu, WorkspaceSnapshot,
 };
 
@@ -40,6 +42,7 @@ pub struct BarWindow {
     stats: SystemStats,
     tray: Tray,
     network: Network,
+    bluetooth: Bluetooth,
     idle_inhibitor: IdleInhibitor,
     battery: Battery,
     volume: Volume,
@@ -91,6 +94,7 @@ impl BarWindow {
         let stats = SystemStats::new();
         let tray = Tray::new(Rc::clone(&core));
         let network = Network::new();
+        let bluetooth = Bluetooth::new();
         let idle_inhibitor = IdleInhibitor::new(Rc::clone(&core));
         let battery = Battery::new();
         let volume = Volume::new(core);
@@ -98,9 +102,14 @@ impl BarWindow {
         let (quick_settings_button, quick_settings_icon) = icon_button();
         quick_settings_icon.set_icon_name(Some("preferences-other-symbolic"));
         quick_settings_button.set_tooltip_text(Some("Quick settings"));
-        // The network and battery icons have no menu of their own. Quick
-        // settings shows both, so they open it too.
-        for button in [&quick_settings_button, network.widget(), battery.widget()] {
+        // These icons have no menu of their own. Quick settings shows the same
+        // state, so they open it too.
+        for button in [
+            &quick_settings_button,
+            network.widget(),
+            bluetooth.widget(),
+            battery.widget(),
+        ] {
             let quick_settings = Rc::clone(&quick_settings);
             let monitor = monitor.clone();
             button.connect_clicked(move |_| {
@@ -208,6 +217,7 @@ impl BarWindow {
         right_island.append(stats.widget());
         right_island.append(tray.widget());
         right_island.append(network.widget());
+        right_island.append(bluetooth.widget());
         right_island.append(idle_inhibitor.widget());
         right_island.append(battery.widget());
         right_island.append(volume.widget());
@@ -225,6 +235,7 @@ impl BarWindow {
             stats,
             tray,
             network,
+            bluetooth,
             idle_inhibitor,
             battery,
             volume,
@@ -281,6 +292,10 @@ impl BarWindow {
 
     pub fn set_network(&self, model: &NetworkModel) {
         self.network.render(model);
+    }
+
+    pub fn set_bluetooth(&self, model: &BluetoothModel) {
+        self.bluetooth.render(model);
     }
 }
 

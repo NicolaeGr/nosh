@@ -176,7 +176,7 @@ pub fn has_kind(root: &Path, kind: RfkillKind) -> bool {
 /// Soft-block or unblock every wireless radio through sysfs. Returns the
 /// devices that could not be written, so the caller can log them once.
 pub fn set_wireless_soft_blocked(root: &Path, blocked: bool) -> Vec<(String, io::Error)> {
-    set_wireless_soft_blocked_with(root, blocked, None)
+    set_soft_blocked(root, blocked, None, RfkillKind::is_wireless)
 }
 
 /// Like [`set_wireless_soft_blocked`], but prefers the `/dev/rfkill` character
@@ -187,13 +187,24 @@ pub fn set_wireless_soft_blocked_via(
     blocked: bool,
     device_path: &Path,
 ) -> Vec<(String, io::Error)> {
-    set_wireless_soft_blocked_with(root, blocked, Some(device_path))
+    set_soft_blocked(root, blocked, Some(device_path), RfkillKind::is_wireless)
 }
 
-fn set_wireless_soft_blocked_with(
+/// Like [`set_wireless_soft_blocked_via`], but lifts the block of one kind of
+/// radio only.
+pub fn unblock_kind_via(
+    root: &Path,
+    kind: RfkillKind,
+    device_path: &Path,
+) -> Vec<(String, io::Error)> {
+    set_soft_blocked(root, false, Some(device_path), |other| other == kind)
+}
+
+fn set_soft_blocked(
     root: &Path,
     blocked: bool,
     device_path: Option<&Path>,
+    matches: impl Fn(RfkillKind) -> bool,
 ) -> Vec<(String, io::Error)> {
     let Ok(devices) = read_devices(root) else {
         return Vec::new();
@@ -202,7 +213,7 @@ fn set_wireless_soft_blocked_with(
     let mut failures = Vec::new();
     for device in devices
         .iter()
-        .filter(|device| device.kind.is_wireless() && !device.hard_blocked)
+        .filter(|device| matches(device.kind) && !device.hard_blocked)
     {
         if device.soft_blocked == blocked {
             continue;
@@ -363,6 +374,20 @@ mod tests {
             fs::read_to_string(directory.path().join("rfkill2/soft")).unwrap(),
             "0"
         );
+    }
+
+    #[test]
+    fn one_kind_is_unblocked_alone() {
+        let directory = tempfile::tempdir().unwrap();
+        device(directory.path(), 0, 1, 1, 0, "phy0");
+        device(directory.path(), 1, 2, 1, 0, "hci0");
+
+        let no_device = directory.path().join("missing");
+        assert!(unblock_kind_via(directory.path(), RfkillKind::Bluetooth, &no_device).is_empty());
+
+        let devices = read_devices(directory.path()).unwrap();
+        assert!(devices[0].soft_blocked);
+        assert!(!devices[1].soft_blocked);
     }
 
     #[test]

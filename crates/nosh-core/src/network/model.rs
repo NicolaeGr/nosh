@@ -799,6 +799,9 @@ pub enum NetworkCommand {
     VpnActivate(String),
     VpnDeactivate(String),
     AirplaneModeSet(bool),
+    /// Read the state again. A radio that another service switched sends
+    /// NetworkManager no signal, but it decides about airplane mode.
+    Refresh,
 }
 
 /// The network state.

@@ -1,6 +1,6 @@
 # Maintainer: NicolaeGr
 pkgname=nosh-git
-pkgver=0.2.21
+pkgver=0.2.22
 pkgrel=1
 pkgdesc="A Wayland desktop shell written in Rust"
 arch=('x86_64' 'aarch64')
@@ -19,6 +19,7 @@ optdepends=(
   'ddcutil: brightness on external monitors over DDC/CI'
   'upower: battery meter'
   'networkmanager: network widget, Wi-Fi, and VPN'
+  'bluez: Bluetooth devices and pairing'
   'power-profiles-daemon: power profile control'
   'polkit: privileged prompts'
   'pipewire-pulse: PulseAudio server'
@@ -37,7 +38,7 @@ pkgver() {
     git describe --long --tags --abbrev=7 |
       sed 's/^v//;s/\([^-]*-g\)/r\1/;s/-/./g'
   else
-    printf '0.2.21.r%s.%s' "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
+    printf '0.2.22.r%s.%s' "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
   fi
 }
 

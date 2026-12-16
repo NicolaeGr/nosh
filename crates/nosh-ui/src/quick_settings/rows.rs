@@ -1,4 +1,4 @@
-//! The pieces the network and VPN pages share: a list that keeps its row
+//! The pieces the network, VPN and Bluetooth pages share: a list that keeps its row
 //! widgets between updates, and an inline form below a row.
 
 use std::cell::RefCell;
@@ -167,6 +167,10 @@ impl InlineForm {
 
     pub fn set_title(&self, title: &str) {
         self.title.set_text(title);
+    }
+
+    pub fn set_accept_visible(&self, visible: bool) {
+        self.accept.set_visible(visible);
     }
 
     pub fn focus_cancel(&self) {

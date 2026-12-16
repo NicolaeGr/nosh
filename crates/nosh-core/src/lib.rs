@@ -8,6 +8,7 @@ pub mod audio;
 pub mod auth;
 pub mod backoff;
 pub mod battery;
+pub mod bluetooth;
 pub mod bridge;
 pub mod brightness;
 pub mod command;
@@ -47,6 +48,12 @@ pub use battery::{
     icon_name, normalize_percentage, tooltip, BatteryBackend, BatteryBackendEvent,
     BatteryBackendRef, BatteryCandidate, BatteryModel, BatteryProperties, BatteryService,
     BatteryServiceConfig, BatteryState, ResolvedBattery, UpowerBackend,
+};
+pub use bluetooth::{
+    AgentRequest as PairingAgentRequest, BluetoothBackend, BluetoothBackendEvent,
+    BluetoothBackendRef, BluetoothCommand, BluetoothDevice, BluetoothEvent, BluetoothModel,
+    BluetoothService, BluetoothServiceConfig, BluezBackend, DeviceActivity, PairingPrompt,
+    PairingRequest,
 };
 pub use bridge::{Core, CoreSettings};
 pub use brightness::{

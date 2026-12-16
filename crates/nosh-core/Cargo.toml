@@ -1,6 +1,6 @@
 [package]
 name = "nosh-core"
-version = "0.2.21"
+version = "0.2.22"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -32,3 +32,4 @@ audio-pulse = ["dep:libpulse-binding"]
 
 [dev-dependencies]
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

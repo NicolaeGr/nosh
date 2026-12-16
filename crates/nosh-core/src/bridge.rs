@@ -13,6 +13,8 @@ use crate::audio::AudioCommand;
 use crate::auth::service::{AuthService, AuthServiceConfig};
 use crate::auth::AuthCommand;
 use crate::battery::service::{BatteryService, BatteryServiceConfig};
+use crate::bluetooth::service::{BluetoothService, BluetoothServiceConfig};
+use crate::bluetooth::BluetoothCommand;
 use crate::brightness::service::{BrightnessService, BrightnessServiceConfig};
 use crate::brightness::BrightnessCommand;
 use crate::command::Command;
@@ -60,6 +62,7 @@ pub struct CoreSettings {
     pub idle_inhibit: IdleInhibitServiceConfig,
     pub power_profiles: PowerProfilesServiceConfig,
     pub network: NetworkServiceConfig,
+    pub bluetooth: BluetoothServiceConfig,
     pub tray: TrayServiceConfig,
     pub media: MediaServiceConfig,
     pub menu: MenuServiceConfig,
@@ -138,6 +141,7 @@ impl Core {
         let (idle_inhibit_commands, idle_inhibit_receiver) = queue();
         let (power_profiles_commands, power_profiles_receiver) = queue();
         let (network_commands, network_receiver) = queue();
+        let (bluetooth_commands, bluetooth_receiver) = queue();
         let (tray_commands, tray_receiver) = queue();
         let (media_commands, media_receiver) = queue();
         let (menu_commands, menu_receiver) = queue();
@@ -155,6 +159,7 @@ impl Core {
             idle_inhibit: idle_inhibit_commands,
             power_profiles: power_profiles_commands,
             network: network_commands,
+            bluetooth: bluetooth_commands,
             tray: tray_commands,
             media: media_commands,
             menu: menu_commands,
@@ -230,6 +235,11 @@ impl Core {
                             "network",
                             NetworkService::from_env_with(settings.network)
                                 .run(network_receiver, events.clone()),
+                        ),
+                        spawn_service(
+                            "bluetooth",
+                            BluetoothService::from_env_with(settings.bluetooth)
+                                .run(bluetooth_receiver, events.clone()),
                         ),
                         spawn_service(
                             "tray",
@@ -371,6 +381,7 @@ struct ServiceSenders {
     idle_inhibit: Sender<IdleInhibitCommand>,
     power_profiles: Sender<PowerProfileCommand>,
     network: Sender<NetworkCommand>,
+    bluetooth: Sender<BluetoothCommand>,
     tray: Sender<TrayCommand>,
     media: Sender<MediaCommand>,
     menu: Sender<MenuCommand>,
@@ -414,6 +425,7 @@ impl ServiceSenders {
                 enqueue(&self.power_profiles, "power_profiles", command)
             }
             Command::Network(command) => enqueue(&self.network, "network", command),
+            Command::Bluetooth(command) => enqueue(&self.bluetooth, "bluetooth", command),
             Command::Tray(command) => enqueue(&self.tray, "tray", command),
             Command::Media(command) => enqueue(&self.media, "media", command),
             Command::Menu(command) => enqueue(&self.menu, "menu", command),
@@ -437,6 +449,7 @@ impl ServiceSenders {
         self.idle_inhibit.close();
         self.power_profiles.close();
         self.network.close();
+        self.bluetooth.close();
         self.tray.close();
         self.media.close();
         self.menu.close();
@@ -485,6 +498,7 @@ mod tests {
             idle_inhibit: channel!(),
             power_profiles: channel!(),
             network: channel!(),
+            bluetooth: channel!(),
             tray: channel!(),
             media: channel!(),
             menu: channel!(),

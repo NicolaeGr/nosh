@@ -391,7 +391,7 @@ window.QuickSettings {
     border-bottom-color: alpha(@accent_bg_color, 0.72);
 }
 
-/* Network and VPN dropdowns share the .SliderDropdown surface. */
+/* Network, VPN and Bluetooth dropdowns share the .SliderDropdown surface. */
 
 .NetworkHeader {
     padding: 0.375em 0.5em 0.5em 0.5em;
@@ -597,4 +597,20 @@ window.QuickSettings {
 
 .NetworkPassword .NetworkPasswordButton.destructive-action:hover {
     background-color: alpha(@error_color, 0.36);
+}
+
+.BluetoothIcon {
+    -gtk-icon-size: 1em;
+    color: @bar_muted;
+}
+
+.NetworkItem.is-active .BluetoothIcon {
+    color: @bar_accent;
+}
+
+.BluetoothCode {
+    padding: 0.25em 0;
+    color: @bar_ink;
+    font-size: 1.5em;
+    letter-spacing: 0.16em;
 }

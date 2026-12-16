@@ -12,6 +12,7 @@ use async_channel::Sender;
 use crate::audio::AudioEvent;
 use crate::auth::AuthEvent;
 use crate::battery::BatteryEvent;
+use crate::bluetooth::BluetoothEvent;
 use crate::brightness::BrightnessEvent;
 use crate::idle_inhibit::IdleInhibitEvent;
 use crate::media::MediaEvent;
@@ -42,6 +43,7 @@ pub enum Event {
     IdleInhibit(IdleInhibitEvent),
     PowerProfiles(PowerProfilesEvent),
     Network(NetworkEvent),
+    Bluetooth(BluetoothEvent),
     Tray(TrayEvent),
     Media(MediaEvent),
     Notifications(NotificationEvent),
@@ -75,6 +77,7 @@ from_service_event!(
     IdleInhibit(IdleInhibitEvent),
     PowerProfiles(PowerProfilesEvent),
     Network(NetworkEvent),
+    Bluetooth(BluetoothEvent),
     Tray(TrayEvent),
     Media(MediaEvent),
     Notifications(NotificationEvent),

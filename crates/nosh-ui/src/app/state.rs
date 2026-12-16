@@ -7,10 +7,10 @@
 use std::collections::HashMap;
 
 use nosh_core::{
-    volume_icon, AudioEndpoint, AudioEvent, AudioModel, BatteryEvent, BatteryModel,
-    BrightnessDevice, BrightnessDeviceId, BrightnessEvent, ChangeOrigin, EndpointKind,
-    IdleInhibitEvent, IdleInhibitState, MediaEvent, MediaModel, NetworkEvent, NetworkModel,
-    PowerProfilesEvent, PowerProfilesModel, SystemStats, SystemStatsEvent, TrayEvent,
+    volume_icon, AudioEndpoint, AudioEvent, AudioModel, BatteryEvent, BatteryModel, BluetoothEvent,
+    BluetoothModel, BrightnessDevice, BrightnessDeviceId, BrightnessEvent, ChangeOrigin,
+    EndpointKind, IdleInhibitEvent, IdleInhibitState, MediaEvent, MediaModel, NetworkEvent,
+    NetworkModel, PowerProfilesEvent, PowerProfilesModel, SystemStats, SystemStatsEvent, TrayEvent,
     TrayItemModel, TrayMenu, WorkspaceEvent, WorkspaceSnapshot,
 };
 
@@ -26,6 +26,7 @@ pub(super) struct ShellState {
     pub(super) idle_inhibit: IdleInhibitState,
     pub(super) power_profiles: Option<PowerProfilesModel>,
     pub(super) network: NetworkModel,
+    pub(super) bluetooth: BluetoothModel,
     pub(super) brightness: Vec<BrightnessDevice>,
     pub(super) tray: Vec<TrayItemModel>,
     pub(super) tray_menus: HashMap<String, TrayMenu>,
@@ -42,6 +43,7 @@ pub(super) enum Domain {
     IdleInhibit,
     PowerProfiles,
     Network,
+    Bluetooth,
     Brightness,
     Tray,
     Media,
@@ -280,6 +282,20 @@ impl ShellState {
             | NetworkEvent::ScanFinished => return Update::none(),
         }
         Update::redraw(Domain::Network)
+    }
+
+    /// Prompts and failures go to the quick settings, not to the model.
+    pub(super) fn apply_bluetooth(&mut self, event: BluetoothEvent) -> Update {
+        match event {
+            BluetoothEvent::Snapshot(model) | BluetoothEvent::Changed(model) => {
+                self.bluetooth = model;
+            }
+            BluetoothEvent::Unavailable => self.bluetooth = BluetoothModel::default(),
+            BluetoothEvent::PairingRequested(_) | BluetoothEvent::OperationFailed(_) => {
+                return Update::none();
+            }
+        }
+        Update::redraw(Domain::Bluetooth)
     }
 
     pub(super) fn apply_tray(&mut self, event: TrayEvent) -> Update {

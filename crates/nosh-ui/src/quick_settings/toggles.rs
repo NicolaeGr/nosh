@@ -10,14 +10,17 @@ use std::rc::Rc;
 use gtk::prelude::*;
 use gtk4 as gtk;
 use nosh_core::{
-    ssid_to_utf8, ActivationFailure, ActivationTarget, Core, IdleInhibitState, NetworkModel,
-    PowerProfile, PowerProfilesModel,
+    ssid_to_utf8, ActivationFailure, ActivationTarget, BluetoothModel, Core, IdleInhibitState,
+    NetworkModel, PairingPrompt, PowerProfile, PowerProfilesModel,
 };
 
+use super::bluetooth::BluetoothPanel;
 use super::dropdown::Dropdown;
 use super::network::{connected_ssid, NetworkPanel, SharedModel, VpnPanel};
 use super::rows::{message_label, set_message};
 use nosh_core::{IdleInhibitCommand, NetworkCommand, NotificationCommand, PowerProfileCommand};
+
+const BLUETOOTH_UNAVAILABLE: &str = "No Bluetooth adapter, or BlueZ is not running";
 
 pub struct Toggles {
     root: gtk::Box,
@@ -25,12 +28,14 @@ pub struct Toggles {
     airplane: Toggle,
     wifi: Toggle,
     vpn: Toggle,
+    bluetooth: Toggle,
+    bluetooth_page: Rc<BluetoothPanel>,
     network: Rc<NetworkPanel>,
     vpn_page: Rc<VpnPanel>,
     network_model: SharedModel,
     /// Whether a network model was shown yet.
     network_rendered: Cell<bool>,
-    /// The last network error, while neither network page is open.
+    /// The last network or Bluetooth error, while its page is closed.
     network_message: gtk::Label,
     /// The connection the last network error was about.
     network_failure: RefCell<Option<ActivationTarget>>,
@@ -77,7 +82,7 @@ impl Toggles {
 
         wifi.set_available(false, "No Wi-Fi hardware");
         vpn.set_available(false, "No VPN profiles configured");
-        bluetooth.set_available(false, "Bluetooth support is not available yet");
+        bluetooth.set_available(false, BLUETOOTH_UNAVAILABLE);
         kde.set_available(false, "KDE Connect support is not available yet");
         dnd.set_available(false, "Notifications are not available yet");
         airplane.set_available(false, "Airplane mode is not available");
@@ -116,6 +121,8 @@ impl Toggles {
             &row1,
             vpn.disclosure(),
         );
+        let bluetooth_page =
+            BluetoothPanel::new(Rc::clone(&core), &root, &row0, bluetooth.disclosure());
 
         {
             let core = Rc::clone(&core);
@@ -131,12 +138,14 @@ impl Toggles {
         let open_network: Rc<dyn Fn()> = {
             let network = Rc::clone(&network);
             let vpn_page = Rc::clone(&vpn_page);
+            let bluetooth = Rc::clone(&bluetooth_page);
             let power = power_dropdown.clone();
             let message = network_message.clone();
             Rc::new(move || {
                 set_message(&message, "");
                 let open = !network.is_open();
                 vpn_page.set_open(false);
+                bluetooth.set_open(false);
                 power.set_open(false);
                 network.set_open(open);
             })
@@ -153,12 +162,14 @@ impl Toggles {
         let open_vpn: Rc<dyn Fn()> = {
             let network = Rc::clone(&network);
             let vpn_page = Rc::clone(&vpn_page);
+            let bluetooth = Rc::clone(&bluetooth_page);
             let power = power_dropdown.clone();
             let message = network_message.clone();
             Rc::new(move || {
                 set_message(&message, "");
                 let open = !vpn_page.is_open();
                 network.set_open(false);
+                bluetooth.set_open(false);
                 power.set_open(false);
                 vpn_page.set_open(open);
             })
@@ -169,6 +180,30 @@ impl Toggles {
         }
         if let Some(disclosure) = vpn.disclosure() {
             let open = Rc::clone(&open_vpn);
+            disclosure.connect_clicked(move |_| open());
+        }
+
+        let open_bluetooth: Rc<dyn Fn()> = {
+            let network = Rc::clone(&network);
+            let vpn_page = Rc::clone(&vpn_page);
+            let bluetooth = Rc::clone(&bluetooth_page);
+            let power = power_dropdown.clone();
+            let message = network_message.clone();
+            Rc::new(move || {
+                set_message(&message, "");
+                let open = !bluetooth.is_open();
+                network.set_open(false);
+                vpn_page.set_open(false);
+                power.set_open(false);
+                bluetooth.set_open(open);
+            })
+        };
+        {
+            let open = Rc::clone(&open_bluetooth);
+            bluetooth.button().connect_clicked(move |_| open());
+        }
+        if let Some(disclosure) = bluetooth.disclosure() {
+            let open = Rc::clone(&open_bluetooth);
             disclosure.connect_clicked(move |_| open());
         }
 
@@ -197,11 +232,13 @@ impl Toggles {
         if let Some(disclosure) = power.disclosure() {
             let network = Rc::clone(&network);
             let vpn_page = Rc::clone(&vpn_page);
+            let bluetooth = Rc::clone(&bluetooth_page);
             let dropdown = power_dropdown.clone();
             disclosure.connect_clicked(move |_| {
                 let open = !dropdown.is_open();
                 network.set_open(false);
                 vpn_page.set_open(false);
+                bluetooth.set_open(false);
                 dropdown.set_open(open);
             });
         }
@@ -212,6 +249,8 @@ impl Toggles {
             airplane,
             wifi,
             vpn,
+            bluetooth,
+            bluetooth_page,
             network,
             vpn_page,
             network_model,
@@ -430,6 +469,33 @@ impl Toggles {
         self.vpn_page.render();
     }
 
+    pub fn render_bluetooth(&self, model: &BluetoothModel) {
+        self.bluetooth
+            .set_available(model.available, BLUETOOTH_UNAVAILABLE);
+        self.bluetooth.set_icon(model.icon_name());
+        self.bluetooth.set_on(model.powered);
+        self.bluetooth.set_status(&model.summary());
+        if !model.available {
+            self.bluetooth_page.set_open(false);
+        }
+        let powered_changed = self.bluetooth_page.render(model);
+        if powered_changed && self.network_model.borrow().airplane.enabled {
+            self.core.send(NetworkCommand::Refresh);
+        }
+    }
+
+    pub fn show_pairing_prompt(&self, prompt: &PairingPrompt) {
+        self.bluetooth_page.show_prompt(prompt);
+    }
+
+    pub fn show_bluetooth_error(&self, message: &str) {
+        if self.bluetooth_page.is_open() {
+            self.bluetooth_page.show_message(message);
+        } else {
+            set_message(&self.network_message, message);
+        }
+    }
+
     /// Show an error on the open network page, or below the toggles while
     /// both pages are closed.
     pub fn show_network_error(&self, message: &str) {
@@ -479,6 +545,7 @@ impl Toggles {
         self.power_dropdown.set_open(false);
         self.network.set_open(false);
         self.vpn_page.set_open(false);
+        self.bluetooth_page.set_open(false);
     }
 
     fn rebuild_power_rows(&self, profiles: &[PowerProfile]) {
@@ -620,6 +687,8 @@ impl Toggle {
         status.set_xalign(0.0);
         status.set_hexpand(true);
         status.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        // A long network or device name must not widen the card.
+        status.set_max_width_chars(14);
         meta.append(&name);
         meta.append(&status);
 

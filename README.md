@@ -15,7 +15,7 @@
 </p>
 
 > [!NOTE]
-> nosh is at 0.2.21. I use it every day, but parts of it still need work. If something breaks, open an issue with your compositor, monitor layout, and the steps that led to it.
+> nosh is at 0.2.22. I use it every day, but parts of it still need work. If something breaks, open an issue with your compositor, monitor layout, and the steps that led to it.
 
 ## Why I built it
 
@@ -99,6 +99,7 @@ Install only what you use. A missing service does not stop the shell; the module
 | `ddcutil`                                     | brightness on external monitors over DDC/CI           |
 | `upower`                                      | the battery meter                                     |
 | `networkmanager`                              | the network widget, Wi-Fi, and VPN                    |
+| `bluez`                                       | Bluetooth devices and pairing                         |
 | `power-profiles-daemon`                       | power profile control                                 |
 | `polkit`                                      | the polkit daemon for privileged prompts              |
 | `pam`                                         | `nosh lock`, the power menu, and nosh's polkit prompt |
@@ -453,7 +454,7 @@ Commands are forwarded to the running instance. An unknown command prints a mess
 flowchart TD
     UI["nosh-ui: bar, panels, menus, lock screen"] --> CORE["nosh-core: state and backends"]
     CORE --> HYPR["Hyprland IPC: workspaces, monitors, binds"]
-    CORE --> DBUS["D-Bus: NetworkManager, UPower, MPRIS, logind"]
+    CORE --> DBUS["D-Bus: NetworkManager, BlueZ, UPower, MPRIS, logind"]
     CORE --> WAYLAND["Wayland protocols: layer shell, idle inhibit, session lock"]
     CORE --> PAM["PAM: lock screen, polkit, power menu"]
 ```
@@ -466,14 +467,14 @@ The per-service details and the event bridge are in [docs/architecture.md](docs/
 
 | Crate       | Role                                                                                                                            |
 | ----------- | ------------------------------------------------------------------------------------------------------------------------------- |
-| `nosh-core` | workspaces, monitors, audio, brightness, battery, network, media, tray, notifications, menus, auth, power, polkit, session lock |
+| `nosh-core` | workspaces, monitors, audio, brightness, battery, network, Bluetooth, media, tray, notifications, menus, auth, power, polkit, session lock |
 | `nosh-ui`   | GTK4 widgets, layer-shell windows, CSS, the `nosh` binary                                                                       |
 
 ## Components
 
 | Component        | What it does                                                                                                                         |
 | ---------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
-| Bar              | one layer-shell surface per monitor; workspaces, clock, media, stats, tray, idle inhibitor, battery, network, volume, quick settings |
+| Bar              | one layer-shell surface per monitor; workspaces, clock, media, stats, tray, idle inhibitor, battery, network, Bluetooth, volume, quick settings |
 | Centre island    | clock and now playing, growing into notification history, calendar, panel feed, and media                                                      |
 | Quick settings   | connectivity, volume, microphone, brightness, DND, no sleep, VPN, power profiles                                                     |
 | Notifications    | freedesktop daemon, card stack, history, do not disturb                                                                              |
@@ -508,7 +509,7 @@ The Rust tree implements the bar, workspaces, quick settings, notifications, men
 Known gaps:
 
 - There is no `nosh power-profile` command. Power profile changes work from quick settings.
-- Bluetooth is not implemented. The quick settings toggle says so, and the BlueZ work is still open.
+- Bluetooth pairing has to start from nosh. The shell does not make the computer discoverable or answer a pairing that another device starts.
 - Monitor layout writes go through Hyprland. On another compositor the monitor service is read-only and `nosh monitor-cycle` logs an apply failure.
 
 If you run into something else, open an issue.

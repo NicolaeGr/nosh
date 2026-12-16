@@ -6,6 +6,7 @@
 
 use crate::audio::AudioCommand;
 use crate::auth::AuthCommand;
+use crate::bluetooth::BluetoothCommand;
 use crate::brightness::BrightnessCommand;
 use crate::idle_inhibit::IdleInhibitCommand;
 use crate::media::MediaCommand;
@@ -34,6 +35,7 @@ pub enum Command {
     IdleInhibit(IdleInhibitCommand),
     PowerProfiles(PowerProfileCommand),
     Network(NetworkCommand),
+    Bluetooth(BluetoothCommand),
     Tray(TrayCommand),
     Media(MediaCommand),
     Menu(MenuCommand),
@@ -67,6 +69,7 @@ from_service_command!(
     IdleInhibit(IdleInhibitCommand),
     PowerProfiles(PowerProfileCommand),
     Network(NetworkCommand),
+    Bluetooth(BluetoothCommand),
     Tray(TrayCommand),
     Media(MediaCommand),
     Menu(MenuCommand),

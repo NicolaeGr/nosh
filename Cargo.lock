@@ -857,7 +857,7 @@ dependencies = [
 
 [[package]]
 name = "nosh-core"
-version = "0.2.21"
+version = "0.2.22"
 dependencies = [
  "async-channel",
  "async-trait",
@@ -882,7 +882,7 @@ dependencies = [
 
 [[package]]
 name = "nosh-ui"
-version = "0.2.21"
+version = "0.2.22"
 dependencies = [
  "async-channel",
  "glib-unix",

@@ -5,6 +5,7 @@
 //! The UI owns the open state. Services own the toggle states, so a control
 //! only changes after the core reports the new value.
 
+mod bluetooth;
 mod dropdown;
 mod header;
 mod level;
@@ -22,8 +23,8 @@ use gtk::prelude::*;
 use gtk4 as gtk;
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use nosh_core::{
-    ActivationFailure, AudioModel, BatteryModel, BrightnessDevice, Core, IdleInhibitState,
-    NetworkModel, PowerProfilesModel,
+    ActivationFailure, AudioModel, BatteryModel, BluetoothModel, BrightnessDevice, Core,
+    IdleInhibitState, NetworkModel, PairingPrompt, PowerProfilesModel,
 };
 
 use header::Header;
@@ -218,6 +219,18 @@ impl QuickSettingsWindow {
 
     pub fn set_network_error(&self, message: &str) {
         self.inner.toggles.show_network_error(message);
+    }
+
+    pub fn set_bluetooth(&self, model: &BluetoothModel) {
+        self.inner.toggles.render_bluetooth(model);
+    }
+
+    pub fn show_pairing_prompt(&self, prompt: &PairingPrompt) {
+        self.inner.toggles.show_pairing_prompt(prompt);
+    }
+
+    pub fn set_bluetooth_error(&self, message: &str) {
+        self.inner.toggles.show_bluetooth_error(message);
     }
 }
 

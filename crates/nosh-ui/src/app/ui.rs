@@ -8,8 +8,9 @@ use gtk::gdk;
 use gtk::prelude::*;
 use gtk4 as gtk;
 use nosh_core::{
-    AuthEvent, Core, Event, MediaEvent, MenuEvent, MonitorEvent, NetworkEvent, NotificationEvent,
-    PanelFeedEvent, PolkitEvent, PowerEvent, SessionLockCommand, SessionLockEvent,
+    AuthEvent, BluetoothEvent, Core, Event, MediaEvent, MenuEvent, MonitorEvent, NetworkEvent,
+    NotificationEvent, PanelFeedEvent, PolkitEvent, PowerEvent, SessionLockCommand,
+    SessionLockEvent,
 };
 
 use super::cli::StartupAction;
@@ -182,6 +183,10 @@ impl Ui {
                 bars.for_each(|bar| bar.set_network(&state.network));
                 self.quick_settings.set_network(&state.network);
             }
+            Domain::Bluetooth => {
+                bars.for_each(|bar| bar.set_bluetooth(&state.bluetooth));
+                self.quick_settings.set_bluetooth(&state.bluetooth);
+            }
             Domain::Brightness => self.quick_settings.set_brightness(&state.brightness),
             Domain::Tray => bars.for_each(|bar| bar.set_tray(&state.tray, &state.tray_menus)),
             Domain::Media => {
@@ -253,6 +258,13 @@ impl Ui {
                 self.quick_settings.set_activation_failure(&failure);
             }
             Event::Network(event) => self.update(|state| state.apply_network(event)),
+            Event::Bluetooth(BluetoothEvent::PairingRequested(prompt)) => {
+                self.quick_settings.show_pairing_prompt(&prompt);
+            }
+            Event::Bluetooth(BluetoothEvent::OperationFailed(message)) => {
+                self.quick_settings.set_bluetooth_error(&message);
+            }
+            Event::Bluetooth(event) => self.update(|state| state.apply_bluetooth(event)),
             Event::Tray(event) => self.update(|state| state.apply_tray(event)),
             Event::Media(MediaEvent::WriteFailed(message)) => {
                 tracing::warn!(%message, "a media command failed");
@@ -492,6 +504,7 @@ fn draw_bar(bar: &mut BarWindow, state: &ShellState) {
     bar.set_battery(&state.battery);
     bar.set_idle_inhibit(&state.idle_inhibit);
     bar.set_network(&state.network);
+    bar.set_bluetooth(&state.bluetooth);
     bar.set_tray(&state.tray, &state.tray_menus);
     bar.set_media(&state.media);
 }

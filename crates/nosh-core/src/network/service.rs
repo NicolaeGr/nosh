@@ -316,6 +316,7 @@ impl Session<'_> {
                 }
                 self.refresh(true).await?;
             }
+            NetworkCommand::Refresh => self.refresh(false).await?,
         }
         Ok(())
     }

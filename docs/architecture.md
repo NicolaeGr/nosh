@@ -6,7 +6,7 @@ nosh is two crates. `nosh-core` owns system state and has no GTK dependency. `no
 flowchart TD
     UI["nosh-ui: bar, panels, menus, lock screen"] --> CORE["nosh-core: state and backends"]
     CORE --> HYPR["Hyprland IPC: workspaces, monitors, binds"]
-    CORE --> DBUS["D-Bus: NetworkManager, BlueZ, UPower, MPRIS, logind"]
+    CORE --> DBUS["D-Bus: NetworkManager, BlueZ, KDE Connect, UPower, MPRIS, logind"]
     CORE --> WAYLAND["Wayland protocols: layer shell, idle inhibit, session lock"]
     CORE --> PAM["PAM: lock screen, polkit, power menu"]
 ```
@@ -27,6 +27,7 @@ The services are:
 - battery, over UPower
 - network, over NetworkManager
 - bluetooth, over BlueZ
+- kdeconnect, over kdeconnectd
 - media, over MPRIS
 - tray, over StatusNotifierWatcher
 - notifications, as a freedesktop daemon
@@ -40,7 +41,7 @@ A missing service does not stop the shell. The service reports unavailable and t
 
 ## Idle behavior
 
-The shell avoids timer work while nothing changes. Bluetooth searches only on request, for 30 seconds at most, and closing the dropdown ends the search. The clock wakes on the next minute boundary, media polling follows the player state, tray menus are built when their popover opens, and the PulseAudio worker blocks until a command arrives.
+The shell avoids timer work while nothing changes. Bluetooth searches only on request, for 30 seconds at most, and closing the dropdown ends the search. KDE Connect never starts its daemon on its own. Phone battery and signal reports update the model without a D-Bus read, and devices that are not paired are only read while the dropdown is open. The clock wakes on the next minute boundary, media polling follows the player state, tray menus are built when their popover opens, and the PulseAudio worker blocks until a command arrives.
 
 ## Tests
 

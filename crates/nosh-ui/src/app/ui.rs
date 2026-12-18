@@ -4,12 +4,12 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use gtk::gdk;
 use gtk::prelude::*;
+use gtk::{gdk, glib};
 use gtk4 as gtk;
 use nosh_core::{
-    AuthEvent, BluetoothEvent, Core, Event, MediaEvent, MenuEvent, MonitorEvent, NetworkEvent,
-    NotificationEvent, PanelFeedEvent, PolkitEvent, PowerEvent, SessionLockCommand,
+    AuthEvent, BluetoothEvent, Core, Event, KdeConnectEvent, MediaEvent, MenuEvent, MonitorEvent,
+    NetworkEvent, NotificationEvent, PanelFeedEvent, PolkitEvent, PowerEvent, SessionLockCommand,
     SessionLockEvent,
 };
 
@@ -187,6 +187,10 @@ impl Ui {
                 bars.for_each(|bar| bar.set_bluetooth(&state.bluetooth));
                 self.quick_settings.set_bluetooth(&state.bluetooth);
             }
+            Domain::KdeConnect => {
+                bars.for_each(|bar| bar.set_kdeconnect(&state.kdeconnect));
+                self.quick_settings.set_kdeconnect(&state.kdeconnect);
+            }
             Domain::Brightness => self.quick_settings.set_brightness(&state.brightness),
             Domain::Tray => bars.for_each(|bar| bar.set_tray(&state.tray, &state.tray_menus)),
             Domain::Media => {
@@ -265,6 +269,19 @@ impl Ui {
                 self.quick_settings.set_bluetooth_error(&message);
             }
             Event::Bluetooth(event) => self.update(|state| state.apply_bluetooth(event)),
+            Event::KdeConnect(KdeConnectEvent::OperationFailed(message)) => {
+                self.quick_settings.set_kdeconnect_error(&message);
+            }
+            Event::KdeConnect(KdeConnectEvent::FilesReady(path)) => {
+                let quick_settings = Rc::clone(&self.quick_settings);
+                glib::spawn_future_local(async move {
+                    if let Err(error) = open_folder(&path).await {
+                        tracing::warn!(%error, path, "opening a device's files failed");
+                        quick_settings.set_kdeconnect_error("No app could open the files");
+                    }
+                });
+            }
+            Event::KdeConnect(event) => self.update(|state| state.apply_kdeconnect(event)),
             Event::Tray(event) => self.update(|state| state.apply_tray(event)),
             Event::Media(MediaEvent::WriteFailed(message)) => {
                 tracing::warn!(%message, "a media command failed");
@@ -496,6 +513,14 @@ impl Ui {
     }
 }
 
+/// Opens a local folder in the default file manager, with a token that lets
+/// it raise its window.
+async fn open_folder(path: &str) -> Result<(), glib::Error> {
+    let uri = gtk::gio::File::for_path(path).uri();
+    let context = gdk::Display::default().map(|display| display.app_launch_context());
+    gtk::gio::AppInfo::launch_default_for_uri_future(&uri, context.as_ref()).await
+}
+
 /// Gives a new bar everything the existing bars already show.
 fn draw_bar(bar: &mut BarWindow, state: &ShellState) {
     bar.set_workspaces(&state.workspaces);
@@ -505,6 +530,7 @@ fn draw_bar(bar: &mut BarWindow, state: &ShellState) {
     bar.set_idle_inhibit(&state.idle_inhibit);
     bar.set_network(&state.network);
     bar.set_bluetooth(&state.bluetooth);
+    bar.set_kdeconnect(&state.kdeconnect);
     bar.set_tray(&state.tray, &state.tray_menus);
     bar.set_media(&state.media);
 }

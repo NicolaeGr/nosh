@@ -1,6 +1,7 @@
 mod battery;
 mod bluetooth;
 mod idle_inhibitor;
+mod kdeconnect;
 mod media;
 mod network;
 mod stats;
@@ -12,6 +13,7 @@ mod workspaces;
 pub use battery::Battery;
 pub use bluetooth::Bluetooth;
 pub use idle_inhibitor::IdleInhibitor;
+pub use kdeconnect::KdeConnect;
 pub use network::Network;
 pub use stats::SystemStats;
 pub use tray::Tray;
@@ -27,8 +29,8 @@ use gtk::prelude::*;
 use gtk4 as gtk;
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use nosh_core::{
-    AudioModel, BatteryModel, BluetoothModel, Core, IdleInhibitState, MediaModel, NetworkModel,
-    SystemStats as StatsSnapshot, TrayItemModel, TrayMenu, WorkspaceSnapshot,
+    AudioModel, BatteryModel, BluetoothModel, Core, IdleInhibitState, KdeConnectModel, MediaModel,
+    NetworkModel, SystemStats as StatsSnapshot, TrayItemModel, TrayMenu, WorkspaceSnapshot,
 };
 
 use crate::center_panel::{CenterPanelWindow, Geometry, Rect, Tab};
@@ -43,6 +45,7 @@ pub struct BarWindow {
     tray: Tray,
     network: Network,
     bluetooth: Bluetooth,
+    kdeconnect: KdeConnect,
     idle_inhibitor: IdleInhibitor,
     battery: Battery,
     volume: Volume,
@@ -95,6 +98,7 @@ impl BarWindow {
         let tray = Tray::new(Rc::clone(&core));
         let network = Network::new();
         let bluetooth = Bluetooth::new();
+        let kdeconnect = KdeConnect::new();
         let idle_inhibitor = IdleInhibitor::new(Rc::clone(&core));
         let battery = Battery::new();
         let volume = Volume::new(core);
@@ -108,6 +112,7 @@ impl BarWindow {
             &quick_settings_button,
             network.widget(),
             bluetooth.widget(),
+            kdeconnect.widget(),
             battery.widget(),
         ] {
             let quick_settings = Rc::clone(&quick_settings);
@@ -218,6 +223,7 @@ impl BarWindow {
         right_island.append(tray.widget());
         right_island.append(network.widget());
         right_island.append(bluetooth.widget());
+        right_island.append(kdeconnect.widget());
         right_island.append(idle_inhibitor.widget());
         right_island.append(battery.widget());
         right_island.append(volume.widget());
@@ -236,6 +242,7 @@ impl BarWindow {
             tray,
             network,
             bluetooth,
+            kdeconnect,
             idle_inhibitor,
             battery,
             volume,
@@ -296,6 +303,10 @@ impl BarWindow {
 
     pub fn set_bluetooth(&self, model: &BluetoothModel) {
         self.bluetooth.render(model);
+    }
+
+    pub fn set_kdeconnect(&self, model: &KdeConnectModel) {
+        self.kdeconnect.render(model);
     }
 }
 

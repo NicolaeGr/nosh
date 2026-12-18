@@ -9,9 +9,9 @@ use std::collections::HashMap;
 use nosh_core::{
     volume_icon, AudioEndpoint, AudioEvent, AudioModel, BatteryEvent, BatteryModel, BluetoothEvent,
     BluetoothModel, BrightnessDevice, BrightnessDeviceId, BrightnessEvent, ChangeOrigin,
-    EndpointKind, IdleInhibitEvent, IdleInhibitState, MediaEvent, MediaModel, NetworkEvent,
-    NetworkModel, PowerProfilesEvent, PowerProfilesModel, SystemStats, SystemStatsEvent, TrayEvent,
-    TrayItemModel, TrayMenu, WorkspaceEvent, WorkspaceSnapshot,
+    EndpointKind, IdleInhibitEvent, IdleInhibitState, KdeConnectEvent, KdeConnectModel, MediaEvent,
+    MediaModel, NetworkEvent, NetworkModel, PowerProfilesEvent, PowerProfilesModel, SystemStats,
+    SystemStatsEvent, TrayEvent, TrayItemModel, TrayMenu, WorkspaceEvent, WorkspaceSnapshot,
 };
 
 use crate::quick_settings::master_device;
@@ -27,6 +27,7 @@ pub(super) struct ShellState {
     pub(super) power_profiles: Option<PowerProfilesModel>,
     pub(super) network: NetworkModel,
     pub(super) bluetooth: BluetoothModel,
+    pub(super) kdeconnect: KdeConnectModel,
     pub(super) brightness: Vec<BrightnessDevice>,
     pub(super) tray: Vec<TrayItemModel>,
     pub(super) tray_menus: HashMap<String, TrayMenu>,
@@ -44,6 +45,7 @@ pub(super) enum Domain {
     PowerProfiles,
     Network,
     Bluetooth,
+    KdeConnect,
     Brightness,
     Tray,
     Media,
@@ -296,6 +298,19 @@ impl ShellState {
             }
         }
         Update::redraw(Domain::Bluetooth)
+    }
+
+    /// Opened files and failures go to the UI, not to the model.
+    pub(super) fn apply_kdeconnect(&mut self, event: KdeConnectEvent) -> Update {
+        match event {
+            KdeConnectEvent::Snapshot(model) | KdeConnectEvent::Changed(model) => {
+                self.kdeconnect = model;
+            }
+            KdeConnectEvent::FilesReady(_) | KdeConnectEvent::OperationFailed(_) => {
+                return Update::none();
+            }
+        }
+        Update::redraw(Domain::KdeConnect)
     }
 
     pub(super) fn apply_tray(&mut self, event: TrayEvent) -> Update {

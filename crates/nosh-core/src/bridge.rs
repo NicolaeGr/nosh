@@ -23,6 +23,8 @@ use crate::event::Event;
 use crate::hyprland::{binds, Hyprland};
 use crate::idle_inhibit::service::{IdleInhibitService, IdleInhibitServiceConfig};
 use crate::idle_inhibit::IdleInhibitCommand;
+use crate::kdeconnect::service::{KdeConnectService, KdeConnectServiceConfig};
+use crate::kdeconnect::KdeConnectCommand;
 use crate::media::service::{MediaService, MediaServiceConfig};
 use crate::media::MediaCommand;
 use crate::menu::service::{MenuService, MenuServiceConfig};
@@ -63,6 +65,7 @@ pub struct CoreSettings {
     pub power_profiles: PowerProfilesServiceConfig,
     pub network: NetworkServiceConfig,
     pub bluetooth: BluetoothServiceConfig,
+    pub kdeconnect: KdeConnectServiceConfig,
     pub tray: TrayServiceConfig,
     pub media: MediaServiceConfig,
     pub menu: MenuServiceConfig,
@@ -142,6 +145,7 @@ impl Core {
         let (power_profiles_commands, power_profiles_receiver) = queue();
         let (network_commands, network_receiver) = queue();
         let (bluetooth_commands, bluetooth_receiver) = queue();
+        let (kdeconnect_commands, kdeconnect_receiver) = queue();
         let (tray_commands, tray_receiver) = queue();
         let (media_commands, media_receiver) = queue();
         let (menu_commands, menu_receiver) = queue();
@@ -160,6 +164,7 @@ impl Core {
             power_profiles: power_profiles_commands,
             network: network_commands,
             bluetooth: bluetooth_commands,
+            kdeconnect: kdeconnect_commands,
             tray: tray_commands,
             media: media_commands,
             menu: menu_commands,
@@ -240,6 +245,11 @@ impl Core {
                             "bluetooth",
                             BluetoothService::from_env_with(settings.bluetooth)
                                 .run(bluetooth_receiver, events.clone()),
+                        ),
+                        spawn_service(
+                            "kdeconnect",
+                            KdeConnectService::from_env_with(settings.kdeconnect)
+                                .run(kdeconnect_receiver, events.clone()),
                         ),
                         spawn_service(
                             "tray",
@@ -382,6 +392,7 @@ struct ServiceSenders {
     power_profiles: Sender<PowerProfileCommand>,
     network: Sender<NetworkCommand>,
     bluetooth: Sender<BluetoothCommand>,
+    kdeconnect: Sender<KdeConnectCommand>,
     tray: Sender<TrayCommand>,
     media: Sender<MediaCommand>,
     menu: Sender<MenuCommand>,
@@ -426,6 +437,7 @@ impl ServiceSenders {
             }
             Command::Network(command) => enqueue(&self.network, "network", command),
             Command::Bluetooth(command) => enqueue(&self.bluetooth, "bluetooth", command),
+            Command::KdeConnect(command) => enqueue(&self.kdeconnect, "kdeconnect", command),
             Command::Tray(command) => enqueue(&self.tray, "tray", command),
             Command::Media(command) => enqueue(&self.media, "media", command),
             Command::Menu(command) => enqueue(&self.menu, "menu", command),
@@ -450,6 +462,7 @@ impl ServiceSenders {
         self.power_profiles.close();
         self.network.close();
         self.bluetooth.close();
+        self.kdeconnect.close();
         self.tray.close();
         self.media.close();
         self.menu.close();
@@ -499,6 +512,7 @@ mod tests {
             power_profiles: channel!(),
             network: channel!(),
             bluetooth: channel!(),
+            kdeconnect: channel!(),
             tray: channel!(),
             media: channel!(),
             menu: channel!(),

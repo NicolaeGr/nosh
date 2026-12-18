@@ -15,6 +15,7 @@ use crate::battery::BatteryEvent;
 use crate::bluetooth::BluetoothEvent;
 use crate::brightness::BrightnessEvent;
 use crate::idle_inhibit::IdleInhibitEvent;
+use crate::kdeconnect::KdeConnectEvent;
 use crate::media::MediaEvent;
 use crate::menu::MenuEvent;
 use crate::monitors::MonitorEvent;
@@ -44,6 +45,7 @@ pub enum Event {
     PowerProfiles(PowerProfilesEvent),
     Network(NetworkEvent),
     Bluetooth(BluetoothEvent),
+    KdeConnect(KdeConnectEvent),
     Tray(TrayEvent),
     Media(MediaEvent),
     Notifications(NotificationEvent),
@@ -78,6 +80,7 @@ from_service_event!(
     PowerProfiles(PowerProfilesEvent),
     Network(NetworkEvent),
     Bluetooth(BluetoothEvent),
+    KdeConnect(KdeConnectEvent),
     Tray(TrayEvent),
     Media(MediaEvent),
     Notifications(NotificationEvent),

@@ -391,7 +391,7 @@ window.QuickSettings {
     border-bottom-color: alpha(@accent_bg_color, 0.72);
 }
 
-/* Network, VPN and Bluetooth dropdowns share the .SliderDropdown surface. */
+/* Network, VPN, Bluetooth and KDE Connect dropdowns share the .SliderDropdown surface. */
 
 .NetworkHeader {
     padding: 0.375em 0.5em 0.5em 0.5em;
@@ -613,4 +613,45 @@ window.QuickSettings {
     color: @bar_ink;
     font-size: 1.5em;
     letter-spacing: 0.16em;
+}
+
+.KdeConnectDetails {
+    padding: 0.25em 0.5em 0.5em 0.5em;
+}
+
+.KdeConnectStat {
+    color: @bar_muted;
+    font-size: 0.8125em;
+}
+
+.KdeConnectStat image {
+    -gtk-icon-size: 1em;
+}
+
+.KdeConnectAction {
+    min-height: 1.5em;
+    padding: 0.25em 0.5em;
+    background-color: @bar_row_hover;
+    background-image: none;
+    border: none;
+    border-radius: 0.375em 0 0.375em 0;
+    box-shadow: none;
+    color: @bar_ink;
+    font-size: 0.8125em;
+}
+
+.KdeConnectAction:hover {
+    background-color: @bar_accent_soft;
+}
+
+.KdeConnectAction:disabled {
+    color: @bar_muted;
+}
+
+.KdeConnectAction image {
+    -gtk-icon-size: 1em;
+}
+
+.KdeConnectSwitchRow {
+    padding: 0.125em 0;
 }

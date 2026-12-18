@@ -9,6 +9,7 @@ use crate::auth::AuthCommand;
 use crate::bluetooth::BluetoothCommand;
 use crate::brightness::BrightnessCommand;
 use crate::idle_inhibit::IdleInhibitCommand;
+use crate::kdeconnect::KdeConnectCommand;
 use crate::media::MediaCommand;
 use crate::menu::MenuCommand;
 use crate::monitors::MonitorCommand;
@@ -36,6 +37,7 @@ pub enum Command {
     PowerProfiles(PowerProfileCommand),
     Network(NetworkCommand),
     Bluetooth(BluetoothCommand),
+    KdeConnect(KdeConnectCommand),
     Tray(TrayCommand),
     Media(MediaCommand),
     Menu(MenuCommand),
@@ -70,6 +72,7 @@ from_service_command!(
     PowerProfiles(PowerProfileCommand),
     Network(NetworkCommand),
     Bluetooth(BluetoothCommand),
+    KdeConnect(KdeConnectCommand),
     Tray(TrayCommand),
     Media(MediaCommand),
     Menu(MenuCommand),

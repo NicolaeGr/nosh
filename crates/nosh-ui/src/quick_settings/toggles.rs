@@ -9,18 +9,92 @@ use std::rc::Rc;
 
 use gtk::prelude::*;
 use gtk4 as gtk;
+use nosh_core::kdeconnect::DaemonState;
 use nosh_core::{
     ssid_to_utf8, ActivationFailure, ActivationTarget, BluetoothModel, Core, IdleInhibitState,
-    NetworkModel, PairingPrompt, PowerProfile, PowerProfilesModel,
+    KdeConnectCommand, KdeConnectModel, NetworkModel, PairingPrompt, PowerProfile,
+    PowerProfilesModel,
 };
 
 use super::bluetooth::BluetoothPanel;
 use super::dropdown::Dropdown;
+use super::kdeconnect::KdeConnectPanel;
 use super::network::{connected_ssid, NetworkPanel, SharedModel, VpnPanel};
 use super::rows::{message_label, set_message};
 use nosh_core::{IdleInhibitCommand, NetworkCommand, NotificationCommand, PowerProfileCommand};
 
 const BLUETOOTH_UNAVAILABLE: &str = "No Bluetooth adapter, or BlueZ is not running";
+const KDECONNECT_MISSING: &str =
+    "KDE Connect was not found. Click to look again after installing it.";
+
+/// The dropdowns below the toggles. One is open at a time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Network,
+    Vpn,
+    Bluetooth,
+    KdeConnect,
+    Power,
+}
+
+impl Page {
+    const ALL: [Self; 5] = [
+        Self::Network,
+        Self::Vpn,
+        Self::Bluetooth,
+        Self::KdeConnect,
+        Self::Power,
+    ];
+}
+
+#[derive(Clone)]
+struct Pages {
+    network: Rc<NetworkPanel>,
+    vpn: Rc<VpnPanel>,
+    bluetooth: Rc<BluetoothPanel>,
+    kdeconnect: Rc<KdeConnectPanel>,
+    power: Dropdown,
+}
+
+impl Pages {
+    fn is_open(&self, page: Page) -> bool {
+        match page {
+            Page::Network => self.network.is_open(),
+            Page::Vpn => self.vpn.is_open(),
+            Page::Bluetooth => self.bluetooth.is_open(),
+            Page::KdeConnect => self.kdeconnect.is_open(),
+            Page::Power => self.power.is_open(),
+        }
+    }
+
+    fn set_open(&self, page: Page, open: bool) {
+        match page {
+            Page::Network => self.network.set_open(open),
+            Page::Vpn => self.vpn.set_open(open),
+            Page::Bluetooth => self.bluetooth.set_open(open),
+            Page::KdeConnect => self.kdeconnect.set_open(open),
+            Page::Power => self.power.set_open(open),
+        }
+    }
+
+    /// Opens `page`, or closes it when it is open, and closes the others.
+    fn toggle(&self, page: Page) {
+        self.show(page, !self.is_open(page));
+    }
+
+    fn show(&self, page: Page, open: bool) {
+        for other in Page::ALL.into_iter().filter(|other| *other != page) {
+            self.set_open(other, false);
+        }
+        self.set_open(page, open);
+    }
+
+    fn close_all(&self) {
+        for page in Page::ALL {
+            self.set_open(page, false);
+        }
+    }
+}
 
 pub struct Toggles {
     root: gtk::Box,
@@ -30,8 +104,13 @@ pub struct Toggles {
     vpn: Toggle,
     bluetooth: Toggle,
     bluetooth_page: Rc<BluetoothPanel>,
+    kdeconnect: Toggle,
+    kdeconnect_page: Rc<KdeConnectPanel>,
+    /// Shared with the click handler, which starts a stopped daemon.
+    kdeconnect_daemon: Rc<Cell<DaemonState>>,
     network: Rc<NetworkPanel>,
     vpn_page: Rc<VpnPanel>,
+    pages: Pages,
     network_model: SharedModel,
     /// Whether a network model was shown yet.
     network_rendered: Cell<bool>,
@@ -83,7 +162,7 @@ impl Toggles {
         wifi.set_available(false, "No Wi-Fi hardware");
         vpn.set_available(false, "No VPN profiles configured");
         bluetooth.set_available(false, BLUETOOTH_UNAVAILABLE);
-        kde.set_available(false, "KDE Connect support is not available yet");
+        kde.set_available(false, KDECONNECT_MISSING);
         dnd.set_available(false, "Notifications are not available yet");
         airplane.set_available(false, "Airplane mode is not available");
 
@@ -123,6 +202,15 @@ impl Toggles {
         );
         let bluetooth_page =
             BluetoothPanel::new(Rc::clone(&core), &root, &row0, bluetooth.disclosure());
+        let kdeconnect_page =
+            KdeConnectPanel::new(Rc::clone(&core), &root, &row1, kde.disclosure());
+        let pages = Pages {
+            network: Rc::clone(&network),
+            vpn: Rc::clone(&vpn_page),
+            bluetooth: Rc::clone(&bluetooth_page),
+            kdeconnect: Rc::clone(&kdeconnect_page),
+            power: power_dropdown.clone(),
+        };
 
         {
             let core = Rc::clone(&core);
@@ -135,76 +223,44 @@ impl Toggles {
             });
         }
 
-        let open_network: Rc<dyn Fn()> = {
-            let network = Rc::clone(&network);
-            let vpn_page = Rc::clone(&vpn_page);
-            let bluetooth = Rc::clone(&bluetooth_page);
-            let power = power_dropdown.clone();
+        let open_page = |page: Page| {
+            let pages = pages.clone();
             let message = network_message.clone();
-            Rc::new(move || {
+            move || {
                 set_message(&message, "");
-                let open = !network.is_open();
-                vpn_page.set_open(false);
-                bluetooth.set_open(false);
-                power.set_open(false);
-                network.set_open(open);
-            })
+                pages.toggle(page);
+            }
         };
-        {
-            let open = Rc::clone(&open_network);
-            wifi.button().connect_clicked(move |_| open());
-        }
-        if let Some(disclosure) = wifi.disclosure() {
-            let open = Rc::clone(&open_network);
-            disclosure.connect_clicked(move |_| open());
-        }
-
-        let open_vpn: Rc<dyn Fn()> = {
-            let network = Rc::clone(&network);
-            let vpn_page = Rc::clone(&vpn_page);
-            let bluetooth = Rc::clone(&bluetooth_page);
-            let power = power_dropdown.clone();
+        let kdeconnect_daemon = Rc::new(Cell::new(DaemonState::Missing));
+        let open_kdeconnect = {
+            let pages = pages.clone();
             let message = network_message.clone();
-            Rc::new(move || {
+            let core = Rc::clone(&core);
+            let daemon = Rc::clone(&kdeconnect_daemon);
+            move || {
                 set_message(&message, "");
-                let open = !vpn_page.is_open();
-                network.set_open(false);
-                bluetooth.set_open(false);
-                power.set_open(false);
-                vpn_page.set_open(open);
-            })
+                // A stopped daemon starts, and the page shows its progress.
+                // A missing one is looked for again, since it may have been
+                // installed since.
+                if matches!(daemon.get(), DaemonState::Stopped | DaemonState::Missing) {
+                    core.send(KdeConnectCommand::Start);
+                    pages.show(Page::KdeConnect, true);
+                } else {
+                    pages.toggle(Page::KdeConnect);
+                }
+            }
         };
-        {
-            let open = Rc::clone(&open_vpn);
-            vpn.button().connect_clicked(move |_| open());
-        }
-        if let Some(disclosure) = vpn.disclosure() {
-            let open = Rc::clone(&open_vpn);
-            disclosure.connect_clicked(move |_| open());
-        }
-
-        let open_bluetooth: Rc<dyn Fn()> = {
-            let network = Rc::clone(&network);
-            let vpn_page = Rc::clone(&vpn_page);
-            let bluetooth = Rc::clone(&bluetooth_page);
-            let power = power_dropdown.clone();
-            let message = network_message.clone();
-            Rc::new(move || {
-                set_message(&message, "");
-                let open = !bluetooth.is_open();
-                network.set_open(false);
-                vpn_page.set_open(false);
-                power.set_open(false);
-                bluetooth.set_open(open);
-            })
-        };
-        {
-            let open = Rc::clone(&open_bluetooth);
-            bluetooth.button().connect_clicked(move |_| open());
-        }
-        if let Some(disclosure) = bluetooth.disclosure() {
-            let open = Rc::clone(&open_bluetooth);
-            disclosure.connect_clicked(move |_| open());
+        for (toggle, open) in [
+            (&wifi, Rc::new(open_page(Page::Network)) as Rc<dyn Fn()>),
+            (&vpn, Rc::new(open_page(Page::Vpn))),
+            (&bluetooth, Rc::new(open_page(Page::Bluetooth))),
+            (&kde, Rc::new(open_kdeconnect)),
+        ] {
+            let click = Rc::clone(&open);
+            toggle.button().connect_clicked(move |_| click());
+            if let Some(disclosure) = toggle.disclosure() {
+                disclosure.connect_clicked(move |_| open());
+            }
         }
 
         let caffeine_active = Rc::new(Cell::new(false));
@@ -230,17 +286,8 @@ impl Toggles {
             });
         }
         if let Some(disclosure) = power.disclosure() {
-            let network = Rc::clone(&network);
-            let vpn_page = Rc::clone(&vpn_page);
-            let bluetooth = Rc::clone(&bluetooth_page);
-            let dropdown = power_dropdown.clone();
-            disclosure.connect_clicked(move |_| {
-                let open = !dropdown.is_open();
-                network.set_open(false);
-                vpn_page.set_open(false);
-                bluetooth.set_open(false);
-                dropdown.set_open(open);
-            });
+            let pages = pages.clone();
+            disclosure.connect_clicked(move |_| pages.toggle(Page::Power));
         }
 
         let toggles = Self {
@@ -251,8 +298,12 @@ impl Toggles {
             vpn,
             bluetooth,
             bluetooth_page,
+            kdeconnect: kde,
+            kdeconnect_page,
+            kdeconnect_daemon,
             network,
             vpn_page,
+            pages,
             network_model,
             network_rendered: Cell::new(false),
             network_message,
@@ -484,6 +535,31 @@ impl Toggles {
         }
     }
 
+    pub fn render_kdeconnect(&self, model: &KdeConnectModel) {
+        self.kdeconnect_daemon.set(model.daemon);
+        // Clickable while missing, since a click looks for it again.
+        self.kdeconnect.set_available(true, KDECONNECT_MISSING);
+        let connected = model.connected().next();
+        self.kdeconnect
+            .set_icon(connected.map_or("phone-symbolic", |device| device.kind.icon_name()));
+        self.kdeconnect.set_on(connected.is_some());
+        self.kdeconnect.set_status(&model.summary());
+        match model.daemon {
+            DaemonState::Stopped => self.kdeconnect.set_tooltip(Some("Start KDE Connect")),
+            DaemonState::Starting | DaemonState::Running => self.kdeconnect.set_tooltip(None),
+            DaemonState::Missing => self.kdeconnect.set_tooltip(Some(KDECONNECT_MISSING)),
+        }
+        self.kdeconnect_page.render(model);
+    }
+
+    pub fn show_kdeconnect_error(&self, message: &str) {
+        if self.kdeconnect_page.is_open() {
+            self.kdeconnect_page.show_message(message);
+        } else {
+            set_message(&self.network_message, message);
+        }
+    }
+
     pub fn show_pairing_prompt(&self, prompt: &PairingPrompt) {
         self.bluetooth_page.show_prompt(prompt);
     }
@@ -542,10 +618,7 @@ impl Toggles {
     }
 
     pub fn close_dropdowns(&self) {
-        self.power_dropdown.set_open(false);
-        self.network.set_open(false);
-        self.vpn_page.set_open(false);
-        self.bluetooth_page.set_open(false);
+        self.pages.close_all();
     }
 
     fn rebuild_power_rows(&self, profiles: &[PowerProfile]) {

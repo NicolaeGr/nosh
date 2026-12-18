@@ -16,6 +16,7 @@ pub mod error;
 pub mod event;
 pub mod hyprland;
 pub mod idle_inhibit;
+pub mod kdeconnect;
 pub mod media;
 pub mod menu;
 pub mod monitors;
@@ -64,6 +65,11 @@ pub use brightness::{
     SysfsLogindBackend, BRIGHTNESS_STEP, DIM_PERCENT, GAMMA,
 };
 pub use command::Command;
+pub use kdeconnect::{
+    KdeConnectBackend, KdeConnectBackendEvent, KdeConnectBackendRef, KdeConnectCommand,
+    KdeConnectDbusBackend, KdeConnectDevice, KdeConnectEvent, KdeConnectModel, KdeConnectService,
+    KdeConnectServiceConfig,
+};
 // Each service's commands, which convert into [`Command`].
 pub use audio::AudioCommand;
 pub use auth::AuthCommand;

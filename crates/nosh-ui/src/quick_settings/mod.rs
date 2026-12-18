@@ -8,6 +8,7 @@
 mod bluetooth;
 mod dropdown;
 mod header;
+mod kdeconnect;
 mod level;
 mod network;
 mod rows;
@@ -24,7 +25,7 @@ use gtk4 as gtk;
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use nosh_core::{
     ActivationFailure, AudioModel, BatteryModel, BluetoothModel, BrightnessDevice, Core,
-    IdleInhibitState, NetworkModel, PairingPrompt, PowerProfilesModel,
+    IdleInhibitState, KdeConnectModel, NetworkModel, PairingPrompt, PowerProfilesModel,
 };
 
 use header::Header;
@@ -231,6 +232,14 @@ impl QuickSettingsWindow {
 
     pub fn set_bluetooth_error(&self, message: &str) {
         self.inner.toggles.show_bluetooth_error(message);
+    }
+
+    pub fn set_kdeconnect(&self, model: &KdeConnectModel) {
+        self.inner.toggles.render_kdeconnect(model);
+    }
+
+    pub fn set_kdeconnect_error(&self, message: &str) {
+        self.inner.toggles.show_kdeconnect_error(message);
     }
 }
 

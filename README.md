@@ -15,7 +15,7 @@
 </p>
 
 > [!NOTE]
-> nosh is at 0.2.22. I use it every day, but parts of it still need work. If something breaks, open an issue with your compositor, monitor layout, and the steps that led to it.
+> nosh is at 0.2.23. I use it every day, but parts of it still need work. If something breaks, open an issue with your compositor, monitor layout, and the steps that led to it.
 
 ## Why I built it
 
@@ -100,11 +100,14 @@ Install only what you use. A missing service does not stop the shell; the module
 | `upower`                                      | the battery meter                                     |
 | `networkmanager`                              | the network widget, Wi-Fi, and VPN                    |
 | `bluez`                                       | Bluetooth devices and pairing                         |
+| `kdeconnect`                                  | phone battery, ring, clipboard, and files             |
 | `power-profiles-daemon`                       | power profile control                                 |
 | `polkit`                                      | the polkit daemon for privileged prompts              |
 | `pam`                                         | `nosh lock`, the power menu, and nosh's polkit prompt |
 | `pipewire` and `wireplumber`, or `pulseaudio` | audio, microphone, and media volume                   |
 | `awww`                                        | only the wallpaper menu example in this README        |
+
+nosh does not start KDE Connect on its own. The quick settings toggle starts it through D-Bus. If you install KDE Connect while nosh runs, click the toggle: nosh asks the session bus to reload its service files, then starts the daemon. The daemon needs `WAYLAND_DISPLAY` in the D-Bus activation environment. Most compositors set it at startup; if yours does not, run `dbus-update-activation-environment WAYLAND_DISPLAY` from its config.
 
 nosh claims `org.freedesktop.Notifications` at startup. Stop another notification daemon if you want its cards.
 
@@ -454,7 +457,7 @@ Commands are forwarded to the running instance. An unknown command prints a mess
 flowchart TD
     UI["nosh-ui: bar, panels, menus, lock screen"] --> CORE["nosh-core: state and backends"]
     CORE --> HYPR["Hyprland IPC: workspaces, monitors, binds"]
-    CORE --> DBUS["D-Bus: NetworkManager, BlueZ, UPower, MPRIS, logind"]
+    CORE --> DBUS["D-Bus: NetworkManager, BlueZ, KDE Connect, UPower, MPRIS, logind"]
     CORE --> WAYLAND["Wayland protocols: layer shell, idle inhibit, session lock"]
     CORE --> PAM["PAM: lock screen, polkit, power menu"]
 ```
@@ -467,16 +470,16 @@ The per-service details and the event bridge are in [docs/architecture.md](docs/
 
 | Crate       | Role                                                                                                                            |
 | ----------- | ------------------------------------------------------------------------------------------------------------------------------- |
-| `nosh-core` | workspaces, monitors, audio, brightness, battery, network, Bluetooth, media, tray, notifications, menus, auth, power, polkit, session lock |
+| `nosh-core` | workspaces, monitors, audio, brightness, battery, network, Bluetooth, KDE Connect, media, tray, notifications, menus, auth, power, polkit, session lock |
 | `nosh-ui`   | GTK4 widgets, layer-shell windows, CSS, the `nosh` binary                                                                       |
 
 ## Components
 
 | Component        | What it does                                                                                                                         |
 | ---------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
-| Bar              | one layer-shell surface per monitor; workspaces, clock, media, stats, tray, idle inhibitor, battery, network, Bluetooth, volume, quick settings |
+| Bar              | one layer-shell surface per monitor; workspaces, clock, media, stats, tray, idle inhibitor, battery, network, Bluetooth, phone, volume, quick settings |
 | Centre island    | clock and now playing, growing into notification history, calendar, panel feed, and media                                                      |
-| Quick settings   | connectivity, volume, microphone, brightness, DND, no sleep, VPN, power profiles                                                     |
+| Quick settings   | connectivity, KDE Connect, volume, microphone, brightness, DND, no sleep, VPN, power profiles                                        |
 | Notifications    | freedesktop daemon, card stack, history, do not disturb                                                                              |
 | Menus            | TOML definitions, builtin and external sources, fuzzy search, per-menu CSS, launch history                                           |
 | App launcher     | the `apps` menu, custom entries in `apps.d/`, launch history in `app_usage.json`                                                     |

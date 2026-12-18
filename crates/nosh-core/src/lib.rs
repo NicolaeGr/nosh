@@ -30,6 +30,7 @@ pub mod power;
 pub mod power_profiles;
 mod service;
 pub mod session_lock;
+pub mod shell_settings;
 pub mod stats;
 pub mod tray;
 pub mod workspaces;
@@ -161,6 +162,10 @@ pub use session_lock::{
     SessionLockService, SessionLockSignal, SleepInhibitor, LOCK_MARKER_FILE,
 };
 pub use session_lock::{SessionLockCommand, SessionLockEvent};
+pub use shell_settings::{
+    load_default_settings, load_settings_overrides, save_settings_overrides, QuickToggle,
+    SettingsLayer, ShellSettings,
+};
 pub use stats::SystemStatsEvent;
 pub use stats::{
     cpu_percent, parse_cpu_stat, parse_meminfo, CpuTimes, MemoryInfo, ProcStatsSource, StatsSource,

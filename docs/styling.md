@@ -74,8 +74,14 @@ Notifications:
 Quick settings:
 
 - `.QuickSettingsBackground`, `.QuickSettingsCard`
+- `.QuickSettingsSettings`, `.QuickSettingsSession`
 - `.QuickToggle`, `.QuickToggleButton`, `.QuickToggleIcon`, `.QuickToggleName`, `.QuickToggleStatus`
 - `.QuickSlider`, `.SliderBlock`, `.SliderIcon`, `.SliderValue`
+
+Settings window:
+
+- `window.Settings`, `.SettingsContent`, `.SettingsHeading`, `.SettingsStatus`
+- `.SettingsReload`, `.SettingsCancel`, `.SettingsSave`
 
 Centre panel:
 

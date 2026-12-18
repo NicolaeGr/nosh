@@ -84,6 +84,11 @@ impl NoshPaths {
     pub fn notifications_store(&self) -> PathBuf {
         self.state_dir.join("notifications.json")
     }
+
+    /// What the settings window changed on top of `config.toml`.
+    pub fn settings_overrides(&self) -> PathBuf {
+        self.state_dir.join("settings.toml")
+    }
 }
 
 fn home<F>(lookup: &mut F) -> Result<PathBuf, PathError>
@@ -288,6 +293,10 @@ mod tests {
         assert_eq!(
             paths.notifications_store(),
             PathBuf::from("/home/nicolae/.local/state/nosh/notifications.json")
+        );
+        assert_eq!(
+            paths.settings_overrides(),
+            PathBuf::from("/home/nicolae/.local/state/nosh/settings.toml")
         );
     }
 

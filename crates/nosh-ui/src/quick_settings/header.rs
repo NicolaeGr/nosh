@@ -1,4 +1,5 @@
-//! The quick settings header: battery state and the session entry point.
+//! The quick settings header: battery state, the settings button, and the
+//! session entry point.
 
 use gtk::glib;
 use gtk::prelude::*;
@@ -11,6 +12,7 @@ pub struct Header {
     icon: gtk::Image,
     percent: gtk::Label,
     time: gtk::Label,
+    settings: gtk::Button,
     session: gtk::Button,
 }
 
@@ -34,6 +36,10 @@ impl Header {
         let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         spacer.set_hexpand(true);
 
+        let settings = gtk::Button::from_icon_name("emblem-system-symbolic");
+        settings.add_css_class("QuickSettingsSettings");
+        settings.set_tooltip_text(Some("Shell settings"));
+
         let session = gtk::Button::new();
         session.add_css_class("QuickSettingsSession");
         session.set_tooltip_text(Some("Session actions"));
@@ -47,6 +53,7 @@ impl Header {
 
         root.append(&battery);
         root.append(&spacer);
+        root.append(&settings);
         root.append(&session);
 
         let header = Self {
@@ -55,6 +62,7 @@ impl Header {
             icon,
             percent,
             time,
+            settings,
             session,
         };
         header.render(&BatteryModel::default());
@@ -63,6 +71,10 @@ impl Header {
 
     pub fn widget(&self) -> &gtk::Box {
         &self.root
+    }
+
+    pub fn settings_button(&self) -> &gtk::Button {
+        &self.settings
     }
 
     pub fn session_button(&self) -> &gtk::Button {

@@ -171,6 +171,11 @@ impl BluetoothPanel {
         self.code_entry.connect_activate(move |_| submit());
     }
 
+    /// Moves the page below another toggle row after the grid reflows.
+    pub fn set_after(&self, after: &impl IsA<gtk::Widget>) {
+        self.dropdown.set_after(after);
+    }
+
     pub fn is_open(&self) -> bool {
         self.dropdown.is_open()
     }

@@ -1,6 +1,6 @@
 //! The shell's windows and how core events reach them.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
@@ -25,6 +25,7 @@ use crate::notifications::{NotificationHistory, NotificationsWindow};
 use crate::polkit_prompt::PolkitPromptWindow;
 use crate::power_menu::PowerMenuWindow;
 use crate::quick_settings::QuickSettingsWindow;
+use crate::settings::SettingsWindow;
 use nosh_core::{MenuCommand, PolkitCommand};
 
 pub(super) struct Ui {
@@ -41,6 +42,9 @@ pub(super) struct Ui {
     notification_history: Rc<NotificationHistory>,
     notifications: Rc<NotificationsWindow>,
     indicator: Rc<ChangeIndicator>,
+    settings: Rc<SettingsWindow>,
+    /// Set when the shell should start again once it has quit.
+    reload: Rc<Cell<bool>>,
 }
 
 /// A session lock forbids mapping a new surface, so the passive overlays stay
@@ -55,7 +59,7 @@ fn set_passive_overlays_locked(
 }
 
 impl Ui {
-    pub(super) fn new(app: gtk::Application, core: Rc<Core>) -> Self {
+    pub(super) fn new(app: gtk::Application, core: Rc<Core>, reload: Rc<Cell<bool>>) -> Self {
         let indicator = Rc::new(ChangeIndicator::new(&app));
         let lock_screen = Rc::new(LockScreen::new(&app, Rc::clone(&core)));
         let notifications = Rc::new(NotificationsWindow::new(&app, Rc::clone(&core)));
@@ -74,6 +78,44 @@ impl Ui {
                 power_menu.open(monitor.flatten().as_ref());
             }));
         }
+        let (defaults, current, overrides) = load_settings();
+        quick_settings.set_hidden_toggles(&current.hidden_toggles);
+        notifications.set_position(current.notifications);
+
+        let settings = Rc::new(SettingsWindow::new(&app, defaults, current, overrides));
+        {
+            // Weak: the quick settings handler below holds the settings window.
+            let quick_settings = Rc::downgrade(&quick_settings);
+            let notifications = Rc::downgrade(&notifications);
+            settings.set_change_handler(Rc::new(move |changed| {
+                if let Some(quick_settings) = quick_settings.upgrade() {
+                    quick_settings.set_hidden_toggles(&changed.hidden_toggles);
+                }
+                if let Some(notifications) = notifications.upgrade() {
+                    notifications.set_position(changed.notifications);
+                }
+            }));
+        }
+        {
+            let weak_quick_settings = Rc::downgrade(&quick_settings);
+            let settings = Rc::clone(&settings);
+            quick_settings.set_settings_handler(Rc::new(move || {
+                if let Some(quick_settings) = weak_quick_settings.upgrade() {
+                    quick_settings.close();
+                }
+                settings.present();
+            }));
+        }
+        {
+            let app = app.downgrade();
+            let reload = Rc::clone(&reload);
+            settings.set_reload_handler(Rc::new(move || {
+                if let Some(app) = app.upgrade() {
+                    request_reload(&app, &reload);
+                }
+            }));
+        }
+
         let notification_history = Rc::new(NotificationHistory::new());
         let center_panel = Rc::new(CenterPanelWindow::new(
             &app,
@@ -94,6 +136,8 @@ impl Ui {
             notification_history,
             notifications,
             indicator,
+            settings,
+            reload,
         }
     }
 
@@ -389,6 +433,8 @@ impl Ui {
             StartupAction::Menu(id) => self.open_menu(&id),
             StartupAction::Session => self.open_power_menu(),
             StartupAction::QuickSettings => self.toggle_quick_settings(),
+            StartupAction::Settings => self.open_settings(),
+            StartupAction::Reload => request_reload(&self.app, &self.reload),
             StartupAction::Lock => self.lock(),
             StartupAction::Command(command) => self.core.send(command),
         }
@@ -408,6 +454,14 @@ impl Ui {
         }
         let monitor = self.active_monitor();
         self.power_menu.open(monitor.as_ref());
+    }
+
+    fn open_settings(&self) {
+        if self.lock_screen.is_locked() {
+            return;
+        }
+        self.quick_settings.close();
+        self.settings.present();
     }
 
     fn toggle_quick_settings(&self) {
@@ -435,6 +489,7 @@ impl Ui {
     fn lock(&self) {
         self.quick_settings.close();
         self.power_menu.close();
+        self.settings.close();
         // Closing the centre panel also sends `close` to the panel feed script.
         self.center_panel.close_now();
         let menus = self.menus.borrow_mut().close_all();
@@ -511,6 +566,42 @@ impl Ui {
             PowerEvent::Unavailable => self.power_menu.set_unavailable(),
         }
     }
+}
+
+/// The defaults from `config.toml`, the settings in effect with the saved
+/// overrides on top, and where the overrides are saved. A file that cannot be
+/// read is logged and left out.
+fn load_settings() -> (
+    nosh_core::ShellSettings,
+    nosh_core::ShellSettings,
+    Option<std::path::PathBuf>,
+) {
+    let paths = match nosh_core::NoshPaths::from_env() {
+        Ok(paths) => paths,
+        Err(error) => {
+            tracing::error!(%error, "the config paths could not be resolved");
+            return Default::default();
+        }
+    };
+    let defaults = nosh_core::load_default_settings(&paths.config()).unwrap_or_else(|error| {
+        tracing::error!(%error, "the settings in config.toml could not be loaded");
+        nosh_core::ShellSettings::default()
+    });
+    let overrides = paths.settings_overrides();
+    let layer = nosh_core::load_settings_overrides(&overrides).unwrap_or_else(|error| {
+        tracing::error!(%error, "the saved settings could not be loaded");
+        nosh_core::SettingsLayer::default()
+    });
+    let current = layer.over(&defaults);
+    (defaults, current, Some(overrides))
+}
+
+/// Quits the shell so that `app::run` starts it again. The restart keeps the
+/// process id, so a service manager sees no exit.
+fn request_reload(app: &gtk::Application, reload: &Cell<bool>) {
+    tracing::info!("reloading the shell");
+    reload.set(true);
+    app.quit();
 }
 
 /// Opens a local folder in the default file manager, with a token that lets

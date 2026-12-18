@@ -15,7 +15,7 @@
 </p>
 
 > [!NOTE]
-> nosh is at 0.2.23. I use it every day, but parts of it still need work. If something breaks, open an issue with your compositor, monitor layout, and the steps that led to it.
+> nosh is at 0.2.24. I use it every day, but parts of it still need work. If something breaks, open an issue with your compositor, monitor layout, and the steps that led to it.
 
 ## Why I built it
 
@@ -283,11 +283,12 @@ All paths resolve from the XDG base directories.
 | `$XDG_CONFIG_HOME/nosh/menus.toml`              | main menu definitions                |
 | `$XDG_CONFIG_HOME/nosh/menus.d/*.toml`          | drop-ins, loaded in file name order  |
 | `$XDG_CONFIG_HOME/nosh/apps.d/*.toml`           | custom app entries                   |
-| `$XDG_CONFIG_HOME/nosh/config.toml`             | general settings, such as the panel feed |
+| `$XDG_CONFIG_HOME/nosh/config.toml`             | default settings and the panel feed  |
 | `$XDG_CONFIG_HOME/nosh/style.css`               | user stylesheet                      |
 | `$XDG_CONFIG_HOME/nosh/menus.d/<id>.css`        | per-menu stylesheet                  |
 | `$XDG_DATA_HOME/nosh/app_usage.json`            | launch history                       |
 | `$XDG_STATE_HOME/nosh/notifications.json`       | notification store                   |
+| `$XDG_STATE_HOME/nosh/settings.toml`            | settings saved from the settings window |
 | `$XDG_CACHE_HOME/nosh/brightness/snapshot.json` | saved brightness for dim and restore |
 
 ### Menus
@@ -355,6 +356,24 @@ exec = "systemctl reboot"
 ```
 
 The `apps` source orders entries by launch history first and alphabetically after that. Typing `vscode` finds `Visual Studio Code`, and `shatdown` finds `Shutdown`, because the scorer accepts contiguous matches, one or two typos, and word-start subsequences.
+
+### Settings
+
+The gear button in the quick settings header, or `nosh settings`, opens a small settings window. It sets which corner notifications stack in and which quick settings toggles are shown; the rest close up. A change shows at once as a preview. Save keeps it and closes the window. Cancel, Escape, or closing the window goes back to what was saved.
+
+`config.toml` holds the defaults and nosh never writes it, so it can be linked from a dotfiles repository or the Nix store. Save stores only what differs from it in `$XDG_STATE_HOME/nosh/settings.toml`, which uses the same keys. Delete that file to go back to `config.toml`.
+
+```toml
+# ~/.config/nosh/config.toml
+[notifications]
+position = "top-right"        # top-left, top-right, bottom-left or bottom-right
+
+[quick_settings]
+# network, bluetooth, vpn, kdeconnect, power-profile, airplane, dnd, caffeine
+hidden = ["vpn", "airplane"]
+```
+
+The window floats on its own in Hyprland and sway because it has a fixed size. Its title is `nosh settings`, if you want a window rule for it.
 
 ### Panel feed
 
@@ -439,6 +458,8 @@ The menu engine treats this as any other external source: the command prints one
 | `nosh menu <id>`                                 | open a configured menu                      |
 | `nosh session`                                   | open the power menu on the active monitor   |
 | `nosh quick-settings`                            | toggle quick settings on the active monitor |
+| `nosh settings`                                  | open the settings window                    |
+| `nosh reload`                                    | restart the shell and read every config file again |
 | `nosh lock`                                      | lock every monitor                          |
 | `nosh volume-up`, `nosh volume-down`             | step the default sink by 0.05               |
 | `nosh volume-mute`                               | toggle the default sink                     |
@@ -446,6 +467,8 @@ The menu engine treats this as any other external source: the command prints one
 | `nosh brightness-up`, `nosh brightness-down`     | step the backlight by 5 percent             |
 | `nosh brightness-dim`, `nosh brightness-restore` | save, dim to 10 percent, and restore        |
 | `nosh monitor-cycle [target] [mode]`             | cycle a monitor through the layout presets  |
+
+Commands are forwarded to the running instance. `nosh reload`, and the Reload shell button in the settings window, stop the shell cleanly and start it again in the same process, so a systemd unit keeps tracking it. After a rebuild it starts the new binary. A lock held during the reload stays held.
 
 Commands are forwarded to the running instance. An unknown command prints a message; a forwarded command exits 0, so a keybind or script that calls an old command does not fail the session.
 

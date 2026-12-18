@@ -53,6 +53,25 @@ window.QuickSettings {
     font-size: 0.8125em;
 }
 
+.QuickSettingsSettings {
+    padding: 0.375em 0.5625em;
+    background-color: @bar_row;
+    border: 0.0625em solid transparent;
+    border-radius: 0.625em 0 0.625em 0;
+    box-shadow: none;
+    color: @bar_ink;
+}
+
+.QuickSettingsSettings:hover {
+    background-color: @bar_accent_soft;
+    border-right-color: alpha(@accent_bg_color, 0.7);
+    border-bottom-color: alpha(@accent_bg_color, 0.7);
+}
+
+.QuickSettingsSettings image {
+    -gtk-icon-size: 1em;
+}
+
 .QuickSettingsSession {
     padding: 0.375em 0.75em 0.375em 0.6875em;
     background-color: @bar_row;

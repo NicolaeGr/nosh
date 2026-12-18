@@ -2,9 +2,11 @@
 //!
 //! Controls whose core service does not exist yet stay visible and insensitive.
 //! Power profiles are a soft dependency, so that control hides when the daemon
-//! is missing.
+//! is missing. The settings can hide any control. The shown ones fill the
+//! rows two at a time, in a fixed order.
 
 use std::cell::{Cell, RefCell};
+use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 
 use gtk::prelude::*;
@@ -13,7 +15,7 @@ use nosh_core::kdeconnect::DaemonState;
 use nosh_core::{
     ssid_to_utf8, ActivationFailure, ActivationTarget, BluetoothModel, Core, IdleInhibitState,
     KdeConnectCommand, KdeConnectModel, NetworkModel, PairingPrompt, PowerProfile,
-    PowerProfilesModel,
+    PowerProfilesModel, QuickToggle,
 };
 
 use super::bluetooth::BluetoothPanel;
@@ -98,6 +100,11 @@ impl Pages {
 
 pub struct Toggles {
     root: gtk::Box,
+    /// The current rows of the grid, top to bottom.
+    rows: RefCell<Vec<gtk::Box>>,
+    hidden: RefCell<BTreeSet<QuickToggle>>,
+    /// The power profiles daemon is running, so its control may show.
+    power_present: Cell<bool>,
     core: Rc<Core>,
     airplane: Toggle,
     wifi: Toggle,
@@ -165,9 +172,6 @@ impl Toggles {
         kde.set_available(false, KDECONNECT_MISSING);
         dnd.set_available(false, "Notifications are not available yet");
         airplane.set_available(false, "Airplane mode is not available");
-
-        // Hidden until the daemon reports a state.
-        power.widget().set_visible(false);
 
         let row0 = toggle_row(&wifi, &bluetooth);
         let row1 = toggle_row(&vpn, &kde);
@@ -292,6 +296,10 @@ impl Toggles {
 
         let toggles = Self {
             root,
+            rows: RefCell::new(vec![row0, row1, row2, row3]),
+            hidden: RefCell::new(BTreeSet::new()),
+            // Hidden until the daemon reports a state.
+            power_present: Cell::new(false),
             core,
             airplane,
             wifi,
@@ -319,7 +327,94 @@ impl Toggles {
             power_model: RefCell::new(None),
         };
         toggles.render_idle_inhibit(&IdleInhibitState::default());
+        toggles.relayout();
         toggles
+    }
+
+    /// Hides the given controls and shows the rest.
+    pub fn set_hidden(&self, hidden: &BTreeSet<QuickToggle>) {
+        if *self.hidden.borrow() == *hidden {
+            return;
+        }
+        *self.hidden.borrow_mut() = hidden.clone();
+        self.relayout();
+    }
+
+    fn toggle(&self, id: QuickToggle) -> &Toggle {
+        match id {
+            QuickToggle::Network => &self.wifi,
+            QuickToggle::Bluetooth => &self.bluetooth,
+            QuickToggle::Vpn => &self.vpn,
+            QuickToggle::KdeConnect => &self.kdeconnect,
+            QuickToggle::PowerProfile => &self.power,
+            QuickToggle::Airplane => &self.airplane,
+            QuickToggle::DoNotDisturb => &self.dnd,
+            QuickToggle::Caffeine => &self.caffeine,
+        }
+    }
+
+    /// Rebuilds the rows from the controls that are shown, and moves each
+    /// page below the row of its control. Open pages close.
+    fn relayout(&self) {
+        let shown: Vec<QuickToggle> = {
+            let hidden = self.hidden.borrow();
+            QuickToggle::ALL
+                .into_iter()
+                .filter(|id| !hidden.contains(id))
+                .filter(|id| *id != QuickToggle::PowerProfile || self.power_present.get())
+                .collect()
+        };
+
+        for row in self.rows.borrow_mut().drain(..) {
+            while let Some(child) = row.first_child() {
+                row.remove(&child);
+            }
+            self.root.remove(&row);
+        }
+
+        let mut rows = Vec::new();
+        let mut row_of: HashMap<QuickToggle, gtk::Box> = HashMap::new();
+        for pair in shown.chunks(2) {
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            row.set_homogeneous(true);
+            for id in pair {
+                row.append(self.toggle(*id).widget());
+                row_of.insert(*id, row.clone());
+            }
+            self.root.insert_child_after(
+                &row,
+                rows.last()
+                    .map(|row: &gtk::Box| row.upcast_ref::<gtk::Widget>()),
+            );
+            rows.push(row);
+        }
+
+        // A page whose control is hidden never opens, but it still needs a
+        // place in the column.
+        let fallback: gtk::Widget = self.network_message.clone().upcast();
+        let after = |id: QuickToggle| -> gtk::Widget {
+            row_of
+                .get(&id)
+                .map(|row| row.clone().upcast())
+                .unwrap_or_else(|| fallback.clone())
+        };
+        self.network.set_after(&after(QuickToggle::Network));
+        self.vpn_page.set_after(&after(QuickToggle::Vpn));
+        self.bluetooth_page
+            .set_after(&after(QuickToggle::Bluetooth));
+        self.kdeconnect_page
+            .set_after(&after(QuickToggle::KdeConnect));
+        self.power_dropdown
+            .set_after(&after(QuickToggle::PowerProfile));
+
+        self.root.set_visible(!rows.is_empty());
+        *self.rows.borrow_mut() = rows;
+    }
+
+    fn set_power_present(&self, present: bool) {
+        if self.power_present.replace(present) != present {
+            self.relayout();
+        }
     }
 
     pub fn widget(&self) -> &gtk::Box {
@@ -376,14 +471,14 @@ impl Toggles {
     /// dependency rule for power profiles.
     pub fn render_power_profiles(&self, model: Option<&PowerProfilesModel>) {
         let Some(model) = model else {
-            self.power.widget().set_visible(false);
+            self.set_power_present(false);
             self.power_dropdown.set_open(false);
             self.power.set_on(false);
             *self.power_model.borrow_mut() = None;
             return;
         };
 
-        self.power.widget().set_visible(true);
+        self.set_power_present(true);
         self.power.set_available(true, "");
         self.power.set_icon(&model.active.icon_name());
         self.power.set_status(model.active.label());

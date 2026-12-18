@@ -6,7 +6,6 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use zbus::OwnedVariant;
 
-use crate::monitors::Corner;
 use crate::monitors::MonitorPolicy;
 
 pub const SERVER_NAME: &str = "nosh";
@@ -166,7 +165,6 @@ pub struct NotificationSettings {
     /// How long a popup stays when its application leaves that to the server.
     pub default_timeout: Duration,
     pub max_visible: usize,
-    pub position: Corner,
     pub monitor_policy: MonitorPolicy,
 }
 
@@ -176,7 +174,6 @@ impl Default for NotificationSettings {
             dont_disturb: false,
             default_timeout: Duration::from_secs(5),
             max_visible: 3,
-            position: Corner::TopRight,
             monitor_policy: MonitorPolicy::Farthest,
         }
     }

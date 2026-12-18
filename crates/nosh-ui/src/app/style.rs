@@ -12,6 +12,7 @@ const NOTIFICATIONS_STYLE: &str = include_str!("../../resources/notifications.cs
 const CENTER_PANEL_STYLE: &str = include_str!("../../resources/center_panel.css");
 const POWER_MENU_STYLE: &str = include_str!("../../resources/power_menu.css");
 const LOCK_SCREEN_STYLE: &str = include_str!("../../resources/lock_screen.css");
+const SETTINGS_STYLE: &str = include_str!("../../resources/settings.css");
 
 thread_local! {
     static USER_STYLE: RefCell<Option<UserStyle>> = const { RefCell::new(None) };
@@ -71,7 +72,7 @@ pub(super) fn install_css() {
 
 fn builtin_style() -> String {
     format!(
-        "{STYLE}\n{MENU_STYLE}\n{QUICK_SETTINGS_STYLE}\n{NOTIFICATIONS_STYLE}\n{CENTER_PANEL_STYLE}\n{POWER_MENU_STYLE}\n{LOCK_SCREEN_STYLE}"
+        "{STYLE}\n{MENU_STYLE}\n{QUICK_SETTINGS_STYLE}\n{NOTIFICATIONS_STYLE}\n{CENTER_PANEL_STYLE}\n{POWER_MENU_STYLE}\n{LOCK_SCREEN_STYLE}\n{SETTINGS_STYLE}"
     )
 }
 

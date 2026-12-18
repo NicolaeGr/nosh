@@ -26,6 +26,7 @@ use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use nosh_core::{
     ActivationFailure, AudioModel, BatteryModel, BluetoothModel, BrightnessDevice, Core,
     IdleInhibitState, KdeConnectModel, NetworkModel, PairingPrompt, PowerProfilesModel,
+    QuickToggle,
 };
 
 use header::Header;
@@ -46,6 +47,7 @@ struct Inner {
     sliders: Rc<Sliders>,
     monitor: RefCell<Option<gdk::Monitor>>,
     session_handler: RefCell<Option<Rc<dyn Fn()>>>,
+    settings_handler: RefCell<Option<Rc<dyn Fn()>>>,
 }
 
 impl QuickSettingsWindow {
@@ -97,6 +99,7 @@ impl QuickSettingsWindow {
             sliders,
             monitor: RefCell::new(None),
             session_handler: RefCell::new(None),
+            settings_handler: RefCell::new(None),
         });
 
         {
@@ -104,6 +107,17 @@ impl QuickSettingsWindow {
             let session = inner.header.session_button().clone();
             session.connect_clicked(move |_| {
                 let handler = inner.session_handler.borrow().clone();
+                if let Some(handler) = handler {
+                    handler();
+                }
+            });
+        }
+
+        {
+            let inner = Rc::clone(&inner);
+            let settings = inner.header.settings_button().clone();
+            settings.connect_clicked(move |_| {
+                let handler = inner.settings_handler.borrow().clone();
                 if let Some(handler) = handler {
                     handler();
                 }
@@ -176,6 +190,16 @@ impl QuickSettingsWindow {
     /// Runs when the header's session button is pressed.
     pub fn set_session_handler(&self, handler: Rc<dyn Fn()>) {
         *self.inner.session_handler.borrow_mut() = Some(handler);
+    }
+
+    /// Runs when the header's settings button is pressed.
+    pub fn set_settings_handler(&self, handler: Rc<dyn Fn()>) {
+        *self.inner.settings_handler.borrow_mut() = Some(handler);
+    }
+
+    /// Hides the given toggles and shows the rest.
+    pub fn set_hidden_toggles(&self, hidden: &std::collections::BTreeSet<QuickToggle>) {
+        self.inner.toggles.set_hidden(hidden);
     }
 
     pub fn close(&self) {

@@ -1,0 +1,17 @@
+/*
+ * The settings window. It is an ordinary toplevel, so it keeps the GTK
+ * theme and only sets its spacing here.
+ */
+
+window.Settings .SettingsContent {
+    padding: 18px;
+}
+
+window.Settings .SettingsStatus {
+    color: @error_color;
+    font-size: 0.9em;
+}
+
+window.Settings .SettingsHeading {
+    font-weight: bold;
+}

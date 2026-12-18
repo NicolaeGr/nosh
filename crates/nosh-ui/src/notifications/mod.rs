@@ -54,6 +54,8 @@ struct Inner {
     /// back by do not disturb or the lock screen.
     queued: RefCell<VecDeque<Notification>>,
     monitor: RefCell<Option<String>>,
+    /// The corner the cards stack in, from the shell settings.
+    position: Cell<Corner>,
     dnd: Cell<bool>,
     locked: Cell<bool>,
     self_weak: RefCell<Weak<Inner>>,
@@ -90,6 +92,7 @@ impl NotificationsWindow {
             cards: RefCell::new(HashMap::new()),
             queued: RefCell::new(VecDeque::new()),
             monitor: RefCell::new(None),
+            position: Cell::new(Corner::TopRight),
             dnd: Cell::new(false),
             locked: Cell::new(false),
             self_weak: RefCell::new(Weak::new()),
@@ -127,6 +130,17 @@ impl NotificationsWindow {
 
     pub fn set_layout(&self, layout: &MonitorLayout) {
         *self.inner.layout.borrow_mut() = layout.clone();
+        self.inner.sync_placement();
+    }
+
+    /// Moves the cards to another corner, which may pick another monitor.
+    pub fn set_position(&self, corner: Corner) {
+        if self.inner.position.replace(corner) == corner {
+            return;
+        }
+        // The corner rule may choose the same output for the new corner, so
+        // forget it and let the placement move the surface either way.
+        self.inner.monitor.borrow_mut().take();
         self.inner.sync_placement();
     }
 
@@ -335,7 +349,7 @@ impl Inner {
     /// is hidden before `set_monitor` and presented again, so the layer surface
     /// is recreated on the new output.
     fn sync_placement(&self) {
-        apply_anchors(&self.window, self.settings.borrow().position);
+        apply_anchors(&self.window, self.position.get());
         let Some((monitor, connector)) = self.target_monitor() else {
             return;
         };
@@ -359,7 +373,7 @@ impl Inner {
         let (connector, geometry) = {
             let settings = self.settings.borrow();
             let layout = self.layout.borrow();
-            match select_monitor(&layout, settings.position, &settings.monitor_policy) {
+            match select_monitor(&layout, self.position.get(), &settings.monitor_policy) {
                 Some(model) => (
                     Some(model.connector().to_string()),
                     Some((

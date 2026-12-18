@@ -16,7 +16,8 @@ use gtk4 as gtk;
 pub(crate) struct Dropdown {
     revealer: gtk::Revealer,
     container: gtk::Box,
-    after: gtk::Widget,
+    /// The row the dropdown opens below. It moves when the grid reflows.
+    after: Rc<RefCell<gtk::Widget>>,
     indicator: Option<gtk::Button>,
     open: Rc<Cell<bool>>,
     /// The pending removal of the collapsed revealer.
@@ -39,7 +40,7 @@ impl Dropdown {
         Self {
             revealer,
             container: container.clone(),
-            after: after.clone().upcast(),
+            after: Rc::new(RefCell::new(after.clone().upcast())),
             indicator: indicator.cloned(),
             open: Rc::new(Cell::new(false)),
             removal: Rc::default(),
@@ -48,6 +49,24 @@ impl Dropdown {
 
     pub fn set_child(&self, child: &impl IsA<gtk::Widget>) {
         self.revealer.set_child(Some(child));
+    }
+
+    /// Moves the dropdown below another row. It closes at once, without the
+    /// animation, since its old place may be gone.
+    pub fn set_after(&self, after: &impl IsA<gtk::Widget>) {
+        *self.after.borrow_mut() = after.clone().upcast();
+        if let Some(removal) = self.removal.borrow_mut().take() {
+            removal.remove();
+        }
+        if let Some(indicator) = &self.indicator {
+            indicator.remove_css_class("is-open");
+        }
+        self.open.set(false);
+        self.revealer.set_reveal_child(false);
+        self.revealer.set_visible(false);
+        if self.revealer.parent().is_some() {
+            self.revealer.unparent();
+        }
     }
 
     pub fn is_open(&self) -> bool {
@@ -74,7 +93,7 @@ impl Dropdown {
         if open {
             if self.revealer.parent().is_none() {
                 self.container
-                    .insert_child_after(&self.revealer, Some(&self.after));
+                    .insert_child_after(&self.revealer, Some(&*self.after.borrow()));
             }
             self.revealer.set_visible(true);
             self.revealer.set_reveal_child(true);

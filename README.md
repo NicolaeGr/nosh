@@ -15,7 +15,7 @@
 </p>
 
 > [!NOTE]
-> nosh is at 0.2.24. I use it every day, but parts of it still need work. If something breaks, open an issue with your compositor, monitor layout, and the steps that led to it.
+> nosh is at 0.2.25. I use it every day, but parts of it still need work. If something breaks, open an issue with your compositor, monitor layout, and the steps that led to it.
 
 ## Why I built it
 
@@ -439,6 +439,7 @@ The menu engine treats this as any other external source: the command prints one
 | `nosh menu <id>`                                 | open a configured menu                      |
 | `nosh session`                                   | open the power menu on the active monitor   |
 | `nosh quick-settings`                            | toggle quick settings on the active monitor |
+| `nosh reload`                                    | restart the shell and reread config files   |
 | `nosh lock`                                      | lock every monitor                          |
 | `nosh volume-up`, `nosh volume-down`             | step the default sink by 0.05               |
 | `nosh volume-mute`                               | toggle the default sink                     |
@@ -447,7 +448,7 @@ The menu engine treats this as any other external source: the command prints one
 | `nosh brightness-dim`, `nosh brightness-restore` | save, dim to 10 percent, and restore        |
 | `nosh monitor-cycle [target] [mode]`             | cycle a monitor through the layout presets  |
 
-Commands are forwarded to the running instance. An unknown command prints a message; a forwarded command exits 0, so a keybind or script that calls an old command does not fail the session.
+Commands are forwarded to the running instance. `nosh reload` stops the shell cleanly and starts it again in the same process, so a systemd unit keeps tracking it. After a rebuild it starts the new binary. A lock held during the reload stays held. An unknown command prints a message; a forwarded command exits 0, so a keybind or script that calls an old command does not fail the session.
 
 ## Architecture
 

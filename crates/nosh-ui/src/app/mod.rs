@@ -5,7 +5,7 @@ mod state;
 mod style;
 mod ui;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::error::Error;
 use std::rc::Rc;
 
@@ -37,12 +37,15 @@ pub fn run(arguments: Vec<std::ffi::OsString>) -> Result<u8, Box<dyn Error>> {
 
     let pending: Rc<RefCell<Vec<StartupAction>>> = Rc::new(RefCell::new(Vec::new()));
     let ui_slot: Rc<RefCell<Option<Rc<Ui>>>> = Rc::new(RefCell::new(None));
+    let reload = Rc::new(Cell::new(false));
 
     app.connect_startup(|_| install_css());
 
     // Every way of quitting ends here, before GTK destroys the windows.
     {
         let ui_slot = Rc::clone(&ui_slot);
+        let reload = Rc::clone(&reload);
+        let arguments = arguments.clone();
         app.connect_shutdown(move |_| {
             let Some(ui) = ui_slot.borrow_mut().take() else {
                 return;
@@ -53,6 +56,9 @@ pub fn run(arguments: Vec<std::ffi::OsString>) -> Result<u8, Box<dyn Error>> {
                 // compositor keeps it locked when the client just goes away,
                 // and the next start takes the lock over.
                 tracing::info!("quitting while locked; the session stays locked");
+                if reload.get() {
+                    restart(&arguments);
+                }
                 std::process::exit(0);
             }
         });
@@ -66,10 +72,12 @@ pub fn run(arguments: Vec<std::ffi::OsString>) -> Result<u8, Box<dyn Error>> {
         app.connect_command_line(move |app, command_line| {
             if let Some(action) = startup_action(&command_line.arguments()) {
                 // Before the first activation there is no UI yet; the action
-                // waits until there is.
+                // waits until there is. A reload with no shell running is
+                // just the start that is about to happen.
                 let ui = ui_slot.borrow().clone();
                 match ui {
                     Some(ui) => ui.perform(action),
+                    None if action == StartupAction::Reload => {}
                     None => pending.borrow_mut().push(action),
                 }
             }
@@ -81,6 +89,7 @@ pub fn run(arguments: Vec<std::ffi::OsString>) -> Result<u8, Box<dyn Error>> {
     {
         let ui_slot = Rc::clone(&ui_slot);
         let pending = Rc::clone(&pending);
+        let reload = Rc::clone(&reload);
         app.connect_activate(move |app| {
             if ui_slot.borrow().is_some() {
                 return;
@@ -105,7 +114,7 @@ pub fn run(arguments: Vec<std::ffi::OsString>) -> Result<u8, Box<dyn Error>> {
             };
             let events = core.subscribe();
 
-            let ui = Rc::new(Ui::new(app.clone(), Rc::clone(&core)));
+            let ui = Rc::new(Ui::new(app.clone(), Rc::clone(&core), Rc::clone(&reload)));
             ui.connect_handlers();
             {
                 let weak = Rc::downgrade(&ui);
@@ -155,7 +164,72 @@ pub fn run(arguments: Vec<std::ffi::OsString>) -> Result<u8, Box<dyn Error>> {
         });
     }
 
-    Ok(app.run_with_args_os(&arguments).into())
+    let code = app.run_with_args_os(&arguments);
+    if reload.get() {
+        restart(&arguments);
+    }
+    Ok(code.into())
+}
+
+/// Replaces this process with a fresh nosh, which reads every config file
+/// again. The process id stays, so a systemd unit keeps tracking it. Only the
+/// flags are passed on: the command that started this instance has run.
+///
+/// Returns only when the new program could not be started.
+fn restart(arguments: &[std::ffi::OsString]) {
+    use std::os::unix::process::CommandExt;
+
+    // Hand the application name back before the new image asks for it, so it
+    // cannot find the name still held and act as a second instance.
+    release_application_name();
+
+    let program = arguments
+        .first()
+        .cloned()
+        .unwrap_or_else(|| std::ffi::OsString::from("nosh"));
+    let flags: Vec<&std::ffi::OsString> = arguments
+        .iter()
+        .skip(1)
+        .take_while(|argument| argument.to_str().is_none_or(|word| word.starts_with('-')))
+        .collect();
+
+    tracing::info!(program = %program.to_string_lossy(), "restarting");
+    // argv[0] is the path the shell was started with: after a rebuild it
+    // names the new binary, and a wrapper script runs again. A bare name is
+    // looked up on PATH.
+    let error = std::process::Command::new(&program).args(&flags).exec();
+    tracing::warn!(%error, "restarting through argv[0] failed, trying this executable");
+    match std::env::current_exe() {
+        Ok(executable) => {
+            let error = std::process::Command::new(executable)
+                .arg0(&program)
+                .args(&flags)
+                .exec();
+            tracing::error!(%error, "the shell could not restart");
+        }
+        Err(error) => tracing::error!(%error, "the shell could not restart"),
+    }
+}
+
+fn release_application_name() {
+    let Ok(bus) =
+        gtk::gio::bus_get_sync(gtk::gio::BusType::Session, None::<&gtk::gio::Cancellable>)
+    else {
+        return;
+    };
+    if let Err(error) = bus.call_sync(
+        Some("org.freedesktop.DBus"),
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus",
+        "ReleaseName",
+        Some(&(APP_ID,).to_variant()),
+        None,
+        gtk::gio::DBusCallFlags::NONE,
+        1000,
+        None::<&gtk::gio::Cancellable>,
+    ) {
+        tracing::warn!(%error, "the application name could not be released");
+    }
 }
 
 /// Quits cleanly when the session manager or a terminal stops the shell, so

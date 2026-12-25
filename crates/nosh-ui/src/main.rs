@@ -70,8 +70,8 @@ fn validate_words(words: &[&str]) -> Result<(), String> {
             Some(id) if !id.is_empty() => Ok(()),
             _ => Err("menu needs an id: nosh menu <id>".to_string()),
         },
-        "session" | "quick-settings" | "lock" | "volume-up" | "volume-down" | "volume-mute"
-        | "mic-mute" | "brightness-up" | "brightness-down" => Ok(()),
+        "session" | "quick-settings" | "reload" | "lock" | "volume-up" | "volume-down"
+        | "volume-mute" | "mic-mute" | "brightness-up" | "brightness-down" => Ok(()),
         "brightness-dim" | "brightness-restore" => match rest.first() {
             Some(reason) if nosh_core::DimReason::parse(reason).is_none() => Err(format!(
                 "unknown dim reason: {reason} (expected idle, lock, sleep or manual)"

@@ -1,6 +1,6 @@
 //! The shell's windows and how core events reach them.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
@@ -41,6 +41,8 @@ pub(super) struct Ui {
     notification_history: Rc<NotificationHistory>,
     notifications: Rc<NotificationsWindow>,
     indicator: Rc<ChangeIndicator>,
+    /// Set when the shell should start again once it has quit.
+    reload: Rc<Cell<bool>>,
 }
 
 /// A session lock forbids mapping a new surface, so the passive overlays stay
@@ -55,7 +57,7 @@ fn set_passive_overlays_locked(
 }
 
 impl Ui {
-    pub(super) fn new(app: gtk::Application, core: Rc<Core>) -> Self {
+    pub(super) fn new(app: gtk::Application, core: Rc<Core>, reload: Rc<Cell<bool>>) -> Self {
         let indicator = Rc::new(ChangeIndicator::new(&app));
         let lock_screen = Rc::new(LockScreen::new(&app, Rc::clone(&core)));
         let notifications = Rc::new(NotificationsWindow::new(&app, Rc::clone(&core)));
@@ -94,6 +96,7 @@ impl Ui {
             notification_history,
             notifications,
             indicator,
+            reload,
         }
     }
 
@@ -389,6 +392,7 @@ impl Ui {
             StartupAction::Menu(id) => self.open_menu(&id),
             StartupAction::Session => self.open_power_menu(),
             StartupAction::QuickSettings => self.toggle_quick_settings(),
+            StartupAction::Reload => request_reload(&self.app, &self.reload),
             StartupAction::Lock => self.lock(),
             StartupAction::Command(command) => self.core.send(command),
         }
@@ -511,6 +515,14 @@ impl Ui {
             PowerEvent::Unavailable => self.power_menu.set_unavailable(),
         }
     }
+}
+
+/// Quits the shell so that `app::run` starts it again. The restart keeps the
+/// process id, so a service manager sees no exit.
+fn request_reload(app: &gtk::Application, reload: &Cell<bool>) {
+    tracing::info!("reloading the shell");
+    reload.set(true);
+    app.quit();
 }
 
 /// Opens a local folder in the default file manager, with a token that lets

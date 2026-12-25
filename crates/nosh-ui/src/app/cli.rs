@@ -11,6 +11,8 @@ pub(super) enum StartupAction {
     Menu(String),
     Session,
     QuickSettings,
+    /// Restart the running shell, which reads every config file again.
+    Reload,
     Lock,
     Command(Command),
 }
@@ -44,6 +46,7 @@ pub(super) fn startup_action(arguments: &[std::ffi::OsString]) -> Option<Startup
         "menu" => StartupAction::Menu(rest.first()?.to_string()),
         "session" => StartupAction::Session,
         "quick-settings" => StartupAction::QuickSettings,
+        "reload" => StartupAction::Reload,
         "lock" => StartupAction::Lock,
         "volume-up" => StartupAction::command(AudioCommand::StepVolume(VOLUME_STEP)),
         "volume-down" => StartupAction::command(AudioCommand::StepVolume(-VOLUME_STEP)),
@@ -97,6 +100,14 @@ mod tests {
         assert_eq!(
             startup_action(&arguments(&["quick-settings"])),
             Some(StartupAction::QuickSettings)
+        );
+    }
+
+    #[test]
+    fn the_command_line_reloads() {
+        assert_eq!(
+            startup_action(&arguments(&["reload"])),
+            Some(StartupAction::Reload)
         );
     }
 
@@ -199,6 +210,7 @@ mod tests {
         for command in [
             "session",
             "quick-settings",
+            "reload",
             "lock",
             "volume-up",
             "volume-down",

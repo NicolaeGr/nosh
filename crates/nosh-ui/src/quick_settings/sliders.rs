@@ -159,6 +159,10 @@ struct SliderBlock {
     kind: EndpointKind,
     core: Rc<Core>,
     root: gtk::Box,
+    /// The default device's name, or the block's name without one.
+    title: gtk::Label,
+    /// "Audio" or "Microphone".
+    name: String,
     icon: gtk::Image,
     mute: gtk::Button,
     slider: LevelSlider,
@@ -181,6 +185,9 @@ impl SliderBlock {
         label.add_css_class("SliderBlockName");
         label.set_xalign(0.0);
         label.set_hexpand(true);
+        // A long device name must not widen the card.
+        label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        label.set_width_chars(1);
         let expand = gtk::Button::new();
         expand.add_css_class("SliderBlockExpand");
         expand.set_child(Some(&gtk::Image::from_icon_name("pan-down-symbolic")));
@@ -233,6 +240,8 @@ impl SliderBlock {
             kind,
             core,
             root,
+            title: label,
+            name: name.to_string(),
             icon,
             mute,
             slider,
@@ -264,6 +273,10 @@ impl SliderBlock {
     fn render(&self, model: &AudioModel) {
         match model.default_for(self.kind) {
             Some(endpoint) => {
+                let device = endpoint_name(endpoint);
+                self.title.set_text(&device);
+                self.title
+                    .set_tooltip_text(Some(&format!("{}: {device}", self.name)));
                 self.slider.scale().set_sensitive(true);
                 self.mute.set_sensitive(true);
                 self.mute
@@ -276,6 +289,8 @@ impl SliderBlock {
                 )));
             }
             None => {
+                self.title.set_text(&self.name);
+                self.title.set_tooltip_text(None);
                 self.slider.scale().set_sensitive(false);
                 self.mute.set_sensitive(false);
                 self.mute.set_tooltip_text(Some("Mute"));

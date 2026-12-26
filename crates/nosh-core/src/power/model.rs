@@ -1,6 +1,3 @@
-//! The session actions and what logind reports for them.
-
-/// One session action from the power menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PowerAction {
     Shutdown,
@@ -11,7 +8,6 @@ pub enum PowerAction {
 }
 
 impl PowerAction {
-    /// Every action in menu order.
     pub const ALL: [Self; 5] = [
         Self::Logout,
         Self::Suspend,
@@ -30,7 +26,6 @@ impl PowerAction {
         }
     }
 
-    /// A short line under the label.
     pub fn hint(self) -> &'static str {
         match self {
             Self::Shutdown => "Shut down",
@@ -51,7 +46,6 @@ impl PowerAction {
         }
     }
 
-    /// Whether the action ends the session, which loses unsaved work.
     pub fn is_destructive(self) -> bool {
         matches!(self, Self::Shutdown | Self::Reboot | Self::Logout)
     }
@@ -73,12 +67,9 @@ impl PowerAction {
     }
 }
 
-/// Which actions logind accepts on this machine.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PowerModel {
     pub supported: Vec<PowerAction>,
-    /// Actions logind answers with `challenge`: polkit asks for a password
-    /// when the action is sent.
     pub requires_auth: Vec<PowerAction>,
 }
 
@@ -96,21 +87,15 @@ impl PowerModel {
     }
 }
 
-/// The power menu actions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PowerEvent {
-    /// Which actions logind accepts on this machine.
     Snapshot(PowerModel),
-    /// An action was sent to logind.
     ActionStarted(PowerAction),
-    /// logind accepted the action. The session may end before the UI sees it.
     ActionCompleted(PowerAction),
-    /// logind rejected the action or the call failed.
     ActionFailed {
         action: PowerAction,
         message: String,
     },
-    /// logind is missing or the system bus is down.
     Unavailable,
 }
 

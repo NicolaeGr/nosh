@@ -1,5 +1,3 @@
-//! Atomic persistence for the brightness snapshot.
-
 use std::path::Path;
 
 use tokio::io::AsyncWriteExt;
@@ -7,7 +5,6 @@ use tokio::io::AsyncWriteExt;
 use crate::brightness::model::BrightnessSnapshotFile;
 use crate::error::BrightnessError;
 
-/// Reads a snapshot. A missing file is `None`, not an error.
 pub async fn load(path: &Path) -> Result<Option<BrightnessSnapshotFile>, BrightnessError> {
     match tokio::fs::read_to_string(path).await {
         Ok(text) => serde_json::from_str(&text).map(Some).map_err(|error| {
@@ -21,8 +18,6 @@ pub async fn load(path: &Path) -> Result<Option<BrightnessSnapshotFile>, Brightn
     }
 }
 
-/// Writes a snapshot through a temporary file in the same directory and renames
-/// it over the destination.
 pub async fn save(path: &Path, snapshot: &BrightnessSnapshotFile) -> Result<(), BrightnessError> {
     if let Some(parent) = path.parent() {
         tokio::fs::create_dir_all(parent).await.map_err(|error| {
@@ -56,7 +51,6 @@ pub async fn save(path: &Path, snapshot: &BrightnessSnapshotFile) -> Result<(), 
     })
 }
 
-/// Removes a snapshot after a successful restore.
 pub async fn remove(path: &Path) -> Result<(), BrightnessError> {
     match tokio::fs::remove_file(path).await {
         Ok(()) => Ok(()),
@@ -68,7 +62,6 @@ pub async fn remove(path: &Path) -> Result<(), BrightnessError> {
     }
 }
 
-/// Current UNIX time in seconds, for the snapshot header.
 pub fn now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

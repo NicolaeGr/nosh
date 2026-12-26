@@ -8,7 +8,6 @@ use crate::audio::model::{AudioModel, EndpointKind};
 use crate::error::BackendError;
 
 bitflags! {
-    /// What an audio backend supports.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
     pub struct AudioCapabilities: u8 {
         const READ = 1 << 0;
@@ -18,18 +17,14 @@ bitflags! {
 }
 
 impl AudioCapabilities {
-    /// Read and watch, the minimum needed to publish a model.
     pub const OBSERVE: Self = Self::READ.union(Self::WATCH);
 }
 
-/// A change reported by a running backend.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AudioBackendEvent {
-    /// Sinks, sources, defaults, volume, or mute changed.
     Changed,
 }
 
-/// One implementation of audio reading, watching, and writing.
 #[async_trait]
 pub trait AudioBackend: Send + Sync {
     fn name(&self) -> &'static str;
@@ -39,7 +34,6 @@ pub trait AudioBackend: Send + Sync {
 
     async fn read(&self) -> Result<AudioModel, BackendError>;
 
-    /// Runs until the connection fails or the event receiver closes.
     async fn watch(&self, events: Sender<AudioBackendEvent>) -> Result<(), BackendError>;
 
     async fn set_volume(
@@ -85,11 +79,9 @@ pub struct ResolvedAudio {
     pub backend: AudioBackendRef,
     pub name: &'static str,
     pub capabilities: AudioCapabilities,
-    /// Position in the candidate list. Zero is the most specific backend.
     pub priority: usize,
 }
 
-/// Tries audio candidates from most specific to most generic.
 pub async fn resolve_audio(
     feature: &'static str,
     candidates: Vec<AudioCandidate>,

@@ -163,14 +163,9 @@ async fn subject(connection: &zbus::Connection) -> (String, HashMap<String, Owne
     ("unix-process".to_string(), details)
 }
 
-/// The start time of this process, read from `/proc/self/stat` field 22.
-///
-/// polkit stores the raw clock ticks and rejects a process subject without it.
 fn process_start_time() -> Option<u64> {
     let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
-    // Only the command name can hold a `)`, so the fields after it split cleanly.
     let fields: Vec<&str> = stat.rsplit_once(')')?.1.split_whitespace().collect();
-    // The first value after the command name is field 3, so field 22 is index 19.
     fields.get(19)?.parse().ok()
 }
 
@@ -183,22 +178,17 @@ struct AuthenticationAgentInterface {
     requests: Sender<AgentRequest>,
 }
 
-/// The errors the agent returns to polkitd.
 #[derive(Debug, zbus::DBusError)]
 #[zbus(prefix = "org.freedesktop.PolicyKit1.Error")]
 enum AgentError {
     #[zbus(error)]
     ZBus(zbus::Error),
-    /// The request was refused before a prompt was shown.
     Failed(String),
-    /// The user dismissed the prompt. polkitd records the request as
-    /// dismissed rather than as a failed attempt.
     Cancelled(String),
 }
 
 #[interface(name = "org.freedesktop.PolicyKit1.AuthenticationAgent")]
 impl AuthenticationAgentInterface {
-    // The arguments are the D-Bus method signature and cannot be grouped.
     #[allow(clippy::too_many_arguments)]
     async fn begin_authentication(
         &self,
@@ -246,8 +236,6 @@ impl AuthenticationAgentInterface {
             username: username.clone().unwrap_or_default(),
         };
 
-        // Register the request before anything else, so a cancel that arrives
-        // while the helper starts finds it.
         let (responses, passwords) = async_channel::bounded(1);
         let (start, started) = oneshot::channel();
         if self
@@ -284,8 +272,6 @@ impl AuthenticationAgentInterface {
                 message,
             })
             .await;
-        // polkitd reads the result from the helper, so a failed attempt is
-        // not an error of the call.
         Ok(())
     }
 
@@ -305,18 +291,15 @@ impl AuthenticationAgentInterface {
     }
 }
 
-/// How one helper session ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Outcome {
     Success,
     Failed(String),
-    /// polkitd or the user cancelled. The helper is dropped and killed.
     Cancelled,
 }
 
 const HELPER_STOPPED: &str = "The authentication helper stopped";
 
-/// Waits until the card shows the request, then runs one helper session.
 async fn authenticate(
     requests: &Sender<AgentRequest>,
     cookie: &str,
@@ -324,8 +307,6 @@ async fn authenticate(
     passwords: &Receiver<Secret>,
     started: oneshot::Receiver<()>,
 ) -> Outcome {
-    // The service drops the start sender when the request is cancelled while
-    // it waits in the queue.
     if started.await.is_err() {
         return Outcome::Cancelled;
     }
@@ -340,8 +321,6 @@ async fn authenticate(
             return Outcome::Failed("The authentication helper is not available".to_string());
         }
     };
-    // The helper is dropped on return, which kills a spawned helper and closes
-    // the socket of a socket-activated one.
     drive(&mut helper, cookie, requests, passwords).await
 }
 
@@ -357,8 +336,6 @@ async fn drive(
     requests: &Sender<AgentRequest>,
     passwords: &Receiver<Secret>,
 ) -> Outcome {
-    // The card takes input as soon as it opens, which can be before PAM asks.
-    // Such a password waits for the first secret prompt.
     let mut early: Option<Secret> = None;
     loop {
         let message = tokio::select! {
@@ -380,7 +357,6 @@ async fn drive(
         let error = matches!(message, HelperMessage::Error(_));
         match message {
             HelperMessage::Prompt { text, echo } => {
-                // A visible prompt asks for something other than a password.
                 let waiting = if echo { None } else { early.take() };
                 early = None;
                 let password = match waiting {
@@ -394,8 +370,6 @@ async fn drive(
                         if requests.send(question).await.is_err() {
                             return Outcome::Cancelled;
                         }
-                        // PAM blocks for the answer, so a message from the
-                        // helper here means the session is already over.
                         tokio::select! {
                             biased;
                             answer = passwords.recv() => match answer {
@@ -426,7 +400,6 @@ async fn drive(
     }
 }
 
-/// The outcome of a helper that spoke while it should have been waiting.
 fn finished(message: Option<HelperMessage>) -> Outcome {
     match message {
         Some(HelperMessage::Success) => Outcome::Success,
@@ -435,8 +408,6 @@ fn finished(message: Option<HelperMessage>) -> Outcome {
     }
 }
 
-/// Whether the caller of a D-Bus method is polkitd, the current owner of the
-/// `org.freedesktop.PolicyKit1` bus name.
 async fn sender_is_polkit(connection: &zbus::Connection, header: &Header<'_>) -> bool {
     let Some(sender) = header.sender() else {
         return false;
@@ -458,8 +429,6 @@ async fn sender_is_polkit(connection: &zbus::Connection, header: &Header<'_>) ->
     }
 }
 
-/// Unique names are never reused on a bus, so a match means the caller is the
-/// process that owns the name right now.
 fn is_owner(sender: &UniqueName<'_>, owner: &UniqueName<'_>) -> bool {
     sender == owner
 }
@@ -505,7 +474,6 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, ReadHalf, WriteHalf};
 
-    /// The helper's end of a fake helper session.
     struct FakeHelper {
         lines: BufReader<ReadHalf<DuplexStream>>,
         writer: WriteHalf<DuplexStream>,
@@ -609,7 +577,6 @@ mod tests {
     async fn a_password_typed_before_the_prompt_answers_it() {
         let mut h = harness();
         h.answers.send(Secret::new("early")).await.unwrap();
-        // Let drive take the early answer before PAM asks.
         while !h.answers.is_empty() {
             tokio::task::yield_now().await;
         }
@@ -617,7 +584,6 @@ mod tests {
         assert_eq!(h.helper.hear().await, "early");
         h.helper.say("SUCCESS").await;
         assert_eq!(h.outcome.await.unwrap(), Outcome::Success);
-        // No question was needed.
         assert!(h.requests.try_recv().is_err());
     }
 
@@ -634,7 +600,6 @@ mod tests {
             }
             other => panic!("expected a message, got {other:?}"),
         }
-        // The user cancels, and the finger lands at the same moment.
         h.answers.close();
         h.helper.say("SUCCESS").await;
         assert_eq!(h.outcome.await.unwrap(), Outcome::Cancelled);

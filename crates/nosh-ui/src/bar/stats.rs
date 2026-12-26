@@ -51,7 +51,6 @@ fn metric_label(class: &str) -> gtk::Label {
     label
 }
 
-/// Shows `--` and no level class for a metric that has not been measured.
 fn render_label(label: &gtk::Label, icon: char, percent: Option<u8>) {
     let level = match percent {
         Some(percent) => {

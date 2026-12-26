@@ -1,15 +1,9 @@
-//! Pure monitor placement rules.
-//!
-//! Ties are broken by the distance from the primary center (farther wins), then
-//! by connector name.
-
 use std::str::FromStr;
 
 use crate::error::MonitorError;
 use crate::monitors::model::MonitorLayout;
 use crate::monitors::model::MonitorModel;
 
-/// The corner used by notifications.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Corner {
     TopLeft,
@@ -54,8 +48,6 @@ impl FromStr for Corner {
     }
 }
 
-/// The placement score for a corner, in logical coordinates. Higher scores
-/// win.
 pub fn score(monitor: &MonitorModel, corner: Corner) -> i64 {
     let left = monitor.x as i64;
     let top = monitor.y as i64;
@@ -70,16 +62,11 @@ pub fn score(monitor: &MonitorModel, corner: Corner) -> i64 {
     }
 }
 
-/// How to choose the monitor for notifications.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MonitorPolicy {
-    /// The default: the highest corner score.
     Farthest,
-    /// Always the primary monitor.
     Primary,
-    /// The focused monitor.
     Current,
-    /// A specific connector.
     Named(String),
 }
 
@@ -106,9 +93,6 @@ impl FromStr for MonitorPolicy {
     }
 }
 
-/// Chooses the enabled monitor for a corner under the policy.
-///
-/// When no monitor is enabled, returns the primary or the first monitor.
 pub fn select_monitor<'a>(
     layout: &'a MonitorLayout,
     corner: Corner,
@@ -116,8 +100,6 @@ pub fn select_monitor<'a>(
 ) -> Option<&'a MonitorModel> {
     let candidates: Vec<&MonitorModel> = layout.enabled().collect();
     if candidates.is_empty() {
-        // With nothing enabled, prefer the primary or first monitor instead of
-        // scoring disabled geometry.
         return layout
             .primary
             .as_deref()
@@ -302,7 +284,6 @@ mod tests {
 
     #[test]
     fn a_scaled_monitor_does_not_win_by_its_physical_size() {
-        // DP-1 is 1920 logical pixels wide; DP-2 sits to its right.
         let mut left = monitor("DP-1", 0, 0, 3840, 2160);
         left.scale = 2.0;
         let right = monitor("DP-2", 1920, 0, 1280, 1080);

@@ -4,9 +4,6 @@ use std::path::PathBuf;
 
 use crate::error::PathError;
 
-/// Resolved config, data, cache, and state directories for nosh.
-///
-/// Paths are resolved once at startup and passed into services.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NoshPaths {
     pub config_dir: PathBuf,
@@ -123,7 +120,6 @@ where
     }
 }
 
-/// The two Hyprland sockets for the running instance.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HyprlandPaths {
     pub command_socket: PathBuf,
@@ -131,7 +127,6 @@ pub struct HyprlandPaths {
 }
 
 impl HyprlandPaths {
-    /// Returns `None` when Hyprland is not the running compositor.
     pub fn from_env() -> Result<Option<Self>, PathError> {
         Self::from_lookup(|key| env::var_os(key))
     }

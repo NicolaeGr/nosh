@@ -1,5 +1,3 @@
-//! The now-playing player: MPRIS reading, watching, and transport control.
-
 pub mod backend;
 pub mod model;
 pub mod mpris;

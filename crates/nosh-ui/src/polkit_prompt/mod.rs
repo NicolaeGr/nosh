@@ -1,12 +1,3 @@
-//! The polkit password prompt.
-//!
-//! polkitd asks for a password through the core. The card shows the request
-//! and whose password it needs, relays PAM's questions and messages, sends each
-//! answer back without storing it, and closes when the helper session ends. A
-//! failed attempt disables the entry, because the helper session is gone and
-//! another submit cannot succeed. The core queues later requests until this
-//! card closes, so a new request never replaces the one being answered.
-
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -130,8 +121,6 @@ impl PolkitPromptWindow {
 
         background.append(&card);
 
-        // A vertical box lays its children out from the top. The expanding
-        // spacers center the card on the output.
         let top = gtk::Box::new(gtk::Orientation::Vertical, 0);
         top.set_vexpand(true);
         let bottom = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -192,7 +181,6 @@ impl PolkitPromptWindow {
 
     pub fn show(&self, prompt: &PolkitPrompt, monitor: Option<&gdk::Monitor>) {
         let inner = &self.inner;
-        // The four anchors size the surface to the output.
         if let Some(monitor) = monitor {
             self.window.set_monitor(Some(monitor));
         }
@@ -228,8 +216,6 @@ impl PolkitPromptWindow {
         inner.password.grab_focus();
     }
 
-    /// Cancels the open prompt, if any. The session lock calls this so a
-    /// request from before the lock does not survive it.
     pub fn cancel(&self) {
         if self.inner.open.get() {
             cancel_prompt(&self.inner);
@@ -244,8 +230,6 @@ impl PolkitPromptWindow {
                 if !is_current(inner, cookie) {
                     return;
                 }
-                // A new PAM question, such as a one-time code after the
-                // password, takes input again.
                 set_question(inner, text, *echo);
                 inner.busy.set(false);
                 inner.password.set_text("");
@@ -271,7 +255,6 @@ impl PolkitPromptWindow {
                 if !is_current(inner, cookie) {
                     return;
                 }
-                // The helper session is gone, so another attempt cannot work.
                 inner.busy.set(false);
                 inner.confirm.set_sensitive(false);
                 inner.password.set_sensitive(false);
@@ -291,7 +274,6 @@ impl PolkitPromptWindow {
     }
 }
 
-/// The entry's placeholder for a PAM prompt such as `Password: `.
 fn placeholder(text: &str) -> String {
     let text = text.trim().trim_end_matches(':').trim_end();
     if text.is_empty() {
@@ -301,8 +283,6 @@ fn placeholder(text: &str) -> String {
     }
 }
 
-/// Shows PAM's prompt in the entry. Input is hidden unless PAM asks for a
-/// value that is not secret.
 fn set_question(inner: &Inner, text: &str, echo: bool) {
     inner
         .password

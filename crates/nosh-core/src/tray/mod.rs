@@ -1,8 +1,3 @@
-//! System tray state.
-//!
-//! The core owns the StatusNotifierWatcher role, the item proxies, the pixmap
-//! decoding, and the DBusMenu client. The UI only renders the models.
-
 pub mod focus;
 pub mod icon;
 pub mod menu;

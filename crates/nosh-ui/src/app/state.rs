@@ -1,9 +1,3 @@
-//! The shell's copy of the core's state, folded from core events.
-//!
-//! Nothing here touches GTK. Each `apply_*` method folds one service's event
-//! into its model and reports what changed; the UI then pushes the changed
-//! model to its windows.
-
 use std::collections::HashMap;
 
 use nosh_core::{
@@ -16,7 +10,6 @@ use nosh_core::{
 
 use crate::quick_settings::master_device;
 
-/// Everything the bar, the quick settings and the centre panel draw from.
 #[derive(Debug, Default)]
 pub(super) struct ShellState {
     pub(super) workspaces: WorkspaceSnapshot,
@@ -34,7 +27,6 @@ pub(super) struct ShellState {
     pub(super) media: MediaModel,
 }
 
-/// One part of [`ShellState`], for redrawing only what changed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Domain {
     Workspaces,
@@ -51,7 +43,6 @@ pub(super) enum Domain {
     Media,
 }
 
-/// A change the user made, shown in the floating indicator.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) enum IndicatorChange {
     Audio {
@@ -62,10 +53,8 @@ pub(super) enum IndicatorChange {
     Brightness(f64),
 }
 
-/// What an `apply_*` method changed.
 #[derive(Debug, Default, PartialEq)]
 pub(super) struct Update {
-    /// The part to redraw, if any.
     pub(super) redraw: Option<Domain>,
     pub(super) indicator: Option<IndicatorChange>,
 }
@@ -98,7 +87,6 @@ impl ShellState {
                 for item in &mut snapshot.workspaces {
                     item.focused = workspace.as_deref() == Some(item.id.as_str());
                 }
-                // The focused workspace is now the one its monitor shows.
                 let connector = workspace
                     .as_deref()
                     .and_then(|id| snapshot.workspace(id))
@@ -232,9 +220,6 @@ impl ShellState {
         }
     }
 
-    /// Whether the indicator follows this device. One key press changes every
-    /// display, each at its own level and speed, so it shows only the one on
-    /// the focused monitor, or else the one the quick settings show.
     fn indicates(&self, device: &BrightnessDeviceId) -> bool {
         let focused = self.focused_connector();
         self.brightness
@@ -273,7 +258,6 @@ impl ShellState {
         Update::redraw(Domain::PowerProfiles)
     }
 
-    /// A failed operation goes to the quick settings, not to the model.
     pub(super) fn apply_network(&mut self, event: NetworkEvent) -> Update {
         match event {
             NetworkEvent::Snapshot(model) | NetworkEvent::Changed(model) => self.network = model,
@@ -286,7 +270,6 @@ impl ShellState {
         Update::redraw(Domain::Network)
     }
 
-    /// Prompts and failures go to the quick settings, not to the model.
     pub(super) fn apply_bluetooth(&mut self, event: BluetoothEvent) -> Update {
         match event {
             BluetoothEvent::Snapshot(model) | BluetoothEvent::Changed(model) => {
@@ -300,7 +283,6 @@ impl ShellState {
         Update::redraw(Domain::Bluetooth)
     }
 
-    /// Opened files and failures go to the UI, not to the model.
     pub(super) fn apply_kdeconnect(&mut self, event: KdeConnectEvent) -> Update {
         match event {
             KdeConnectEvent::Snapshot(model) | KdeConnectEvent::Changed(model) => {
@@ -373,8 +355,6 @@ impl ShellState {
         Update::redraw(Domain::Media)
     }
 
-    /// The connector of the monitor showing the focused workspace, or of the
-    /// focused monitor.
     pub(super) fn focused_connector(&self) -> Option<String> {
         let snapshot = &self.workspaces;
         snapshot
@@ -392,8 +372,6 @@ impl ShellState {
     }
 }
 
-/// Updates the endpoint in its list and, when it is the default, the default
-/// copy too.
 fn update_endpoint(
     model: &mut AudioModel,
     kind: EndpointKind,

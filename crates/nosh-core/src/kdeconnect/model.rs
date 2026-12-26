@@ -1,14 +1,8 @@
-//! KDE Connect state as the UI renders it.
-
-/// Whether kdeconnectd can be reached.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DaemonState {
-    /// Not installed, or there is no session bus.
     #[default]
     Missing,
-    /// Installed but not running. The shell starts it only when asked.
     Stopped,
-    /// The user asked to start it and it has not claimed its name yet.
     Starting,
     Running,
 }
@@ -25,7 +19,6 @@ pub enum DeviceKind {
 }
 
 impl DeviceKind {
-    /// The `type` property of the device.
     pub fn from_type(name: &str) -> Self {
         match name {
             "phone" | "smartphone" => Self::Phone,
@@ -37,7 +30,6 @@ impl DeviceKind {
         }
     }
 
-    /// Names from the Adwaita set, which every icon theme falls back to.
     pub fn icon_name(self) -> &'static str {
         match self {
             Self::Phone | Self::Unknown => "phone-symbolic",
@@ -48,14 +40,11 @@ impl DeviceKind {
     }
 }
 
-/// The `pairState` property, in the daemon's order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PairState {
     #[default]
     NotPaired,
-    /// This computer asked and waits for the device.
     Requested,
-    /// The device asked and waits for an answer here.
     RequestedByPeer,
     Paired,
 }
@@ -75,7 +64,6 @@ impl PairState {
     }
 }
 
-/// How the device is linked right now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LinkKind {
     Network,
@@ -139,17 +127,13 @@ impl DeviceBattery {
     }
 }
 
-/// The mobile network of a phone.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cellular {
-    /// Such as `5G` or `LTE`.
     pub network: String,
-    /// From 0 to 4. `None` when the phone does not say.
     pub strength: Option<u8>,
 }
 
 impl Cellular {
-    /// An empty network type or `Unknown` means no SIM or no service.
     pub fn from_report(network: &str, strength: i32) -> Option<Self> {
         let network = network.trim();
         if network.is_empty() || network.eq_ignore_ascii_case("unknown") {
@@ -172,12 +156,9 @@ impl Cellular {
     }
 }
 
-/// A plugin the user can switch per device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Plugin {
-    /// The device's notifications show on this computer.
     Notifications,
-    /// This computer's notifications show on the device.
     SendNotifications,
 }
 
@@ -201,13 +182,11 @@ impl Plugin {
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct KdeConnectDevice {
-    /// The daemon's device id.
     pub id: String,
     pub name: String,
     pub kind: DeviceKind,
     pub reachable: bool,
     pub pair_state: PairState,
-    /// Both sides show it while a pairing is pending. Empty otherwise.
     pub verification_key: String,
     pub link: Option<LinkKind>,
     pub battery: Option<DeviceBattery>,
@@ -215,11 +194,8 @@ pub struct KdeConnectDevice {
     pub can_ring: bool,
     pub can_send_clipboard: bool,
     pub can_browse: bool,
-    /// `None` when the device does not support the plugin, else whether it is
-    /// on. Only known while the device is connected.
     pub notifications: Option<bool>,
     pub send_notifications: Option<bool>,
-    /// The shell is mounting the device's files.
     pub mounting: bool,
 }
 
@@ -228,7 +204,6 @@ impl KdeConnectDevice {
         self.pair_state == PairState::Paired
     }
 
-    /// Paired and in reach, so the plugins work.
     pub fn is_connected(&self) -> bool {
         self.is_paired() && self.reachable
     }
@@ -267,8 +242,6 @@ impl KdeConnectDevice {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct KdeConnectModel {
     pub daemon: DaemonState,
-    /// Paired devices and pending pairings, and while the dropdown is open the
-    /// devices in reach that are not paired.
     pub devices: Vec<KdeConnectDevice>,
 }
 
@@ -292,7 +265,6 @@ impl KdeConnectModel {
             DaemonState::Starting => return "Starting".to_string(),
             DaemonState::Running => {}
         }
-        // Short, so the toggle keeps its width. The dropdown names the device.
         let asked = self
             .devices
             .iter()
@@ -325,26 +297,17 @@ pub fn sort_devices(devices: &mut [KdeConnectDevice]) {
     });
 }
 
-/// Devices are named by their [`KdeConnectDevice::id`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KdeConnectCommand {
-    /// Start kdeconnectd, which the shell never does by itself.
     Start,
-    /// Whether the dropdown is open. While it is, the model carries devices in
-    /// reach that are not paired.
     SetDetails(bool),
-    /// Ask the devices on the network to announce themselves. One broadcast,
-    /// which the daemon rate-limits as well.
     Discover,
     RequestPairing(String),
     AcceptPairing(String),
-    /// Withdraws a request from here, or refuses one from the device.
     CancelPairing(String),
     Unpair(String),
     Ring(String),
-    /// Sends this computer's clipboard, which the daemon reads itself.
     SendClipboard(String),
-    /// Mounts the device's files and reports [`KdeConnectEvent::FilesReady`].
     Browse(String),
     SetPlugin {
         device: String,
@@ -355,12 +318,9 @@ pub enum KdeConnectCommand {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KdeConnectEvent {
-    /// Fresh state after startup or a daemon restart.
     Snapshot(KdeConnectModel),
     Changed(KdeConnectModel),
-    /// The files of a device are mounted at this local path.
     FilesReady(String),
-    /// A user action failed. The message is ready to show.
     OperationFailed(String),
 }
 

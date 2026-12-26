@@ -13,8 +13,6 @@ use gtk::glib;
 use gtk::prelude::*;
 use gtk4 as gtk;
 
-/// How long after the last user input a reported value may still be older
-/// than that input.
 const SETTLE: Duration = Duration::from_millis(300);
 
 pub(crate) struct LevelSlider {
@@ -24,13 +22,11 @@ pub(crate) struct LevelSlider {
 struct Inner {
     scale: gtk::Scale,
     value: gtk::Label,
-    /// Values from here on are marked as over-amplified.
     overamp_from: Option<f64>,
     hold: Hold,
     settle: RefCell<Option<glib::SourceId>>,
 }
 
-/// Decides whether a reported value may move the knob.
 #[derive(Default)]
 struct Hold {
     pressed: Cell<bool>,
@@ -43,7 +39,6 @@ impl Hold {
         self.pressed.get() || self.settling.get()
     }
 
-    /// The value to show now, or `None` to keep it for later.
     fn report(&self, percent: f64) -> Option<f64> {
         if self.active() {
             self.waiting.set(Some(percent));
@@ -52,7 +47,6 @@ impl Hold {
         Some(percent)
     }
 
-    /// The settle time is over. Returns the value that waited.
     fn settled(&self) -> Option<f64> {
         self.settling.set(false);
         if self.active() {
@@ -69,7 +63,6 @@ impl Hold {
 }
 
 impl LevelSlider {
-    /// `max` is in percent. `on_change` gets whole percentages.
     pub fn new(max: f64, overamp_from: Option<f64>, on_change: impl Fn(f64) + 'static) -> Self {
         let scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, max, 1.0);
         scale.add_css_class("QuickSlider");
@@ -140,14 +133,12 @@ impl LevelSlider {
         &self.inner.value
     }
 
-    /// Show the value a service reported.
     pub fn report(&self, percent: f64) {
         if let Some(percent) = self.inner.hold.report(percent) {
             self.inner.show(percent);
         }
     }
 
-    /// Show that there is nothing to control.
     pub fn clear(&self) {
         self.inner.cancel_settling();
         self.inner.hold.reset();
@@ -230,7 +221,6 @@ mod tests {
         hold.pressed.set(true);
         hold.settling.set(true);
         assert_eq!(hold.report(20.0), None);
-        // A pause in the middle of a drag does not let go.
         assert_eq!(hold.settled(), None);
         assert_eq!(hold.report(30.0), None);
 

@@ -1,17 +1,10 @@
-//! The notifications the centre panel lists.
-//!
-//! This mirrors the core: the open notifications, including those that came
-//! in under do not disturb or the lock screen, and then the expired ones.
-
 use std::cell::RefCell;
 
 use nosh_core::{Notification, NotificationEvent};
 
 #[derive(Default)]
 pub struct NotificationHistory {
-    /// Newest first.
     open: RefCell<Vec<Notification>>,
-    /// Newest first.
     expired: RefCell<Vec<Notification>>,
 }
 
@@ -20,7 +13,6 @@ impl NotificationHistory {
         Self::default()
     }
 
-    /// Follows a core event and returns whether the list changed.
     pub fn apply(&self, event: &NotificationEvent) -> bool {
         let mut open = self.open.borrow_mut();
         let mut expired = self.expired.borrow_mut();
@@ -55,8 +47,6 @@ impl NotificationHistory {
         true
     }
 
-    /// Every listed notification, newest first within the open and then the
-    /// expired ones.
     pub fn entries(&self) -> Vec<Notification> {
         let mut entries = self.open.borrow().clone();
         entries.extend(self.expired.borrow().iter().cloned());

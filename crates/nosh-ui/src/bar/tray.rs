@@ -1,9 +1,3 @@
-//! The system tray section of the bar.
-//!
-//! The widget owns buttons and popovers only. Rendering is incremental: each
-//! entry keeps the last icon, tooltip, and menu it displayed, so a snapshot
-//! update does not rebuild widgets whose data did not change.
-
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
@@ -33,16 +27,11 @@ struct TrayEntry {
     menu: Rc<MenuState>,
     popover: gtk::PopoverMenu,
     menu_available: Rc<Cell<bool>>,
-    /// The item's `ItemIsMenu`: a left click opens the menu.
     is_menu: Rc<Cell<bool>>,
     rendered_icon: Option<TrayIcon>,
     rendered_tooltip: String,
 }
 
-/// The popover's menu model. Items republish their menu whenever their state
-/// changes, which some panel applets do several times a second, so the model
-/// is rebuilt only when the popover is about to open. Rebuilding a menu that
-/// nobody is looking at costs CPU and retains the objects GTK creates for it.
 struct MenuState {
     model: gio::Menu,
     group: gio::SimpleActionGroup,
@@ -68,9 +57,6 @@ impl MenuState {
         *self.pending.borrow_mut() = menu.cloned();
     }
 
-    /// Brings the model up to the pending menu. A change that only flips an
-    /// entry's enabled or toggle state updates its action in place; anything
-    /// else rebuilds the model, which an open popover redraws from scratch.
     fn sync(&self) {
         let pending = self.pending.borrow().clone();
         let structure_unchanged = match (self.rendered.borrow().as_ref(), pending.as_ref()) {
@@ -234,7 +220,6 @@ impl Tray {
     }
 }
 
-/// What the click handler reads when a button is pressed.
 struct InputState {
     menu_available: Rc<Cell<bool>>,
     is_menu: Rc<Cell<bool>>,
@@ -258,7 +243,6 @@ fn install_input(
     state: InputState,
 ) {
     let click = gtk::GestureClick::new();
-    // The default listens for button 1 only, so widen it to any button.
     click.set_button(0);
     click.set_propagation_phase(gtk::PropagationPhase::Capture);
 
@@ -303,8 +287,6 @@ fn install_input(
                 }
             }
         } else if state.menu_available.get() {
-            // The item may have published a new menu since the last time
-            // this popover was shown.
             state.menu.sync();
             let rect = gdk::Rectangle::new(0, 0, button.width().max(1), button.height().max(1));
             popover.set_pointing_to(Some(&rect));
@@ -337,7 +319,6 @@ fn install_scroll(button: &gtk::Button, core: &Rc<Core>, item_id: &str) {
     let item_id = item_id.to_string();
 
     scroll.connect_scroll(move |_, dx, dy| {
-        // Scrolling down or right is a negative delta for the item.
         let (delta, horizontal) = if dy != 0.0 {
             (-(dy.round() as i32), false)
         } else if dx != 0.0 {
@@ -360,8 +341,6 @@ fn install_scroll(button: &gtk::Button, core: &Rc<Core>, item_id: &str) {
     button.add_controller(scroll);
 }
 
-/// Whether two menu trees render to the same model. The enabled and toggle
-/// states live in the actions, so they may differ.
 fn same_structure(left: &[TrayMenuItem], right: &[TrayMenuItem]) -> bool {
     left.len() == right.len()
         && left.iter().zip(right).all(|(left, right)| {
@@ -375,7 +354,6 @@ fn same_structure(left: &[TrayMenuItem], right: &[TrayMenuItem]) -> bool {
         })
 }
 
-/// Sets each action's enabled and toggle state from the menu tree.
 fn update_actions(group: &gio::SimpleActionGroup, items: &[TrayMenuItem]) {
     for item in items {
         if !item.children.is_empty() {
@@ -422,8 +400,6 @@ fn build_menu(
     append_section(menu, &section);
 }
 
-/// Appends a section unless it is empty, so a leading or trailing separator
-/// does not produce a stray line.
 fn append_section(menu: &gio::Menu, section: &gio::Menu) {
     if section.n_items() > 0 {
         menu.append_section(None, section);

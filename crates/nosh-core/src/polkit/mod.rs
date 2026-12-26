@@ -1,5 +1,3 @@
-//! The polkit authentication agent for graphical privilege prompts.
-
 pub mod agent;
 pub mod backend;
 pub mod helper;

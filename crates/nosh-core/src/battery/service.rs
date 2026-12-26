@@ -24,7 +24,6 @@ use std::convert::Infallible;
 #[derive(Debug, Clone)]
 pub struct BatteryServiceConfig {
     pub retry: RetryPolicy,
-    /// A connection that lasted this long resets the backoff.
     pub stable_connection: Duration,
 }
 
@@ -48,7 +47,6 @@ impl BatteryService {
     }
 
     pub fn from_env_with(config: BatteryServiceConfig) -> Self {
-        // One backend for every retry, so its bus connection is reused.
         let upower: BatteryBackendRef = std::sync::Arc::new(UpowerBackend::new());
         let candidates = vec![BatteryCandidate::new("upower", move || Ok(upower.clone()))];
         Self::with_candidates(candidates, config)
@@ -61,7 +59,6 @@ impl BatteryService {
         Self { candidates, config }
     }
 
-    /// Runs until the command receiver closes or the event receiver is dropped.
     pub async fn run(
         self,
         commands: Receiver<Infallible>,
@@ -101,8 +98,6 @@ impl BatteryService {
                     biased;
 
                     result = commands.recv() => {
-                        // The battery accepts no commands. A closed channel
-                        // means the core is shutting down.
                         if result.is_err() {
                             stop_task(&mut watch).await;
                             return;
@@ -112,8 +107,6 @@ impl BatteryService {
                         let Ok(mut event) = event else {
                             break;
                         };
-                        // One read covers every change already queued. A
-                        // queued reconnect still makes it a fresh snapshot.
                         while let Ok(queued) = watch_rx.try_recv() {
                             if event == BatteryBackendEvent::Changed {
                                 event = queued;
@@ -177,12 +170,8 @@ impl BatteryService {
     }
 }
 
-/// Sends battery events and remembers what the UI was last told, so a change
-/// that changes nothing and a repeated unavailable are not sent.
 struct Reporter {
     events: Emitter<BatteryEvent>,
-    /// The last model sent, or `None` when the last event was unavailable or
-    /// nothing was sent yet.
     state: Option<BatteryModel>,
     unavailable: bool,
 }

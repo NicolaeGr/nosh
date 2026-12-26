@@ -6,26 +6,19 @@ use async_trait::async_trait;
 use crate::error::BackendError;
 use crate::monitors::model::{MonitorCapabilities, MonitorLayout};
 
-/// A change produced by a running monitor backend.
 #[derive(Debug, Clone)]
 pub enum MonitorBackendEvent {
     Layout(MonitorLayout),
 }
 
-/// One implementation of monitor reading, watching, and writing.
-///
-/// The service resolves read and write capability separately, so a backend may
-/// implement only the read half.
 #[async_trait]
 pub trait MonitorBackend: Send + Sync {
     fn name(&self) -> &'static str;
 
-    /// Must not change state.
     async fn probe(&self) -> Result<MonitorCapabilities, BackendError>;
 
     async fn read(&self) -> Result<MonitorLayout, BackendError>;
 
-    /// Runs until the connection fails or the event receiver closes.
     async fn watch(&self, events: Sender<MonitorBackendEvent>) -> Result<(), BackendError>;
 
     async fn apply(&self, layout: &MonitorLayout) -> Result<(), BackendError>;
@@ -61,11 +54,9 @@ pub struct ResolvedMonitor {
     pub backend: MonitorBackendRef,
     pub name: &'static str,
     pub capabilities: MonitorCapabilities,
-    /// Position in the candidate list. Zero is the most specific backend.
     pub priority: usize,
 }
 
-/// Tries monitor candidates from most specific to most generic.
 pub async fn resolve_monitor(
     feature: &'static str,
     candidates: Vec<MonitorCandidate>,
@@ -148,7 +139,6 @@ pub(crate) mod test_support {
         pub apply_result: Mutex<Result<(), BackendError>>,
         pub applied: Mutex<Vec<MonitorLayout>>,
         pub watch_events: Mutex<Option<Receiver<MonitorLayout>>>,
-        /// An accepted write becomes the next read, like a compositor.
         pub apply_updates_read: bool,
     }
 

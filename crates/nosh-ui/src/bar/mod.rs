@@ -106,8 +106,6 @@ impl BarWindow {
         let (quick_settings_button, quick_settings_icon) = icon_button();
         quick_settings_icon.set_icon_name(Some("preferences-other-symbolic"));
         quick_settings_button.set_tooltip_text(Some("Quick settings"));
-        // These icons have no menu of their own. Quick settings shows the same
-        // state, so they open it too.
         for button in [
             &quick_settings_button,
             network.widget(),
@@ -178,8 +176,6 @@ impl BarWindow {
                 let Some(clock_rect) = bounds(&clock_label, &root) else {
                     return;
                 };
-                // The player may be hidden when nothing is playing. In that
-                // case the clock is the only header anchor.
                 let media_rect = bounds(&media_button, &root).unwrap_or(clock_rect);
                 let restore = island.clone();
                 let fallback = restore.clone();
@@ -310,10 +306,6 @@ impl BarWindow {
     }
 }
 
-/// Hovering the centre island for a moment opens the panel. The tab follows
-/// the part of the island under the pointer when the delay fires, so sliding
-/// from the clock onto the player opens the media tab. Leaving before the delay
-/// fires cancels the open.
 fn attach_hover(
     island: &gtk::Box,
     media: gtk::Button,
@@ -327,8 +319,6 @@ fn attach_hover(
     {
         let open = Rc::clone(&open);
         let pending = Rc::clone(&pending);
-        // The controller lives on the island itself, so weak references keep
-        // the controller from rooting the island.
         let island = island.downgrade();
         let media = media.downgrade();
         let pointer = Rc::clone(&pointer);
@@ -365,8 +355,6 @@ fn attach_hover(
     island.add_controller(motion);
 }
 
-/// Which tab the pointer is over, using hit testing so the check still works
-/// when the pointer sits on the media label or icon inside the button.
 fn tab_at(island: &gtk::Box, media: &gtk::Button, x: f64, y: f64) -> Tab {
     let media: gtk::Widget = media.clone().upcast();
     let mut hit = island.pick(x, y, gtk::PickFlags::DEFAULT);
@@ -385,7 +373,6 @@ fn cancel_hover(pending: &std::cell::RefCell<Option<glib::SourceId>>) {
     }
 }
 
-/// A widget rectangle relative to the bar root, in monitor coordinates.
 fn bounds(widget: &impl IsA<gtk::Widget>, root: &impl IsA<gtk::Widget>) -> Option<Rect> {
     let rect = widget.compute_bounds(root)?;
     Some(Rect {
@@ -396,7 +383,6 @@ fn bounds(widget: &impl IsA<gtk::Widget>, root: &impl IsA<gtk::Widget>) -> Optio
     })
 }
 
-/// One of the three bar sections. Only the outer sections expand.
 fn section(align: gtk::Align) -> gtk::Box {
     let outer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     outer.set_halign(align);
@@ -405,7 +391,6 @@ fn section(align: gtk::Align) -> gtk::Box {
     outer
 }
 
-/// A floating island surface.
 fn island(class: &str) -> gtk::Box {
     let island = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     island.add_css_class("Island");
@@ -414,8 +399,6 @@ fn island(class: &str) -> gtk::Box {
     island
 }
 
-/// A square bar button holding one symbolic icon, as used by the indicators
-/// on the right. The caller sets the icon name and any click action.
 fn icon_button() -> (gtk::Button, gtk::Image) {
     let button = gtk::Button::new();
     button.add_css_class("square-icon");
@@ -425,7 +408,6 @@ fn icon_button() -> (gtk::Button, gtk::Image) {
     (button, icon)
 }
 
-/// Adds or removes one CSS class.
 fn set_class(widget: &impl IsA<gtk::Widget>, class: &str, on: bool) {
     if on {
         widget.add_css_class(class);

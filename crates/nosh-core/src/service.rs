@@ -1,10 +1,7 @@
-//! Helpers shared by the long-running services.
-
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_channel::Receiver;
 
-/// A time-based seed for [`crate::backoff::Backoff`].
 pub(crate) fn seed() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

@@ -38,7 +38,6 @@ const DBUS_SERVICE: &str = "org.freedesktop.DBus";
 const DBUS_PATH: &str = "/org/freedesktop/DBus";
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(5);
-/// Powering an adapter and reaching a device wait for the radio.
 const RADIO_TIMEOUT: Duration = Duration::from_secs(60);
 /// BlueZ learns about an unblocked radio a moment after the kernel does.
 const UNBLOCK_RETRIES: u32 = 4;
@@ -54,7 +53,6 @@ type ManagedObjects = HashMap<OwnedObjectPath, Interfaces>;
 #[derive(Default)]
 pub struct BluezBackend {
     connection: OnceCell<zbus::Connection>,
-    /// Whether the last read asked for nearby devices.
     nearby: AtomicBool,
 }
 
@@ -144,7 +142,6 @@ impl BluezBackend {
 
     async fn register_agent(&self, agent: PairingAgent) -> Result<(), BackendError> {
         let server = self.connection().await?.object_server();
-        // An aborted pairing can leave its agent behind.
         let _ = server.remove::<PairingAgent, _>(AGENT_PATH).await;
         server.at(AGENT_PATH, agent).await.map_err(dbus_error)?;
 
@@ -333,8 +330,6 @@ fn match_rules() -> Result<Vec<MatchRule<'static>>, zbus::Error> {
     Ok(rules)
 }
 
-/// Whether a signal can change the model. Advertisements update the signal
-/// strength and payload of every device in range, which the UI does not show.
 fn is_shown(signal: &Message, nearby: bool) -> bool {
     let header = signal.header();
     let body = signal.body();
@@ -385,8 +380,6 @@ fn has_new_owner(change: &Message) -> bool {
         .is_ok_and(|(_, _, owner)| !owner.is_empty())
 }
 
-/// Lifts a soft block, which BlueZ cannot do itself. Returns whether there was
-/// one.
 fn unblock_radio(root: &Path) -> Result<bool, BackendError> {
     let radios = rfkill::read_devices(root).unwrap_or_default();
     let mut radios = radios
@@ -420,7 +413,6 @@ fn adapters(objects: &ManagedObjects) -> Vec<(&OwnedObjectPath, &Properties)> {
     adapters
 }
 
-/// The first adapter that is on, or else the first one.
 fn pick_adapter(objects: &ManagedObjects) -> Option<(&OwnedObjectPath, &Properties)> {
     let adapters = adapters(objects);
     adapters
@@ -451,8 +443,6 @@ fn model_from_objects(objects: &ManagedObjects, nearby: bool) -> BluetoothModel 
 
 fn device(path: &str, interfaces: &Interfaces, nearby: bool) -> Option<BluetoothDevice> {
     let properties = interfaces.get(DEVICE_INTERFACE)?;
-    // A nameless stranger is a beacon or a tracker, which nobody can pick from
-    // a list of addresses.
     if !is_known(properties) && !(nearby && properties.contains_key("Name")) {
         return None;
     }
@@ -498,8 +488,6 @@ async fn timed<T>(limit: Duration, call: impl Future<Output = T>) -> Result<T, B
         .map_err(|_| message(NOT_REACHED))
 }
 
-/// The result of a user action. One that is already done or under way is not
-/// a failure.
 fn finish(result: Result<(), zbus::Error>) -> Result<(), BackendError> {
     let Err(error) = result else {
         return Ok(());

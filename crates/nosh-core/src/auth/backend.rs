@@ -1,24 +1,14 @@
-//! One implementation of the password check.
-//!
-//! PAM is the only backend. The trait keeps the service testable without a
-//! real PAM stack.
-
 use std::sync::Arc;
 
 use crate::auth::model::{AuthFailure, AuthRequest};
 use crate::auth::pam;
 use crate::error::BackendError;
 
-/// A password check provided by a backend.
 pub trait AuthBackend: Send + Sync {
     fn name(&self) -> &'static str;
 
-    /// Whether checks can run: the library loads and a service stack exists.
-    /// It may block, so the service calls it from a blocking thread.
     fn probe(&self) -> Result<(), BackendError>;
 
-    /// Checks one request. Texts the backend showed along the way, such as
-    /// PAM's informational messages, are appended to `messages`.
     fn authenticate(
         &self,
         request: &AuthRequest,
@@ -28,7 +18,6 @@ pub trait AuthBackend: Send + Sync {
 
 pub type AuthBackendRef = Arc<dyn AuthBackend>;
 
-/// The PAM backend.
 pub struct PamBackend {
     service: Option<String>,
 }

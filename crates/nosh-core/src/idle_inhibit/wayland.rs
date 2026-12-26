@@ -32,7 +32,6 @@ use crate::idle_inhibit::backend::{
 const COMPOSITOR: &str = "wl_compositor";
 const IDLE_INHIBIT_MANAGER: &str = "zwp_idle_inhibit_manager_v1";
 
-/// Connects directly to the Wayland socket in `WAYLAND_DISPLAY`.
 #[derive(Debug, Default)]
 pub struct WaylandBackend;
 
@@ -54,8 +53,6 @@ impl IdleInhibitBackend for WaylandBackend {
         let (wake_reader, wake_writer) = UnixStream::pair().map_err(|error| {
             BackendError::Unavailable(format!("cannot create the inhibitor wake pipe: {error}"))
         })?;
-        // A blocking end could stall the service on a full pipe, or the worker
-        // while it drains an empty one.
         wake_writer
             .set_nonblocking(true)
             .and_then(|()| wake_reader.set_nonblocking(true))
@@ -121,13 +118,10 @@ impl Drop for WaylandSession {
 }
 
 fn wake(stream: &UnixStream) {
-    // A full pipe already means the worker has not slept since the last wake.
     let mut stream = stream;
     let _ = stream.write(&[1]);
 }
 
-/// Runs the Wayland event loop until the connection is lost or the service
-/// closes the command channel.
 fn run(
     connection: Connection,
     initial_active: bool,
@@ -252,8 +246,6 @@ fn run(
     }
 }
 
-/// Writes queued requests. Returns false when the socket is full and some of
-/// them are still waiting.
 fn flush(connection: &Connection) -> Result<bool, String> {
     match connection.flush() {
         Ok(()) => Ok(true),
@@ -282,7 +274,6 @@ fn hangup_reason(
     "the compositor closed the Wayland connection".to_string()
 }
 
-/// Protocol objects owned by the inhibitor connection.
 #[derive(Default)]
 struct WaylandState {
     compositor: Option<wl_compositor::WlCompositor>,
@@ -340,9 +331,6 @@ impl WaylandState {
         self.manager.is_some() && self.surface.is_some()
     }
 
-    /// Creates or destroys the inhibitor. The event loop flushes the request
-    /// before it sleeps. No roundtrip is needed: the compositor applies the
-    /// request when it reads the socket.
     fn apply(&mut self, active: bool, queue_handle: &QueueHandle<Self>) {
         let mut changed = false;
         if active {

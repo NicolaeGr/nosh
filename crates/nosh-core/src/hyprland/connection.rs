@@ -1,9 +1,3 @@
-//! Shared connection to the running Hyprland instance.
-//!
-//! One process-wide [`Hyprland`] owns the command client, the provider cache,
-//! the transaction lock, and the single event reader. Every caller that detects
-//! the same socket paths receives the same `Arc`.
-
 use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
 use std::time::Duration;
 
@@ -44,10 +38,6 @@ pub struct Hyprland {
 }
 
 impl Hyprland {
-    /// Returns the cached connection for the current socket paths.
-    ///
-    /// This is the only place that reads `HyprlandPaths::from_env`. A different
-    /// path set replaces the cached connection.
     pub fn detect() -> Result<Option<Arc<Self>>, PathError> {
         let Some(paths) = HyprlandPaths::from_env()? else {
             return Ok(None);
@@ -86,8 +76,6 @@ impl Hyprland {
         connection
     }
 
-    /// Starts the event reader once. Without a Tokio runtime the reader is not
-    /// started, and [`Self::start`] can be called again later.
     pub fn start(self: &Arc<Self>) {
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             tracing::debug!("no Tokio runtime: Hyprland event reader not started");
@@ -120,8 +108,6 @@ impl Hyprland {
         self.events.subscribe()
     }
 
-    /// Queries the provider and caches it. When Hyprland does not answer,
-    /// this returns hyprlang without caching it, so the next call asks again.
     pub async fn refresh_provider(&self) -> ConfigProvider {
         match self.try_refresh_provider().await {
             Ok(provider) => provider,
@@ -132,8 +118,6 @@ impl Hyprland {
         }
     }
 
-    /// Queries `j/status` and caches the provider. A failed query is an error
-    /// and leaves the cache empty.
     pub async fn try_refresh_provider(&self) -> Result<ConfigProvider, BackendError> {
         let status: HyprStatus = self.client.query_json("j/status").await?;
         let provider = detect_provider(status.config_provider.as_deref());
@@ -175,7 +159,6 @@ impl Hyprland {
         expect_ok(&request, response)
     }
 
-    /// Sends each request verbatim through one transaction.
     pub async fn requests(&self, requests: &[String]) -> Result<(), BackendError> {
         let _transaction = self.transaction.lock().await;
         for request in requests {
@@ -201,9 +184,6 @@ fn expect_ok(request: &str, response: String) -> Result<(), BackendError> {
     }
 }
 
-/// Reads the event socket for as long as the connection is alive. The reader
-/// holds only a weak reference while it waits, so dropping the last
-/// [`Hyprland`] stops it at the next event or reconnect.
 async fn read_events(weak: Weak<Hyprland>) {
     let mut backoff = Backoff::new(RetryPolicy::default(), BACKOFF_SEED);
 
@@ -242,8 +222,6 @@ async fn read_events(weak: Weak<Hyprland>) {
         let mut buffer = Vec::new();
         loop {
             buffer.clear();
-            // Read bytes, not a `String`: a window title with invalid UTF-8
-            // must not end the event stream.
             let read = reader.read_until(b'\n', &mut buffer).await;
             let Some(connection) = weak.upgrade() else {
                 return;

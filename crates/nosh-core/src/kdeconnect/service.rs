@@ -28,15 +28,12 @@ use crate::kdeconnect::model::{
 };
 use crate::service::{seed, stop_task, wait_or_closed};
 
-/// A start was asked for and the bus still knows no daemon.
 const NOT_FOUND: &str = "KDE Connect was not found. Click the toggle again after installing it.";
 
 #[derive(Debug, Clone)]
 pub struct KdeConnectServiceConfig {
     pub retry: RetryPolicy,
-    /// A connection that lasted this long resets the backoff.
     pub stable_connection: Duration,
-    /// Signal bursts inside this window collapse into one read.
     pub debounce: Duration,
 }
 
@@ -64,7 +61,6 @@ impl KdeConnectService {
         Self { backend, config }
     }
 
-    /// Runs until the command receiver closes or the event receiver is dropped.
     pub async fn run(
         self,
         commands: Receiver<KdeConnectCommand>,
@@ -96,8 +92,6 @@ impl KdeConnectService {
             if connected_at.elapsed() >= self.config.stable_connection {
                 backoff.reset();
             }
-            // A daemon that quit is waited for without a delay. One that runs
-            // but cannot be read is retried later.
             if matches!(self.backend.presence().await, Ok(Presence::Running))
                 && wait_or_closed(&commands, backoff.next_delay()).await
             {
@@ -106,8 +100,6 @@ impl KdeConnectService {
         }
     }
 
-    /// Shows whether the daemon is installed, and starts it on request.
-    /// Returns once it runs.
     async fn wait_running(
         &self,
         commands: &Receiver<KdeConnectCommand>,
@@ -154,8 +146,6 @@ impl KdeConnectService {
                         start = Some(tokio::spawn(async move { backend.start().await }));
                         output.show(daemon_only(DaemonState::Starting)).await?;
                     }
-                    // Installing KDE Connect sends no signal, so opening the
-                    // dropdown checks again.
                     Ok(KdeConnectCommand::SetDetails(details)) => {
                         output.details = details;
                         if !details || start.is_some() {
@@ -270,22 +260,15 @@ fn daemon_only(daemon: DaemonState) -> KdeConnectModel {
     }
 }
 
-/// Why a phase of the service ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Stop {
-    /// The UI is gone: stop for good.
     Closed,
-    /// The daemon or the bus is gone or unreadable: report and wait again.
     Lost,
 }
 
-/// The event channel and what the UI last got, across daemon restarts.
 struct Output {
     events: Emitter<KdeConnectEvent>,
     sent: Option<KdeConnectModel>,
-    /// Whether the dropdown is open, so reads include devices that are not
-    /// paired. Kept while the daemon is down, since the dropdown can open
-    /// before it starts.
     details: bool,
 }
 
@@ -294,7 +277,6 @@ impl Output {
         self.events.send(event).await.map_err(|_| Stop::Closed)
     }
 
-    /// Sends the model when it differs from the last one.
     async fn show(&mut self, model: KdeConnectModel) -> Result<(), Stop> {
         let event = match &self.sent {
             None => KdeConnectEvent::Snapshot(model.clone()),
@@ -305,8 +287,6 @@ impl Output {
         self.send(event).await
     }
 
-    /// Sends the last model again, for a switch that moved ahead of the
-    /// daemon.
     async fn repeat(&self) -> Result<(), Stop> {
         match &self.sent {
             Some(sent) => self.send(KdeConnectEvent::Changed(sent.clone())).await,
@@ -320,15 +300,12 @@ impl Output {
     }
 }
 
-/// The state of one run of the daemon.
 struct Session<'a> {
     backend: &'a KdeConnectBackendRef,
     config: &'a KdeConnectServiceConfig,
     output: &'a mut Output,
-    /// The last read, with the shell's own activity. `None` until the first.
     state: Option<KdeConnectModel>,
     refresh_at: Option<Instant>,
-    /// Devices whose files are being mounted.
     mounting: HashSet<String>,
     mounts: JoinSet<(String, Result<String, BackendError>)>,
     /// Devices whose pairing the user cancelled. The daemon reports a cancel
@@ -349,7 +326,6 @@ impl Session<'_> {
         self.output.fail(message).await
     }
 
-    /// Adds what the shell itself is doing.
     fn decorate(&self, model: &mut KdeConnectModel) {
         for device in &mut model.devices {
             device.mounting = self.mounting.contains(&device.id);
@@ -413,7 +389,6 @@ impl Session<'_> {
                 if self.cancelled.remove(&device) {
                     return Ok(());
                 }
-                // Some messages already start with the name.
                 let message = match self.name(&device) {
                     Some(name) if !message.starts_with(&name) => format!("{name}: {message}"),
                     _ => message,
@@ -423,8 +398,6 @@ impl Session<'_> {
         }
     }
 
-    /// Changes one shown device without a read. A report for a device that is
-    /// not shown waits for the read its plugin change starts.
     async fn patch(
         &mut self,
         id: &str,
@@ -480,7 +453,6 @@ impl Session<'_> {
             } => {
                 let result = backend.set_plugin(&device, plugin, enabled).await;
                 if result.is_err() {
-                    // Take back the switch that moved on the click.
                     self.output.repeat().await?;
                 }
                 (Some(device), result)
@@ -559,14 +531,11 @@ mod tests {
     #[derive(Default)]
     struct FakeBackend {
         presence: Mutex<Option<Presence>>,
-        /// Wakes `wait_running`.
         started: Notify,
         model: Mutex<KdeConnectModel>,
         calls: Mutex<Vec<String>>,
         events: Mutex<Option<Sender<KdeConnectBackendEvent>>>,
         refuse: bool,
-        /// What the bus finds after a reload, as when KDE Connect was
-        /// installed while the shell ran.
         after_reload: Option<Presence>,
     }
 
@@ -654,7 +623,6 @@ mod tests {
 
         async fn cancel_pairing(&self, device: &str) -> Result<(), BackendError> {
             self.record("cancel pairing");
-            // The daemon reports its own cancel as a failure.
             self.send(KdeConnectBackendEvent::PairingFailed {
                 device: device.to_string(),
                 message: "Cancelled by user".to_string(),
@@ -704,7 +672,6 @@ mod tests {
     }
 
     impl Harness {
-        /// Starts with a connected phone and a laptop that is not paired.
         async fn start(backend: FakeBackend) -> Self {
             *backend.model.lock().unwrap() = KdeConnectModel {
                 daemon: DaemonState::Running,
@@ -762,7 +729,6 @@ mod tests {
             }
         }
 
-        /// Lets every queued event and timer run.
         async fn settle(&self) {
             tokio::time::sleep(Duration::from_secs(60)).await;
         }
@@ -904,7 +870,6 @@ mod tests {
             assert!(matches!(event, KdeConnectEvent::Changed(_)), "{event:?}");
         }
 
-        // A refusal from the other side still shows.
         harness
             .backend
             .send(KdeConnectBackendEvent::PairingFailed {

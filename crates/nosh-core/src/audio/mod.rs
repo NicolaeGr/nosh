@@ -1,8 +1,3 @@
-//! Audio sinks, sources, volume, and mute.
-//!
-//! Pulse is the default backend. `wpctl` is the command fallback, and the
-//! static backend keeps the shell running when no audio server is available.
-
 pub mod backend;
 pub mod model;
 #[cfg(feature = "audio-pulse")]

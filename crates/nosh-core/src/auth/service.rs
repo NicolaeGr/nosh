@@ -27,15 +27,9 @@ const MAX_STALLED: usize = 3;
 
 #[derive(Debug, Clone)]
 pub struct AuthServiceConfig {
-    /// The PAM service stack.
     pub service: String,
-    /// Use the `login` stack when the configured service file is missing.
     pub allow_fallback: bool,
-    /// Wrong passwords before the next try is rejected. Zero turns the lockout
-    /// off.
     pub lockout_attempts: u32,
-    /// How long the first lockout lasts. Each further lockout before a
-    /// success lasts twice as long, up to 32 times this.
     pub lockout: Duration,
     /// How long one check may take before it is reported as failed. Shorter
     /// than the 30 seconds the lock screen waits, so the reply arrives first.
@@ -59,10 +53,8 @@ pub struct AuthService {
     config: AuthServiceConfig,
 }
 
-/// What a check's thread returns: the result and the messages PAM sent.
 type Outcome = (Result<(), AuthFailure>, Vec<String>);
 
-/// The check that is running.
 struct Check {
     request_id: u64,
     worker: JoinHandle<Outcome>,
@@ -74,7 +66,6 @@ enum Finished {
     TimedOut,
 }
 
-/// Waits for the running check to end or time out, or forever when none runs.
 async fn wait(check: &mut Option<Check>) -> Finished {
     let Some(check) = check else {
         return std::future::pending().await;
@@ -95,7 +86,6 @@ impl AuthService {
         Self { backend, config }
     }
 
-    /// Runs until the command receiver closes or the event receiver is dropped.
     pub async fn run(self, commands: Receiver<AuthCommand>, events: impl Into<Emitter<AuthEvent>>) {
         let events = events.into();
         // The probe loads libpam and may scan the Nix store, so it runs off the
@@ -192,7 +182,6 @@ impl AuthService {
     }
 }
 
-/// Turns a finished check into its result and updates the lockout.
 fn conclude(
     attempts: &mut Attempts,
     request_id: u64,
@@ -223,11 +212,8 @@ fn conclude(
     reply.with_messages(messages)
 }
 
-/// The most times a lockout doubles: 30 seconds grow to 16 minutes.
 const MAX_DOUBLINGS: u32 = 5;
 
-/// Wrong-password accounting. Every `limit` wrong passwords lock the service,
-/// and each lockout before the next success lasts twice as long as the last.
 struct Attempts {
     failures: u32,
     limit: u32,
@@ -263,7 +249,6 @@ impl Attempts {
         }
     }
 
-    /// The remaining lockout, or `None` when another attempt is allowed.
     fn remaining(&mut self, now: Instant) -> Option<Duration> {
         let until = self.locked_until?;
         if now >= until {
@@ -286,7 +271,6 @@ mod tests {
     struct FakeBackend {
         password: Mutex<String>,
         calls: AtomicUsize,
-        /// The password "slow" waits here until the sender sends or drops.
         gate: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
     }
 
@@ -496,7 +480,6 @@ mod tests {
         assert_eq!(attempts.remaining(start), Some(Duration::from_secs(30)));
         let later = start + Duration::from_secs(30);
         assert_eq!(attempts.remaining(later), None);
-        // One more wrong password does not lock again right away.
         attempts.failed(later);
         assert_eq!(attempts.remaining(later), None);
     }

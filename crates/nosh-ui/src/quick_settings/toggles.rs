@@ -1,9 +1,3 @@
-//! The two-column toggle grid.
-//!
-//! Controls whose core service does not exist yet stay visible and insensitive.
-//! Power profiles are a soft dependency, so that control hides when the daemon
-//! is missing.
-
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -27,7 +21,6 @@ const BLUETOOTH_UNAVAILABLE: &str = "No Bluetooth adapter, or BlueZ is not runni
 const KDECONNECT_MISSING: &str =
     "KDE Connect was not found. Click to look again after installing it.";
 
-/// The dropdowns below the toggles. One is open at a time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Page {
     Network,
@@ -77,7 +70,6 @@ impl Pages {
         }
     }
 
-    /// Opens `page`, or closes it when it is open, and closes the others.
     fn toggle(&self, page: Page) {
         self.show(page, !self.is_open(page));
     }
@@ -106,17 +98,13 @@ pub struct Toggles {
     bluetooth_page: Rc<BluetoothPanel>,
     kdeconnect: Toggle,
     kdeconnect_page: Rc<KdeConnectPanel>,
-    /// Shared with the click handler, which starts a stopped daemon.
     kdeconnect_daemon: Rc<Cell<DaemonState>>,
     network: Rc<NetworkPanel>,
     vpn_page: Rc<VpnPanel>,
     pages: Pages,
     network_model: SharedModel,
-    /// Whether a network model was shown yet.
     network_rendered: Cell<bool>,
-    /// The last network or Bluetooth error, while its page is closed.
     network_message: gtk::Label,
-    /// The connection the last network error was about.
     network_failure: RefCell<Option<ActivationTarget>>,
     caffeine: Toggle,
     caffeine_active: Rc<Cell<bool>>,
@@ -166,7 +154,6 @@ impl Toggles {
         dnd.set_available(false, "Notifications are not available yet");
         airplane.set_available(false, "Airplane mode is not available");
 
-        // Hidden until the daemon reports a state.
         power.widget().set_visible(false);
 
         let row0 = toggle_row(&wifi, &bluetooth);
@@ -239,9 +226,6 @@ impl Toggles {
             let daemon = Rc::clone(&kdeconnect_daemon);
             move || {
                 set_message(&message, "");
-                // A stopped daemon starts, and the page shows its progress.
-                // A missing one is looked for again, since it may have been
-                // installed since.
                 if matches!(daemon.get(), DaemonState::Stopped | DaemonState::Missing) {
                     core.send(KdeConnectCommand::Start);
                     pages.show(Page::KdeConnect, true);
@@ -326,8 +310,6 @@ impl Toggles {
         &self.root
     }
 
-    /// DND follows the daemon state, so the toggle flips only after the core
-    /// reports the new value.
     pub fn render_dnd(&self, enabled: bool) {
         self.dnd_active.set(enabled);
         self.dnd.set_available(true, "");
@@ -372,8 +354,6 @@ impl Toggles {
         });
     }
 
-    /// Hides the control when the daemon is missing, following the soft
-    /// dependency rule for power profiles.
     pub fn render_power_profiles(&self, model: Option<&PowerProfilesModel>) {
         let Some(model) = model else {
             self.power.widget().set_visible(false);
@@ -387,7 +367,6 @@ impl Toggles {
         self.power.set_available(true, "");
         self.power.set_icon(&model.active.icon_name());
         self.power.set_status(model.active.label());
-        // Balanced is the neutral state, so the toggle reads as off.
         self.power.set_on(!model.active.is_balanced());
         self.power.set_tooltip(Some(&match &model.degraded {
             Some(reason) => format!("{} profile. {}", model.active.label(), reason),
@@ -416,12 +395,9 @@ impl Toggles {
         }
     }
 
-    /// Renders the network toggles from the core state.
     pub fn render_network(&self, model: &NetworkModel) {
         let previous = Rc::clone(&self.network_model.borrow());
         if self.network_rendered.replace(true) && *previous == *model {
-            // The core repeats the state after a command failed, to take back
-            // a switch that moved on the click.
             self.network.sync_switches();
             return;
         }
@@ -537,7 +513,6 @@ impl Toggles {
 
     pub fn render_kdeconnect(&self, model: &KdeConnectModel) {
         self.kdeconnect_daemon.set(model.daemon);
-        // Clickable while missing, since a click looks for it again.
         self.kdeconnect.set_available(true, KDECONNECT_MISSING);
         let connected = model.connected().next();
         self.kdeconnect
@@ -572,15 +547,12 @@ impl Toggles {
         }
     }
 
-    /// Show an error on the open network page, or below the toggles while
-    /// both pages are closed.
     pub fn show_network_error(&self, message: &str) {
         self.network_failure.borrow_mut().take();
         self.place_network_error(message);
         self.network.sync_switches();
     }
 
-    /// A connection that NetworkManager started did not come up.
     pub fn show_activation_failure(&self, failure: &ActivationFailure) {
         let name = match &failure.target {
             ActivationTarget::Wifi { ssid } => {
@@ -737,14 +709,11 @@ impl Toggle {
 
         let icon_box = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         icon_box.add_css_class("QuickToggleIcon");
-        // Keep the rounded box square instead of letting the two-line label
-        // stretch it vertically, and center the icon inside it.
         icon_box.set_halign(gtk::Align::Start);
         icon_box.set_valign(gtk::Align::Center);
         let icon = gtk::Image::from_icon_name(icon);
         icon.set_halign(gtk::Align::Center);
         icon.set_valign(gtk::Align::Center);
-        // Fill the fixed-size box so the glyph centers instead of sitting left.
         icon.set_hexpand(true);
         icon.set_vexpand(true);
         icon_box.append(&icon);
@@ -760,7 +729,6 @@ impl Toggle {
         status.set_xalign(0.0);
         status.set_hexpand(true);
         status.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        // A long network or device name must not widen the card.
         status.set_max_width_chars(14);
         meta.append(&name);
         meta.append(&status);
@@ -878,7 +846,6 @@ mod tests {
         assert!(resolves(None, &home, &off));
         assert!(resolves(None, &on("home", DeviceState::IpConfig), &home));
 
-        // Signal strength alone says nothing about the command.
         let mut weaker = home.clone();
         weaker.wifi.active_strength = Some(10);
         assert!(!resolves(None, &home, &weaker));

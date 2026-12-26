@@ -1,10 +1,3 @@
-//! The power profiles service.
-//!
-//! Subscribes to `power-profiles-daemon`, then reads and publishes a snapshot,
-//! and re-reads the daemon on every property change. The daemon is optional:
-//! a missing service reports the feature as unavailable and retries with
-//! backoff, so the rest of quick settings keeps working.
-
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -22,7 +15,6 @@ use crate::service::{seed, stop_task, wait_or_closed};
 #[derive(Debug, Clone)]
 pub struct PowerProfilesServiceConfig {
     pub retry: RetryPolicy,
-    /// A connection that lasted this long resets the backoff.
     pub stable_connection: Duration,
 }
 
@@ -56,7 +48,6 @@ impl PowerProfilesService {
         Self { backend, config }
     }
 
-    /// Runs until the command receiver closes or the event receiver is dropped.
     pub async fn run(
         self,
         commands: Receiver<PowerProfileCommand>,
@@ -90,7 +81,6 @@ impl PowerProfilesService {
             let backend = Arc::clone(&self.backend);
             let mut watch = tokio::spawn(async move { backend.watch(watch_tx).await });
             let connected_at = Instant::now();
-            // `None` until the first snapshot after the watch is ready.
             let mut state: Option<PowerProfilesModel> = None;
 
             loop {
@@ -108,8 +98,6 @@ impl PowerProfilesService {
                         let Ok(mut event) = event else {
                             break;
                         };
-                        // One read covers every change already queued. A
-                        // queued reconnect still makes it a fresh snapshot.
                         while let Ok(queued) = watch_rx.try_recv() {
                             if event == PowerProfilesBackendEvent::Changed {
                                 event = queued;
@@ -189,7 +177,6 @@ impl PowerProfilesService {
         }
     }
 
-    /// Cycle steps from `state`, the model the UI was last sent.
     async fn handle_command(
         &self,
         command: PowerProfileCommand,
@@ -466,7 +453,6 @@ mod tests {
         let _ = next_power_event(&events).await;
         backend.wait_until_watching().await;
 
-        // A change the daemon has not announced yet does not move the cycle.
         backend.set_model(model(PowerProfile::Performance)).await;
         commands.send(PowerProfileCommand::Cycle).await.unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;

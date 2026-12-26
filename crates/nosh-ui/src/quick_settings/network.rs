@@ -22,7 +22,6 @@ use super::rows::{
     InlineForm, Row, RowButton, RowList,
 };
 
-/// The last network state, shared by the toggles and both pages.
 pub(crate) type SharedModel = Rc<RefCell<Rc<NetworkModel>>>;
 
 pub struct NetworkPanel {
@@ -37,7 +36,6 @@ pub struct NetworkPanel {
     password: InlineForm,
     password_entry: gtk::PasswordEntry,
     forget: InlineForm,
-    /// The raw SSID the open form is for.
     form_ssid: RefCell<Option<Vec<u8>>>,
     /// Networks that refused the password in their saved profile. A click on
     /// one asks for the password instead of failing the same way again.
@@ -143,7 +141,6 @@ impl NetworkPanel {
         {
             let panel = Rc::clone(&panel);
             panel.clone().password.connect_cancel(move || {
-                // The next click tries the saved password again.
                 if let Some(ssid) = panel.close_form() {
                     panel.refused.borrow_mut().remove(&ssid);
                 }
@@ -207,7 +204,6 @@ impl NetworkPanel {
         self.dropdown.is_open()
     }
 
-    /// Opening asks for access points. Closing releases them.
     pub fn set_open(self: &Rc<Self>, open: bool) {
         if self.dropdown.is_open() == open {
             return;
@@ -227,14 +223,12 @@ impl NetworkPanel {
         self.render();
     }
 
-    /// Show the shared model.
     pub fn render(self: &Rc<Self>) {
         let model = Rc::clone(&self.model.borrow());
         if let Some(ssid) = connected_ssid(&model) {
             self.refused
                 .borrow_mut()
                 .retain(|refused| ssid_to_utf8(refused) != ssid);
-            // It came up after all, for example on a retry.
             let asking = self.form_ssid.borrow().as_deref().map(ssid_to_utf8);
             if asking.as_deref() == Some(ssid) && self.password.widget().parent().is_some() {
                 self.close_form();
@@ -284,8 +278,6 @@ impl NetworkPanel {
             .update(&entries, || WifiRow::new(Rc::downgrade(self)));
     }
 
-    /// Put every switch back to what the core last reported. A switch moves
-    /// on the click, before the command has run.
     pub fn sync_switches(&self) {
         let enabled = self.model.borrow().wifi.enabled;
         self.updating.set(true);
@@ -298,14 +290,11 @@ impl NetworkPanel {
         set_message(&self.message, text);
     }
 
-    /// A network did not come up. When its password was refused, ask for it
-    /// now if the page is open, or on the next click.
     pub fn activation_failed(self: &Rc<Self>, ssid: &[u8], needs_password: bool) {
         if !needs_password {
             return;
         }
         self.refused.borrow_mut().insert(ssid.to_vec());
-        // Leave a form the user is already filling in alone.
         if !self.dropdown.is_open() || self.form_ssid.borrow().is_some() {
             return;
         }
@@ -320,7 +309,6 @@ impl NetworkPanel {
         }
     }
 
-    /// Returns whether a scan makes sense now, and asks for it.
     fn scan(&self) -> bool {
         let usable = {
             let model = self.model.borrow();
@@ -370,7 +358,6 @@ impl NetworkPanel {
         self.wifi.show_form(&network.id, form.widget());
     }
 
-    /// Returns the SSID the form was for.
     fn close_form(&self) -> Option<Vec<u8>> {
         let ssid = self.form_ssid.borrow_mut().take()?;
         self.wifi.hide_form();
@@ -396,7 +383,6 @@ impl NetworkPanel {
     }
 }
 
-/// What a click on a Wi-Fi network does.
 #[derive(Debug, PartialEq, Eq)]
 enum ClickAction {
     Disconnect,
@@ -405,7 +391,6 @@ enum ClickAction {
     Explain(&'static str),
 }
 
-/// `refused` says that the network refused the saved password.
 fn click_action(network: &AccessPointModel, refused: bool) -> ClickAction {
     if network.active {
         ClickAction::Disconnect
@@ -527,7 +512,6 @@ impl Row for WiredRow {
 #[derive(Clone, PartialEq, Eq)]
 struct WifiEntry {
     network: AccessPointModel,
-    /// The device state, for the network it is on.
     state: Option<DeviceState>,
 }
 
@@ -606,7 +590,6 @@ impl Row for WifiRow {
     }
 }
 
-/// The VPN page. It has no scan and no side effects on open.
 pub struct VpnPanel {
     dropdown: Dropdown,
     list: RowList<VpnRow>,
@@ -703,7 +686,6 @@ impl VpnPanel {
         self.render();
     }
 
-    /// Show the shared model.
     pub fn render(self: &Rc<Self>) {
         if !self.dropdown.is_open() {
             return;
@@ -712,7 +694,6 @@ impl VpnPanel {
         let profiles = &model.vpn.profiles;
         let confirm = self.confirm_uuid.borrow().clone();
         if let Some(uuid) = confirm {
-            // The tunnel went down by itself: nothing left to confirm.
             if !profiles
                 .iter()
                 .any(|profile| profile.uuid == uuid && profile.active && profile.external)
@@ -861,7 +842,6 @@ mod tests {
     fn an_enterprise_network_needs_a_profile() {
         let new = network(SecurityType::Wpa2Enterprise, false);
         assert!(matches!(click_action(&new, false), ClickAction::Explain(_)));
-        // A password alone cannot repair its profile.
         let saved = network(SecurityType::Wpa2Enterprise, true);
         assert_eq!(click_action(&saved, true), ClickAction::Connect);
     }

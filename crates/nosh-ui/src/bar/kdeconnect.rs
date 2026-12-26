@@ -1,5 +1,3 @@
-//! The bar KDE Connect icon, shown while a paired device is connected.
-
 use gtk::prelude::*;
 use gtk4 as gtk;
 use nosh_core::KdeConnectModel;

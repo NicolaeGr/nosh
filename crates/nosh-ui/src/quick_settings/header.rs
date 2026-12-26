@@ -1,5 +1,3 @@
-//! The quick settings header: battery state and the session entry point.
-
 use gtk::glib;
 use gtk::prelude::*;
 use gtk4 as gtk;

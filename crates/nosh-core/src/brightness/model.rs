@@ -1,8 +1,3 @@
-//! Brightness devices, the gamma curve, and snapshot entries.
-//!
-//! Percent values are `0.0..=100.0`. Internal backlights use the same square
-//! curve as `brightnessctl --exponent=2.0`. DDC/CI uses the display's own scale.
-
 use std::fmt;
 use std::str::FromStr;
 
@@ -14,10 +9,8 @@ use crate::origin::ChangeOrigin;
 /// The exponent used by `brightnessctl --exponent=2.0` and direct sysfs
 /// writes. The slider and the CLI must use the same value.
 pub const GAMMA: f64 = 2.0;
-/// One keyboard step.
 pub const BRIGHTNESS_STEP: f64 = 5.0;
 pub const DIM_PERCENT: f64 = 10.0;
-/// A difference smaller than this is not reported as a change.
 pub const PERCENT_EPSILON: f64 = 0.05;
 
 /// Why the screen is dimmed.
@@ -27,13 +20,9 @@ pub const PERCENT_EPSILON: f64 = 0.05;
 /// cannot undo the dim of a session lock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DimReason {
-    /// An idle listener asked for the dim.
     Idle,
-    /// The session lock screen is up.
     Lock,
-    /// A suspend or resume transition.
     Sleep,
-    /// An explicit user request, from a menu action or the command line.
     Manual,
 }
 
@@ -64,7 +53,6 @@ impl fmt::Display for DimReason {
     }
 }
 
-/// Where a brightness device lives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BrightnessKind {
     Internal,
@@ -92,11 +80,8 @@ impl BrightnessKind {
 /// `backlight:<name>`, `ddc:<bus>:<display>`, and `command:<name>`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum BrightnessDeviceId {
-    /// A sysfs backlight name, for example `intel_backlight`.
     Backlight(String),
-    /// An I2C bus and the connector or monitor name on it.
     Ddc { bus: u8, display: String },
-    /// A user-configured command target.
     Named(String),
 }
 
@@ -171,17 +156,13 @@ pub struct BrightnessDevice {
     pub id: BrightnessDeviceId,
     pub kind: BrightnessKind,
     pub name: String,
-    /// Compositor output name when it can be matched, for example `DP-1`.
     pub connector: Option<String>,
-    /// `0.0..=100.0`.
     pub percent: f64,
-    /// A value the UI may show before the service confirms the write.
     pub pending_percent: Option<f64>,
     pub available: bool,
     pub raw: Option<u32>,
     pub max_raw: Option<u32>,
     pub ddc_bus: Option<u8>,
-    /// The backend that currently controls the device.
     pub backend: Option<&'static str>,
 }
 
@@ -202,7 +183,6 @@ impl BrightnessReading {
     }
 }
 
-/// A device discovered by a backend before it is bound.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BrightnessDeviceInfo {
     pub id: BrightnessDeviceId,
@@ -236,7 +216,6 @@ impl BrightnessDeviceInfo {
     }
 }
 
-/// Rounds to two decimal places so repeated steps do not drift.
 pub fn round_percent(percent: f64) -> f64 {
     (percent * 100.0).round() / 100.0
 }
@@ -245,7 +224,6 @@ pub fn clamp_percent(percent: f64) -> f64 {
     round_percent(percent.clamp(0.0, 100.0))
 }
 
-/// Converts a raw sysfs value to a percentage through the square curve.
 pub fn percent_from_raw(raw: u32, max: u32) -> f64 {
     if max == 0 {
         return 0.0;
@@ -254,7 +232,6 @@ pub fn percent_from_raw(raw: u32, max: u32) -> f64 {
     round_percent(ratio.powf(1.0 / GAMMA) * 100.0)
 }
 
-/// Converts a percentage to a raw sysfs value through the square curve.
 pub fn raw_from_percent(percent: f64, max: u32) -> u32 {
     if max == 0 {
         return 0;
@@ -281,7 +258,6 @@ pub fn linear_raw_from_percent(percent: f64, max: u32) -> u32 {
     (max as f64 * fraction).round().clamp(0.0, max as f64) as u32
 }
 
-/// One entry in the brightness snapshot file.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BrightnessSnapshotEntry {
     pub id: String,
@@ -311,7 +287,6 @@ impl BrightnessSnapshotEntry {
         }
     }
 
-    /// Whether the entry refers to the same device id.
     pub fn matches(&self, device: &BrightnessDevice) -> bool {
         self.id == device.id.stable_id()
     }
@@ -349,7 +324,6 @@ impl BrightnessSnapshotFile {
     }
 }
 
-/// A command for the brightness service.
 #[derive(Debug, Clone, PartialEq)]
 pub enum BrightnessCommand {
     Set(f64),
@@ -371,7 +345,6 @@ pub enum BrightnessCommand {
 
 #[derive(Debug, Clone)]
 pub enum BrightnessEvent {
-    /// Complete device list after startup, a rescan, or a device change.
     Snapshot(Vec<BrightnessDevice>),
     DeviceChanged {
         device: BrightnessDeviceId,
@@ -379,7 +352,6 @@ pub enum BrightnessEvent {
         old: f64,
         origin: ChangeOrigin,
     },
-    /// A value is queued but not written yet.
     Pending {
         device: BrightnessDeviceId,
         target: f64,

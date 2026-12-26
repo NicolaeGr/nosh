@@ -31,9 +31,6 @@ impl Volume {
             available: Cell::new(false),
         });
 
-        // DISCRETE makes GTK accumulate touchpad and high-resolution wheel
-        // deltas into whole steps, so a touchpad swipe moves the volume in
-        // proportion to its length instead of one step per event.
         let controller = gtk::EventControllerScroll::new(
             gtk::EventControllerScrollFlags::VERTICAL | gtk::EventControllerScrollFlags::DISCRETE,
         );
@@ -91,8 +88,6 @@ impl Volume {
     }
 }
 
-/// Scrolling up raises the volume. A fast wheel may report several steps in
-/// one event.
 fn scroll_delta(dy: f64) -> Option<f64> {
     let steps = dy.round();
     (steps != 0.0).then_some(-steps * VOLUME_STEP)

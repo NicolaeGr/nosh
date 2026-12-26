@@ -1,12 +1,3 @@
-//! The centre island panel: its window, header, and animation. The submodules
-//! hold the notifications, the calendar with the panel feed, and the media tab.
-//!
-//! The panel is a transparent overlay window with a single card. The card
-//! starts at the measured centre island, grows to the panel size with an
-//! overshoot, and shrinks back before the window is hidden. The clock label
-//! stays pinned to the card's left edge and the media label to its right edge,
-//! so they travel to opposite corners while the card grows.
-
 mod art;
 mod calendar;
 mod feed;
@@ -30,34 +21,25 @@ use calendar::CalendarView;
 use media::MediaView;
 use notifications::NotificationsView;
 
-/// Panel size in logical pixels. The stylesheet uses a 12px root font. The
-/// calendar tab is wider than the media tab.
 const CALENDAR_WIDTH: i32 = 48 * 12;
 const MEDIA_WIDTH: i32 = 32 * 12;
 const PANEL_HEIGHT: i32 = 29 * 12;
 const OPEN_SECONDS: f64 = 0.36;
 const CLOSE_SECONDS: f64 = 0.24;
 const TAB_SECONDS: f64 = 0.28;
-/// Grace period before a hover-opened panel closes when the pointer leaves.
 const HOVER_CLOSE_MS: u64 = 450;
-/// Distance from the card's top corners to the clock and media labels.
 const HEADER_INSET: i32 = 12;
-/// Padding inside the header buttons, matching the stylesheet.
 const HEADER_PAD_X: i32 = 3;
 const HEADER_PAD_Y: i32 = 2;
 
-/// The calendar column keeps one third of the panel content width. The panel
-/// padding and divider take the rest.
 const CALENDAR_COLUMN_WIDTH: i32 = 176;
 
-/// Which tab the panel shows.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
     Calendar,
     Media,
 }
 
-/// One widget rectangle in monitor coordinates.
 #[derive(Clone, Copy)]
 pub struct Rect {
     pub x: i32,
@@ -66,7 +48,6 @@ pub struct Rect {
     pub height: i32,
 }
 
-/// The pieces of the centre island the panel animation starts from.
 #[derive(Clone, Copy)]
 pub struct Geometry {
     pub island: Rect,
@@ -82,7 +63,6 @@ enum State {
     Closing,
 }
 
-/// The collapsed margins, restored at the end of the close animation.
 #[derive(Clone, Copy)]
 struct Collapsed {
     width: i32,
@@ -116,7 +96,6 @@ struct Inner {
     collapsed: Cell<Collapsed>,
     hover_close: Cell<bool>,
     leave_timer: RefCell<Option<glib::SourceId>>,
-    /// The one-second panel clock, armed only while the panel is on screen.
     clock_timer: RefCell<Option<glib::SourceId>>,
     restore: RefCell<Option<Box<dyn Fn()>>>,
 }
@@ -281,7 +260,6 @@ impl CenterPanelWindow {
         let inner = &self.inner;
         match inner.state.get() {
             State::Closed => return,
-            // Already told the panel feed; just cancel the animation.
             State::Closing => inner.generation.set(inner.generation.get().wrapping_add(1)),
             _ => {
                 begin_close(inner);
@@ -290,21 +268,16 @@ impl CenterPanelWindow {
         finish_close(inner);
     }
 
-    /// Shows the panel feed section. `None` means the script is not running.
     pub fn set_feed(&self, snapshot: Option<&FeedSnapshot>) {
         self.inner.calendar.set_feed(snapshot);
     }
 
-    /// Rebuilds the notification list after it changed. A hidden panel waits,
-    /// because `open` rebuilds it anyway.
     pub fn refresh_notifications(&self) {
         if self.is_open() {
             self.inner.notifications_view.queue_refresh();
         }
     }
 
-    /// Updates the media tab and the header label. When the player stops, the
-    /// media header hides and an open media tab falls back to the calendar.
     pub fn set_media(&self, model: &MediaModel) {
         self.inner.media_view.render(model);
         if model.is_active() {
@@ -327,10 +300,6 @@ impl CenterPanelWindow {
         }
     }
 
-    /// Opens the panel from `geometry`, the centre island in monitor coordinates.
-    ///
-    /// `restore` runs after the close animation has finished. The caller uses
-    /// it to bring the real island back.
     pub fn open(
         &self,
         monitor: Option<&gdk::Monitor>,
@@ -395,9 +364,6 @@ impl CenterPanelWindow {
     }
 }
 
-/// Arms the one-second clock. The panel closes and restores the real island
-/// when it is done, so nothing here is needed while it is hidden and the bar
-/// carries its own clock.
 fn arm_clock(inner: &Rc<Inner>) {
     if inner.clock_timer.borrow().is_some() {
         return;
@@ -510,8 +476,6 @@ fn close_window(inner: &Rc<Inner>) {
     });
 }
 
-/// Starts a close: stops input, tells the panel feed, and cancels any
-/// running animation. Returns the new animation generation.
 fn begin_close(inner: &Rc<Inner>) -> u64 {
     inner.state.set(State::Closing);
     inner.core.send(PanelFeedCommand::Closed);
@@ -528,8 +492,6 @@ fn begin_close(inner: &Rc<Inner>) -> u64 {
     generation
 }
 
-/// Hides the window and brings the bar island back. `open` sets the card
-/// geometry again, so nothing else needs resetting here.
 fn finish_close(inner: &Rc<Inner>) {
     inner.window.set_visible(false);
     inner.state.set(State::Closed);
@@ -681,7 +643,6 @@ fn tab_name(tab: Tab) -> &'static str {
     }
 }
 
-/// Builds one of the two clickable labels that sit above the panel content.
 fn header_button(icon_name: Option<&str>) -> (gtk::Label, gtk::Button) {
     let button = gtk::Button::new();
     button.add_css_class("CenterPanelHeaderButton");

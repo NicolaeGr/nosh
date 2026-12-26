@@ -1,8 +1,3 @@
-//! Power profiles from `power-profiles-daemon` or tuned-ppd.
-//!
-//! The daemon is a soft dependency. When it is missing the service reports
-//! itself as unavailable and the quick settings control hides.
-
 pub mod backend;
 pub mod dbus;
 pub mod model;

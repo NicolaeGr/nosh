@@ -1,9 +1,3 @@
-//! The commands the UI sends to the core.
-//!
-//! Each service owns its command type, next to its model, and receives only
-//! that type. This enum wraps them, so a command cannot reach the wrong
-//! service.
-
 use crate::audio::AudioCommand;
 use crate::auth::AuthCommand;
 use crate::bluetooth::BluetoothCommand;
@@ -23,10 +17,6 @@ use crate::session_lock::SessionLockCommand;
 use crate::tray::TrayCommand;
 use crate::workspaces::WorkspaceCommand;
 
-/// User intent. Sending a command does not block the caller.
-///
-/// Every service command converts into this with `into()`, so callers can
-/// pass `AudioCommand::SetVolume(0.5)` where a `Command` is expected.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Command {
     Workspaces(WorkspaceCommand),
@@ -44,10 +34,8 @@ pub enum Command {
     Notifications(NotificationCommand),
     Auth(AuthCommand),
     Polkit(PolkitCommand),
-    /// Run a session action after the UI has authenticated the user.
     Power(PowerAction),
     PanelFeed(PanelFeedCommand),
-    /// The UI's lock state, for sleep handling and logind's `LockedHint`.
     SessionLock(SessionLockCommand),
 }
 

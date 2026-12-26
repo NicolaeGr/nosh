@@ -1,6 +1,3 @@
-//! The calendar column of the centre panel: the month grid and the panel
-//! feed cards.
-
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -12,14 +9,10 @@ use nosh_core::FeedSnapshot;
 use super::feed::{FeedCardWidgets, FeedGraph};
 use super::section_title;
 
-/// Side of a calendar day cell, matching 1.75em at the 12px root font.
 const DAY_CELL: i32 = 21;
 
-/// Cards that fit in the calendar column.
 const FEED_CARDS: usize = 3;
 
-/// The calendar side: a working month switcher, the day grid, and the panel
-/// feed's cards with a graph of the selected card's history.
 pub(super) struct CalendarView {
     root: gtk::Box,
     /// The date above the panel tabs. It is set on every render, so a panel
@@ -27,15 +20,10 @@ pub(super) struct CalendarView {
     date: gtk::Label,
     month_label: gtk::Label,
     grid_slot: gtk::Box,
-    /// Hidden until the panel feed reports, so without a script the calendar
-    /// column shows nothing of it.
     feed: gtk::Box,
     feed_title: gtk::Label,
     cards: gtk::Box,
-    /// The card buttons, kept across snapshots so a refresh only changes
-    /// their text.
     pub(super) card_widgets: RefCell<Vec<FeedCardWidgets>>,
-    /// Shown in the card row when the feed has no cards.
     cards_empty: gtk::Label,
     pub(super) graph: Rc<FeedGraph>,
     offset: Cell<i32>,
@@ -65,8 +53,6 @@ impl CalendarView {
         let grid_slot = gtk::Box::new(gtk::Orientation::Vertical, 0);
         root.append(&grid_slot);
 
-        // The same spacing as `root`, so the section lays out as if its
-        // children sat in the column directly.
         let feed = gtk::Box::new(gtk::Orientation::Vertical, 5);
         feed.add_css_class("FeedSection");
         feed.set_vexpand(true);
@@ -211,7 +197,6 @@ impl CalendarView {
     }
 
     pub(super) fn render(&self) {
-        // The time axis ends at now, so it moves on while the panel is shut.
         self.graph.refresh();
         self.date.set_text(&today_text());
         let month = Month::for_offset(self.offset.get());
@@ -228,7 +213,6 @@ fn weekday_header() -> gtk::Box {
     row.add_css_class("CalendarWeekdays");
     row.set_halign(gtk::Align::Center);
     row.set_homogeneous(true);
-    // Monday first, matching the day grid.
     for day in ["M", "T", "W", "T", "F", "S", "S"] {
         let label = gtk::Label::new(Some(day));
         label.add_css_class("CalendarWeekday");
@@ -307,8 +291,6 @@ struct Month {
 }
 
 impl Month {
-    /// The month `offset` months from now. Without a usable clock the grid is
-    /// empty rather than showing a made-up month.
     fn for_offset(offset: i32) -> Self {
         let now = glib::DateTime::now_local().or_else(|_| glib::DateTime::now_utc());
         now.ok()

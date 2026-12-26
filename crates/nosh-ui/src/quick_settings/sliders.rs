@@ -1,5 +1,3 @@
-//! Brightness, output, and input sliders with one open device list.
-
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -159,9 +157,7 @@ struct SliderBlock {
     kind: EndpointKind,
     core: Rc<Core>,
     root: gtk::Box,
-    /// The default device's name, or the block's name without one.
     title: gtk::Label,
-    /// "Audio" or "Microphone".
     name: String,
     icon: gtk::Image,
     mute: gtk::Button,
@@ -185,7 +181,6 @@ impl SliderBlock {
         label.add_css_class("SliderBlockName");
         label.set_xalign(0.0);
         label.set_hexpand(true);
-        // A long device name must not widen the card.
         label.set_ellipsize(gtk::pango::EllipsizeMode::End);
         label.set_width_chars(1);
         let expand = gtk::Button::new();
@@ -446,7 +441,6 @@ fn endpoint_name(endpoint: &AudioEndpoint) -> String {
     }
 }
 
-/// A slider for a volume, where 1.0 is 100 percent.
 fn volume_slider(kind: EndpointKind, on_change: impl Fn(f64) + 'static) -> LevelSlider {
     LevelSlider::new(
         (kind.max_volume() * 100.0).round(),
@@ -455,13 +449,10 @@ fn volume_slider(kind: EndpointKind, on_change: impl Fn(f64) + 'static) -> Level
     )
 }
 
-/// The first percentage that amplifies the signal. A microphone has none.
 fn overamp_from(kind: EndpointKind) -> Option<f64> {
     (kind == EndpointKind::Sink).then_some(101.0)
 }
 
-/// The device that stands for all of them: the built-in panel, or else the
-/// first one that works.
 pub(crate) fn master_device(devices: &[BrightnessDevice]) -> Option<&BrightnessDevice> {
     devices
         .iter()

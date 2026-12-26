@@ -32,14 +32,9 @@ pub struct ResolvedWorkspace {
     pub backend: WorkspaceBackendRef,
     pub name: &'static str,
     pub capabilities: WorkspaceCapabilities,
-    /// Position in the candidate list. Zero is the most specific backend.
     pub priority: usize,
 }
 
-/// Tries candidates from most specific to most generic.
-///
-/// A candidate wins when its probe succeeds and it provides every required
-/// capability. A probe must not change state.
 pub async fn resolve_workspace(
     feature: &'static str,
     candidates: Vec<WorkspaceCandidate>,

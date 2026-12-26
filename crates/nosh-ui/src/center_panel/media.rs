@@ -1,5 +1,3 @@
-//! The media tab of the centre panel.
-
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -20,10 +18,6 @@ use super::marquee::Marquee;
 /// failed read is retried once a second for this many ticks.
 const ART_RETRIES: u8 = 10;
 
-/// The media tab: cover art with the track text and transport controls on
-/// top, then the seek bar and the volume slider. The widget keeps the last
-/// model so the one-second tick can advance the elapsed time without waiting
-/// for a D-Bus event.
 pub(super) struct MediaView {
     root: gtk::Box,
     art: gtk::Overlay,
@@ -33,25 +27,16 @@ pub(super) struct MediaView {
     /// drop the art URL from its metadata while keeping the track, so the URL
     /// alone cannot tell the panel when to reload.
     art_key: RefCell<String>,
-    /// The art URL of the current track, used by the retry loop.
     art_url: RefCell<String>,
-    /// The player identity. It decides whether the browser art fallback runs.
     identity: RefCell<String>,
     /// The directory Firefox-family browsers write their artwork into. Only
     /// a Firefox-family player sets it, so another player's art directory
     /// never stands in for the browser's.
     art_dir: RefCell<Option<PathBuf>>,
-    /// When the current track was first seen. Artwork older than this belongs
-    /// to the previous track.
     track_started: Cell<Option<SystemTime>>,
-    /// The first track may use whatever image the browser already has, since
-    /// the shell can start long after the browser wrote it.
     allow_any_art: Cell<bool>,
     art_loaded: Cell<bool>,
-    /// Whether a load for the current track is in flight.
     art_loading: Cell<bool>,
-    /// Load attempts for the current track, every one counted against
-    /// `ART_RETRIES`.
     art_retries: Cell<u8>,
     /// Bumped on every track change, so a load that finishes late for an
     /// earlier track is dropped.
@@ -66,7 +51,6 @@ pub(super) struct MediaView {
     /// Whether the pointer holds the seek slider. Model updates leave a held
     /// knob alone, and the seek is sent once on release.
     seek_dragging: Rc<Cell<bool>>,
-    /// Where the held seek knob is, sent on release.
     seek_pending: Cell<Option<f64>>,
     elapsed: gtk::Label,
     total: gtk::Label,
@@ -91,8 +75,6 @@ impl MediaView {
         sheet.set_halign(gtk::Align::Fill);
         sheet.set_valign(gtk::Align::Center);
 
-        // The art keeps the source aspect ratio, so the overlay is sized from
-        // the image and centered in the sheet.
         let art = gtk::Overlay::new();
         art.add_css_class("MediaArt");
         art.set_halign(gtk::Align::Center);
@@ -236,8 +218,6 @@ impl MediaView {
                 if let Some(view) = weak.upgrade() {
                     let value = value.clamp(0.0, 1.0);
                     if view.seek_dragging.get() {
-                        // A drag sends one seek on release. Until then only
-                        // the time label follows the knob.
                         view.seek_pending.set(Some(value));
                         let length = view.model.borrow().length;
                         if let Some(length) = length {
@@ -296,18 +276,13 @@ impl MediaView {
         ));
     }
 
-    /// Tells the core whether the media view is on screen. The service polls
-    /// the playback position only when it is. The bar's title arrives over the
-    /// watch.
     pub(super) fn set_visible(&self, visible: bool) {
         if visible {
-            // Art written while the tab was hidden gets another round.
             self.art_retries.set(0);
         }
         self.core.send(MediaCommand::SetVisible(visible));
     }
 
-    /// Shows the player the core picked.
     pub(super) fn render(self: &Rc<Self>, model: &MediaModel) {
         let active = model.is_active();
         let (title, subtitle) = if active {
@@ -377,16 +352,6 @@ impl MediaView {
         self.updated.set(Instant::now());
     }
 
-    /// Loads the cover art for the current track. A player may publish the URL
-    /// before the file it points at is complete, so the panel tick keeps
-    /// retrying instead of leaving the placeholder for the rest of the track.
-    /// Firefox-family browsers sometimes omit the URL entirely while still
-    /// writing the image, so that case falls back to the newest file in their
-    /// artwork directory.
-    ///
-    /// Every attempt counts against `ART_RETRIES`. Files are read and decoded
-    /// at the shown size on a worker thread, and remote URLs are fetched
-    /// asynchronously, so the UI thread never waits on a load.
     fn refresh_art(self: &Rc<Self>) {
         if self.art_loaded.get() || self.art_loading.get() {
             return;
@@ -452,7 +417,6 @@ impl MediaView {
         });
     }
 
-    /// Shows a finished load, unless the track changed meanwhile.
     fn finish_art(
         &self,
         generation: u64,

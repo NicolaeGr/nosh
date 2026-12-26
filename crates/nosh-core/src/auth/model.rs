@@ -1,8 +1,3 @@
-//! Authentication requests and results.
-//!
-//! The password never leaves the process, and every copy of a [`Secret`] is
-//! wiped when it is dropped.
-
 use std::fmt;
 
 use zeroize::Zeroize;
@@ -42,19 +37,16 @@ impl Drop for Secret {
     }
 }
 
-/// One password check.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthRequest {
     pub username: String,
     pub password: Secret,
 }
 
-/// Why a backend check failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuthFailure {
     /// The credentials were wrong. Only these count toward the lockout.
     Rejected(String),
-    /// Anything else, such as an expired account or a broken PAM stack.
     Error(String),
 }
 
@@ -66,17 +58,10 @@ impl AuthFailure {
     }
 }
 
-/// The result of a password check.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthResult {
-    /// The value the UI sent with the request. The UI uses it to ignore a late
-    /// reply for a dialog that has already closed.
     pub request_id: u64,
-    /// The failure message, or `None` on success.
     pub error: Option<String>,
-    /// What the PAM stack said during the check (PAM_TEXT_INFO and
-    /// PAM_ERROR_MSG), in order. A fingerprint module's "Place your finger"
-    /// prompt lands here, as do lockout notices from pam_faillock.
     pub messages: Vec<String>,
 }
 
@@ -97,7 +82,6 @@ impl AuthResult {
         }
     }
 
-    /// Attaches the messages the backend sent during the check.
     pub fn with_messages(mut self, messages: Vec<String>) -> Self {
         self.messages = messages;
         self
@@ -108,10 +92,8 @@ impl AuthResult {
     }
 }
 
-/// A command for the authentication service.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuthCommand {
-    /// Check a password. The reply is an [`AuthEvent`].
     Authenticate {
         request_id: u64,
         username: String,
@@ -119,7 +101,6 @@ pub enum AuthCommand {
     },
 }
 
-/// The result of one password check.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuthEvent {
     Finished(AuthResult),

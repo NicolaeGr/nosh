@@ -1,9 +1,3 @@
-//! One notification card.
-//!
-//! The card shows one notification and plays the exit animation. The core owns
-//! the timeout: the card only says when it is on screen and when the pointer
-//! is over it.
-
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 use std::time::Duration;
@@ -20,8 +14,6 @@ use super::markup::set_body_markup;
 const DISMISS: Duration = Duration::from_millis(250);
 const ICON_PIXELS: i32 = 24;
 const DEFAULT_ACTION: &str = "default";
-/// Actions without a button: a click on the card runs the default one, and the
-/// close button and the timeout cover the others.
 const HIDDEN_ACTIONS: [&str; 3] = [DEFAULT_ACTION, "dismiss", "expire"];
 
 pub struct NotificationCard {
@@ -36,8 +28,6 @@ pub struct NotificationCard {
 }
 
 impl NotificationCard {
-    /// Builds the card and starts the notification's timeout. Call
-    /// [`Self::stop`] when the card is removed early.
     pub fn new(notification: &Notification, core: Rc<Core>, on_done: Rc<dyn Fn(u32)>) -> Rc<Self> {
         let root = gtk::Box::new(gtk::Orientation::Vertical, 4);
         root.add_css_class("NotificationCard");
@@ -156,7 +146,6 @@ impl NotificationCard {
             click.set_button(gtk::gdk::BUTTON_PRIMARY);
             let core = Rc::clone(&core);
             let id = notification.id;
-            // The buttons and links on the card claim their own clicks.
             click.connect_released(move |click, _, _, _| {
                 if let Some(card) = click.widget() {
                     invoke(&core, &card, id, DEFAULT_ACTION);
@@ -231,7 +220,6 @@ impl NotificationCard {
         &self.root
     }
 
-    /// Sends the dismiss command, then plays the exit animation.
     pub fn close(self: &Rc<Self>) {
         self.core.send(NotificationCommand::Dismiss(self.id));
         self.dismiss();
@@ -243,8 +231,6 @@ impl NotificationCard {
         self.set_hovered(false);
     }
 
-    /// Plays the exit animation without sending a command. Used when the core
-    /// reports that the notification is already gone.
     pub fn dismiss(self: &Rc<Self>) {
         if self.dismissed.replace(true) {
             return;
@@ -264,8 +250,6 @@ impl NotificationCard {
         *self.dismissal.borrow_mut() = Some(source);
     }
 
-    /// Cancels a pending removal without animating. Called
-    /// when the overlay drops the card for another reason.
     pub fn stop(&self) {
         self.dismissed.set(true);
         if let Some(source) = self.dismissal.borrow_mut().take() {
@@ -285,7 +269,6 @@ impl NotificationCard {
     }
 }
 
-/// Runs an action, with a token that lets the application raise its window.
 fn invoke(core: &Core, widget: &impl IsA<gtk::Widget>, id: u32, action: &str) {
     let activation_token = widget
         .display()

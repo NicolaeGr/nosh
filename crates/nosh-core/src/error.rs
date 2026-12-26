@@ -2,7 +2,6 @@ use std::ffi::OsString;
 
 use thiserror::Error;
 
-/// A failure to start the core runtime.
 #[derive(Debug, Error)]
 pub enum CoreError {
     #[error(transparent)]
@@ -11,7 +10,6 @@ pub enum CoreError {
     Runtime(#[from] std::io::Error),
 }
 
-/// A failure to resolve an XDG path.
 #[derive(Debug, Error)]
 pub enum PathError {
     #[error("cannot determine the user home directory: HOME is not set")]
@@ -22,7 +20,6 @@ pub enum PathError {
     NonUtf8 { name: &'static str, value: OsString },
 }
 
-/// A backend failed to probe, read, or write.
 #[derive(Debug, Clone, Error)]
 pub enum BackendError {
     #[error("backend is unavailable: {0}")]
@@ -38,13 +35,10 @@ pub enum BackendError {
     Json(String),
     #[error("no backend satisfies the required capabilities")]
     NoBackend,
-    /// A user-facing message that needs no backend prefix.
     #[error("{0}")]
     Message(String),
 }
 
-/// A monitor layout operation failed. The messages are short and safe to show
-/// to the user. A missing monitor never stops the service.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum MonitorError {
     #[error("monitor {0:?} was not found")]
@@ -67,7 +61,6 @@ pub enum MonitorError {
     Write(String),
 }
 
-/// A brightness device failed to probe, read, or write.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum BrightnessError {
     #[error("brightness backend is unavailable: {0}")]
@@ -89,7 +82,6 @@ pub enum BrightnessError {
     Snapshot(String),
 }
 
-/// A system stats read or parse failed.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum StatsError {
     #[error("cannot read {path}: {message}")]
@@ -98,7 +90,6 @@ pub enum StatsError {
     Parse { path: String, message: String },
 }
 
-/// A notification state file or image cache failed.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum NotificationError {
     #[error("cannot read notification state {path}: {message}")]
@@ -109,7 +100,6 @@ pub enum NotificationError {
     Parse { path: String, message: String },
 }
 
-/// A Hyprland event line that does not match the documented payload shape.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum EventParseError {
     #[error("event {event} expected {expected} fields, got {got}")]

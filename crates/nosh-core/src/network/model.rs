@@ -1,11 +1,5 @@
-//! Network state as the UI renders it.
-//!
-//! Every value the bar and quick settings show is computed here. The D-Bus
-//! backend only parses properties into these types.
-
 use std::collections::BTreeMap;
 
-/// The NetworkManager connectivity level.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Connectivity {
     #[default]
@@ -32,7 +26,6 @@ impl Connectivity {
     }
 }
 
-/// The NetworkManager device state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DeviceState {
     #[default]
@@ -86,7 +79,6 @@ impl DeviceState {
         )
     }
 
-    /// The short status text used by the wired and Wi-Fi rows.
     pub fn label(self) -> &'static str {
         match self {
             Self::Unmanaged => "Unmanaged",
@@ -106,7 +98,6 @@ impl DeviceState {
     }
 }
 
-/// The Wi-Fi operating mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
 pub enum WifiMode {
     Unknown,
@@ -139,10 +130,6 @@ impl WifiMode {
     }
 }
 
-/// The security type detected from an access point's flags.
-///
-/// The order of the variants follows the NetworkManager helper order, strongest
-/// first. `security_from_flags` returns the first match.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
 pub enum SecurityType {
     Wpa3SuiteB192,
@@ -172,7 +159,6 @@ pub const WPA_KEY_MGMT_OWE: u32 = 0x800;
 pub const WPA_KEY_MGMT_OWE_TM: u32 = 0x1000;
 pub const WPA_KEY_MGMT_EAP_SUITE_B_192: u32 = 0x2000;
 
-/// Detect the security type using the NetworkManager helper order.
 pub fn security_from_flags(flags: u32, wpa_flags: u32, rsn_flags: u32) -> SecurityType {
     if rsn_flags & WPA_KEY_MGMT_EAP_SUITE_B_192 != 0 {
         return SecurityType::Wpa3SuiteB192;
@@ -231,7 +217,6 @@ impl SecurityType {
         }
     }
 
-    /// Whether a password alone can describe this network.
     pub fn requires_password(self) -> bool {
         matches!(
             self,
@@ -251,14 +236,9 @@ impl SecurityType {
     }
 }
 
-/// One row in the Wi-Fi list. A dual-band router produces one row even when it
-/// advertises several BSSIDs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccessPointModel {
-    /// Stable internal id, built from the SSID, mode, and security.
     pub id: String,
-    /// The SSID for display, escaped like NetworkManager does. `None` for a
-    /// hidden network.
     pub ssid: Option<String>,
     /// The SSID as the access point sends it. Commands carry these bytes, so
     /// a name that is not UTF-8 still reaches the right network. Empty for a
@@ -278,8 +258,6 @@ pub struct AccessPointModel {
 }
 
 impl AccessPointModel {
-    /// A single BSSID with no signal yet. Fill in the rest with struct update
-    /// syntax; `group_access_points` folds members into one row.
     pub fn new(ssid_bytes: &[u8], mode: WifiMode, security: SecurityType) -> Self {
         let ssid = Some(ssid_to_utf8(ssid_bytes)).filter(|ssid| !ssid.is_empty());
         Self {
@@ -305,8 +283,6 @@ impl AccessPointModel {
     }
 }
 
-/// The key used to group access points. One router with two radios has the same
-/// SSID, mode, and security on both.
 pub fn group_key(ssid: Option<&str>, mode: WifiMode, security: SecurityType) -> String {
     format!(
         "{}|{}|{}",
@@ -316,10 +292,6 @@ pub fn group_key(ssid: Option<&str>, mode: WifiMode, security: SecurityType) -> 
     )
 }
 
-/// Fold per-BSSID rows into one row per network.
-///
-/// The strongest member supplies the signal, BSSID, frequency, and bandwidth. An
-/// active member makes the group active.
 pub fn group_access_points(members: Vec<AccessPointModel>) -> Vec<AccessPointModel> {
     let mut groups: BTreeMap<String, Vec<AccessPointModel>> = BTreeMap::new();
     for member in members {
@@ -353,7 +325,6 @@ pub fn group_access_points(members: Vec<AccessPointModel>) -> Vec<AccessPointMod
     networks
 }
 
-/// Signal strength first, then SSID, as the dropdown renders them.
 pub fn sort_networks(networks: &mut [AccessPointModel]) {
     networks.sort_by(|left, right| {
         right
@@ -364,8 +335,6 @@ pub fn sort_networks(networks: &mut [AccessPointModel]) {
     });
 }
 
-/// The complete Wi-Fi state. It is kept even when no Wi-Fi device exists so the
-/// bar widget can hide and return after a hot-plug.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WifiModel {
     pub available: bool,
@@ -375,13 +344,9 @@ pub struct WifiModel {
     pub connectivity: Connectivity,
     pub active_ssid: Option<String>,
     pub active_bssid: Option<String>,
-    /// Strength of the active access point, available even when the full
-    /// access point list is not loaded.
     pub active_strength: Option<u8>,
     pub icon_name: String,
     pub access_points: Vec<AccessPointModel>,
-    /// Whether the access point list is part of the model. Around zero we only
-    /// read the overview, which keeps the radio and the bus quiet.
     pub details_loaded: bool,
 }
 
@@ -404,13 +369,11 @@ impl Default for WifiModel {
 }
 
 impl WifiModel {
-    /// The icon rules from AstalNetwork.
     pub fn compute_icon(&mut self) {
         self.icon_name = wifi_icon(self).to_string();
     }
 }
 
-/// Compute the Wi-Fi icon from the connection and signal state.
 pub fn wifi_icon(model: &WifiModel) -> &'static str {
     if !model.available {
         return "network-wireless-offline-symbolic";
@@ -457,7 +420,6 @@ pub fn wifi_icon(model: &WifiModel) -> &'static str {
     }
 }
 
-/// The icon for an access point's signal strength.
 pub fn signal_icon(strength: u8) -> &'static str {
     match strength {
         80..=255 => "network-wireless-signal-excellent-symbolic",
@@ -468,7 +430,6 @@ pub fn signal_icon(strength: u8) -> &'static str {
     }
 }
 
-/// A wired device, including an interface the user turned off.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WiredDeviceModel {
     pub device_path: String,
@@ -533,7 +494,6 @@ impl VpnKind {
     }
 }
 
-/// One configured VPN or WireGuard profile, keyed by UUID.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VpnProfileModel {
     pub uuid: String,
@@ -580,7 +540,6 @@ impl VpnModel {
     }
 }
 
-/// Airplane mode state. Wired devices are never touched by it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct AirplaneModeModel {
     pub available: bool,
@@ -598,7 +557,6 @@ impl AirplaneModeModel {
     }
 }
 
-/// The complete network state.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NetworkModel {
     pub available: bool,
@@ -610,7 +568,6 @@ pub struct NetworkModel {
 }
 
 impl NetworkModel {
-    /// The status shown by the quick settings network toggle.
     pub fn summary(&self) -> &str {
         if self.airplane.enabled {
             return "Airplane";
@@ -633,7 +590,6 @@ impl NetworkModel {
         }
     }
 
-    /// The icon shown by the quick settings network toggle.
     pub fn icon_name(&self) -> &str {
         if self.airplane.enabled {
             return self.airplane.icon_name();
@@ -676,7 +632,6 @@ pub fn ssid_to_utf8(bytes: &[u8]) -> String {
             continue;
         }
 
-        // ASCII prints directly.
         if byte < 0x80 {
             out.push(byte as char);
             index += 1;
@@ -706,30 +661,20 @@ pub fn ssid_to_utf8(bytes: &[u8]) -> String {
     out
 }
 
-/// What a failed activation was for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActivationTarget {
-    /// A Wi-Fi network, by its raw SSID.
     Wifi { ssid: Vec<u8> },
-    /// A VPN or WireGuard profile, by its UUID.
     Vpn { uuid: String },
 }
 
-/// A connection NetworkManager accepted and then could not bring up, such as
-/// a Wi-Fi network that refused the password.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActivationFailure {
     pub target: ActivationTarget,
-    /// A short sentence for the user.
     pub reason: String,
-    /// The secrets were missing or refused, so asking for the password again
-    /// can fix it.
     pub needs_password: bool,
 }
 
 impl ActivationFailure {
-    /// A Wi-Fi device that went to the failed state, from the
-    /// `NMDeviceStateReason` it gave.
     pub fn wifi(ssid: Vec<u8>, reason: u32) -> Self {
         let (text, needs_password) = match reason {
             7 => ("The network needs a password", true),
@@ -750,8 +695,6 @@ impl ActivationFailure {
         }
     }
 
-    /// A VPN whose active connection went away while it came up, from the
-    /// `NMActiveConnectionStateReason` it gave. `None` for a deliberate stop.
     pub fn vpn(uuid: String, reason: u32) -> Option<Self> {
         let (text, needs_password) = match reason {
             1 | 2 => return None,
@@ -774,23 +717,16 @@ impl ActivationFailure {
     }
 }
 
-/// A command for the network service.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NetworkCommand {
     WifiSetEnabled(bool),
-    /// Ask NetworkManager for a scan. Sent when the network dropdown opens.
     WifiScan,
-    /// Whether the model carries the access point list. False while the
-    /// dropdown is closed, so the bus and the radio stay quiet.
     WifiSetDetails(bool),
-    /// Connect to a network by its raw SSID. A password updates a saved
-    /// profile or creates a new one.
     WifiActivate {
         ssid: Vec<u8>,
         password: Option<String>,
     },
     WifiDeactivate,
-    /// Delete every saved profile for this raw SSID.
     WifiForget(Vec<u8>),
     WiredSetEnabled {
         interface: String,
@@ -799,28 +735,17 @@ pub enum NetworkCommand {
     VpnActivate(String),
     VpnDeactivate(String),
     AirplaneModeSet(bool),
-    /// Read the state again. A radio that another service switched sends
-    /// NetworkManager no signal, but it decides about airplane mode.
     Refresh,
 }
 
-/// The network state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NetworkEvent {
-    /// Fresh state after startup or a NetworkManager reconnect.
     Snapshot(NetworkModel),
-    /// The state changed. The model is complete for the requested detail level.
     Changed(NetworkModel),
-    /// A scan started. The next changed event carries the new access points.
     ScanStarted,
-    /// A scan finished or timed out.
     ScanFinished,
-    /// A user action failed before NetworkManager accepted it.
     OperationFailed(String),
-    /// A connection NetworkManager started failed while it came up, for
-    /// example a Wi-Fi network that refused the password.
     ActivationFailed(ActivationFailure),
-    /// NetworkManager is missing or the connection is down.
     Unavailable,
 }
 
@@ -849,8 +774,6 @@ mod tests {
 
     #[test]
     fn strong_security_flags_win_in_helper_order() {
-        // SAE alone is WPA3. A transition network also carries PSK and
-        // connects as WPA2.
         assert_eq!(
             security_from_flags(0, 0, WPA_KEY_MGMT_SAE),
             SecurityType::Wpa3Sae

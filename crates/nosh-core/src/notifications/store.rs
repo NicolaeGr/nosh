@@ -1,26 +1,14 @@
-//! The in-memory notification store.
-//!
-//! Live notifications are the ones their application can still close, replace,
-//! or get an action from. A live one that expires moves to the history, which
-//! the centre panel lists. Both are capped.
-//!
-//! IDs start at 1. A replacement reuses the existing ID and keeps its position
-//! in the list.
-
 use std::collections::BTreeMap;
 
 use crate::notifications::model::Notification;
 
-/// The most notifications that may be live at once.
 pub const MAX_LIVE: usize = 100;
-/// The most expired notifications the history keeps.
 pub const MAX_HISTORY: usize = 100;
 
 #[derive(Debug, Clone)]
 pub struct NotificationStore {
     next_id: u32,
     live: BTreeMap<u32, Notification>,
-    /// Newest first.
     history: Vec<Notification>,
 }
 
@@ -60,7 +48,6 @@ impl NotificationStore {
         self.live.get(&id)
     }
 
-    /// Inserts the notification and returns whether it replaced a live one.
     pub fn insert(&mut self, notification: Notification) -> bool {
         self.live.insert(notification.id, notification).is_some()
     }
@@ -69,19 +56,16 @@ impl NotificationStore {
         self.live.remove(&id)
     }
 
-    /// The oldest live ID, when more than [`MAX_LIVE`] are live.
     pub fn overflow(&self) -> Option<u32> {
         (self.live.len() > MAX_LIVE)
             .then(|| self.live.keys().next().copied())
             .flatten()
     }
 
-    /// The live notifications by ID, which is the arrival order.
     pub fn live(&self) -> impl DoubleEndedIterator<Item = &Notification> {
         self.live.values()
     }
 
-    /// The expired notifications, newest first.
     pub fn history(&self) -> &[Notification] {
         &self.history
     }
@@ -90,15 +74,12 @@ impl NotificationStore {
         self.history.iter().any(|entry| entry.id == id)
     }
 
-    /// Puts an expired notification at the front of the history and drops the
-    /// oldest entries above the cap.
     pub fn archive(&mut self, notification: Notification) {
         self.history.retain(|entry| entry.id != notification.id);
         self.history.insert(0, notification);
         self.history.truncate(MAX_HISTORY);
     }
 
-    /// Moves every live notification into the history, except transient ones.
     pub fn archive_live(&mut self) {
         for (_, notification) in std::mem::take(&mut self.live) {
             if !notification.is_transient() {
@@ -107,7 +88,6 @@ impl NotificationStore {
         }
     }
 
-    /// Removes one history entry and returns whether it was there.
     pub fn forget(&mut self, id: u32) -> bool {
         let before = self.history.len();
         self.history.retain(|entry| entry.id != id);

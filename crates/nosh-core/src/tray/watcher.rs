@@ -1,8 +1,3 @@
-//! The StatusNotifierWatcher role.
-//!
-//! The try tree is specific first: own the watcher name, proxy another process'
-//! watcher as a host, or report no tray. Probing reads the name owner only.
-
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -24,21 +19,16 @@ pub const WATCHER_SERVICE: &str = "org.kde.StatusNotifierWatcher";
 pub const WATCHER_PATH: &str = "/StatusNotifierWatcher";
 pub const WATCHER_INTERFACE: &str = "org.kde.StatusNotifierWatcher";
 
-/// The largest number of registrations kept. A runaway client cannot grow the
-/// list without bound.
 pub const MAX_REGISTRATIONS: usize = 256;
 
-/// The longest a watcher call may take before the backend gives up.
 const WATCHER_CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// One change in the set of registered items.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WatcherChange {
     Registered(Registration),
     Unregistered(String),
 }
 
-/// A running watcher role.
 pub struct WatcherSession {
     pub name: &'static str,
     pub connection: Connection,
@@ -46,16 +36,12 @@ pub struct WatcherSession {
     pub task: tokio::task::JoinHandle<()>,
 }
 
-/// Implements one watcher role.
 #[async_trait]
 pub trait WatcherBackend: Send + Sync {
     fn name(&self) -> &'static str;
 
-    /// Checks whether this role can start. No bus name is claimed here.
     async fn probe(&self) -> Result<(), BackendError>;
 
-    /// Claims the role and returns a session. A failure lets the resolver try
-    /// the next candidate.
     async fn start(&self) -> Result<WatcherSession, BackendError>;
 }
 
@@ -63,7 +49,6 @@ pub type WatcherBackendRef = Arc<dyn WatcherBackend>;
 
 type BackendFactory = Arc<dyn Fn() -> WatcherBackendRef + Send + Sync>;
 
-/// A candidate in the watcher try tree.
 #[derive(Clone)]
 pub struct TrayCandidate {
     pub name: &'static str,
@@ -86,7 +71,6 @@ impl TrayCandidate {
     }
 }
 
-/// The default candidate list, most specific first.
 pub fn default_candidates() -> Vec<TrayCandidate> {
     vec![
         TrayCandidate::new("own-watcher", || Arc::new(OwnWatcherBackend)),
@@ -95,7 +79,6 @@ pub fn default_candidates() -> Vec<TrayCandidate> {
     ]
 }
 
-/// Owns `org.kde.StatusNotifierWatcher` and implements the full watcher.
 pub struct OwnWatcherBackend;
 
 #[async_trait]
@@ -168,7 +151,6 @@ impl WatcherBackend for OwnWatcherBackend {
     }
 }
 
-/// Proxies another process' watcher and registers this process as a host.
 pub struct ProxyWatcherBackend;
 
 #[async_trait]
@@ -265,8 +247,6 @@ impl WatcherBackend for ProxyWatcherBackend {
                         }
                     }
                     owner = owner_changed.next() => {
-                        // A new owner is fine. No owner means the watcher left
-                        // the bus, so this session is over.
                         match owner {
                             Some(Some(_)) => continue,
                             Some(None) | None => break,
@@ -285,7 +265,6 @@ impl WatcherBackend for ProxyWatcherBackend {
     }
 }
 
-/// The last candidate. It always reports no tray.
 pub struct NoTrayBackend;
 
 #[async_trait]
@@ -306,7 +285,6 @@ impl WatcherBackend for NoTrayBackend {
 struct WatcherInterface {
     registrations: Arc<Mutex<Vec<Registration>>>,
     changes: Sender<WatcherChange>,
-    /// Bus names whose owner the owner task should start watching.
     watch: Sender<String>,
 }
 
@@ -337,8 +315,6 @@ impl WatcherInterface {
 
         let item_id = registration.item_id();
         if self.is_registered(&item_id).await {
-            // An item registers again when it thinks it was forgotten. Pass it
-            // on: the service ignores an item it still shows.
             let _ = self
                 .changes
                 .send(WatcherChange::Registered(registration))
@@ -487,7 +463,6 @@ async fn watch_item_owners(
     }
 }
 
-/// Drops every registration of `name` and announces each one.
 async fn remove_registrations(
     connection: &Connection,
     registrations: &Mutex<Vec<Registration>>,
@@ -522,8 +497,6 @@ async fn remove_registrations(
     Ok(())
 }
 
-/// Whether `name` has an owner on the bus. `None` means the bus did not answer
-/// in time, so the caller cannot tell.
 pub(crate) async fn bus_name_has_owner(connection: &Connection, name: &str) -> Option<bool> {
     let bus_name = BusName::try_from(name).ok()?;
     let check = async {

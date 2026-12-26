@@ -16,16 +16,12 @@ use crate::paths::NoshPaths;
 
 pub const LOCK_MARKER_FILE: &str = "session-lock";
 
-/// One marker file that records a lock the shell intends to hold.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LockMarker {
     path: PathBuf,
-    /// The compositor instance the lock belongs to.
     instance: String,
 }
 
-/// Names the running compositor instance: Hyprland's signature, else the
-/// Wayland display plus the logind session.
 fn current_instance() -> String {
     if let Ok(signature) = std::env::var("HYPRLAND_INSTANCE_SIGNATURE") {
         if !signature.is_empty() {
@@ -38,10 +34,6 @@ fn current_instance() -> String {
 }
 
 impl LockMarker {
-    /// Resolves the marker under `$XDG_RUNTIME_DIR/nosh`.
-    ///
-    /// Returns `None` when the runtime directory is unknown, because a marker
-    /// in the home directory would outlive the session it describes.
     pub fn from_env() -> Option<Self> {
         match NoshPaths::from_env() {
             Ok(paths) => Self::from_paths(&paths),
@@ -84,8 +76,6 @@ impl LockMarker {
         }
     }
 
-    /// Records that a lock is wanted. The parent directory is created when the
-    /// session has not written anything under the runtime directory yet.
     pub fn set(&self) -> io::Result<()> {
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -93,8 +83,6 @@ impl LockMarker {
         std::fs::write(&self.path, self.instance.as_bytes())
     }
 
-    /// Removes the marker. A missing file is not an error, so every teardown
-    /// path can call this.
     pub fn clear(&self) {
         match std::fs::remove_file(&self.path) {
             Ok(()) => {}
@@ -147,7 +135,6 @@ mod tests {
         assert!(marker.exists());
         marker.clear();
         assert!(!marker.exists());
-        // Clearing twice is not an error.
         marker.clear();
         assert!(!marker.exists());
     }

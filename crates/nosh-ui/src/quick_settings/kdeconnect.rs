@@ -1,10 +1,3 @@
-//! The KDE Connect dropdown.
-//!
-//! It lists the paired devices and, while it is open, the devices in reach.
-//! A connected device expands into its battery, its mobile network, its
-//! actions and its notification switches. A pending pairing shows its key
-//! above the list without a click.
-
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
@@ -22,7 +15,6 @@ use super::rows::{
 pub struct KdeConnectPanel {
     dropdown: Dropdown,
     search: gtk::Button,
-    /// Why there is no list: the daemon is missing, stopped or starting.
     daemon: gtk::Label,
     list: gtk::ScrolledWindow,
     known: RowList<DeviceRow>,
@@ -31,17 +23,13 @@ pub struct KdeConnectPanel {
     nearby_empty: gtk::Label,
     message: gtk::Label,
     forget: InlineForm,
-    /// The device the unpair question is about.
     forget_device: RefCell<Option<String>>,
     pairing: InlineForm,
     pairing_key: gtk::Label,
     pairing_hint: gtk::Label,
-    /// The device the pairing form is about.
     pairing_device: RefCell<Option<String>>,
     details: DeviceDetails,
-    /// The connected device whose details show.
     expanded: RefCell<Option<String>>,
-    /// Expand the only connected device once the list fills after opening.
     expand_first: Cell<bool>,
     model: RefCell<Rc<KdeConnectModel>>,
     core: Rc<Core>,
@@ -92,8 +80,6 @@ impl KdeConnectPanel {
 
         let rows = gtk::Box::new(gtk::Orientation::Vertical, 1);
         rows.add_css_class("NetworkList");
-        // At the top, where showing it scrolls to. Inside the list, so a long
-        // name wraps instead of widening the window.
         rows.append(pairing.widget());
         rows.append(&section("Devices"));
         rows.append(&known_empty);
@@ -242,7 +228,6 @@ impl KdeConnectPanel {
         self.show_forms(model);
     }
 
-    /// Keeps the forms in step with the devices they are about.
     fn show_forms(&self, model: &KdeConnectModel) {
         let gone = self
             .forget_device
@@ -365,7 +350,6 @@ impl KdeConnectPanel {
     }
 }
 
-/// The battery, network, actions and switches of the expanded device.
 struct DeviceDetails {
     root: gtk::Box,
     battery: Stat,
@@ -377,7 +361,6 @@ struct DeviceDetails {
     browse: gtk::Button,
     browse_label: gtk::Label,
     switches: Vec<(Plugin, gtk::Box, gtk::Switch)>,
-    /// The device shown, which the buttons and switches act on.
     device: Rc<RefCell<Option<String>>>,
     updating: Rc<Cell<bool>>,
 }
@@ -517,7 +500,6 @@ impl DeviceDetails {
     }
 }
 
-/// An icon and a short value, such as the battery charge.
 struct Stat {
     root: gtk::Box,
     icon: gtk::Image,

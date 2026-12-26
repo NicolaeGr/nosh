@@ -1,5 +1,3 @@
-//! The GTK application: startup, the command line, and the event loop.
-
 mod cli;
 mod state;
 mod style;
@@ -41,7 +39,6 @@ pub fn run(arguments: Vec<std::ffi::OsString>) -> Result<u8, Box<dyn Error>> {
 
     app.connect_startup(|_| install_css());
 
-    // Every way of quitting ends here, before GTK destroys the windows.
     {
         let ui_slot = Rc::clone(&ui_slot);
         let reload = Rc::clone(&reload);
@@ -64,16 +61,11 @@ pub fn run(arguments: Vec<std::ffi::OsString>) -> Result<u8, Box<dyn Error>> {
         });
     }
 
-    // A secondary `nosh <command>` forwards its command line to the running
-    // instance, which owns the windows.
     {
         let ui_slot = Rc::clone(&ui_slot);
         let pending = Rc::clone(&pending);
         app.connect_command_line(move |app, command_line| {
             if let Some(action) = startup_action(&command_line.arguments()) {
-                // Before the first activation there is no UI yet; the action
-                // waits until there is. A reload with no shell running is
-                // just the start that is about to happen.
                 let ui = ui_slot.borrow().clone();
                 match ui {
                     Some(ui) => ui.perform(action),
@@ -132,8 +124,6 @@ pub fn run(arguments: Vec<std::ffi::OsString>) -> Result<u8, Box<dyn Error>> {
             ui.sync_bars();
 
             if let Some(display) = gdk::Display::default() {
-                // The monitor list (and its signal handler) outlives any single
-                // bar, so hold the UI only weakly here.
                 let weak = Rc::downgrade(&ui);
                 display.monitors().connect_items_changed(move |_, _, _, _| {
                     if let Some(ui) = weak.upgrade() {
@@ -150,8 +140,6 @@ pub fn run(arguments: Vec<std::ffi::OsString>) -> Result<u8, Box<dyn Error>> {
             }
 
             let events = events.clone();
-            // The future lives for the whole GLib loop. Keep the UI weak so it
-            // stops holding the window tree alive after shutdown.
             let weak = Rc::downgrade(&ui);
             glib::spawn_future_local(async move {
                 while let Ok(event) = events.recv().await {
@@ -171,11 +159,6 @@ pub fn run(arguments: Vec<std::ffi::OsString>) -> Result<u8, Box<dyn Error>> {
     Ok(code.into())
 }
 
-/// Replaces this process with a fresh nosh, which reads every config file
-/// again. The process id stays, so a systemd unit keeps tracking it. Only the
-/// flags are passed on: the command that started this instance has run.
-///
-/// Returns only when the new program could not be started.
 fn restart(arguments: &[std::ffi::OsString]) {
     use std::os::unix::process::CommandExt;
 
@@ -194,9 +177,6 @@ fn restart(arguments: &[std::ffi::OsString]) {
         .collect();
 
     tracing::info!(program = %program.to_string_lossy(), "restarting");
-    // argv[0] is the path the shell was started with: after a rebuild it
-    // names the new binary, and a wrapper script runs again. A bare name is
-    // looked up on PATH.
     let error = std::process::Command::new(&program).args(&flags).exec();
     tracing::warn!(%error, "restarting through argv[0] failed, trying this executable");
     match std::env::current_exe() {
@@ -232,8 +212,6 @@ fn release_application_name() {
     }
 }
 
-/// Quits cleanly when the session manager or a terminal stops the shell, so
-/// the state is written and child processes end.
 fn quit_on_signals(app: &gtk::Application) {
     for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
         let app = app.downgrade();

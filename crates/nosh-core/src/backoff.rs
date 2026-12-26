@@ -1,6 +1,5 @@
 use std::time::Duration;
 
-/// Exponential reconnect backoff with optional jitter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RetryPolicy {
     pub initial: Duration,
@@ -26,7 +25,6 @@ impl RetryPolicy {
             return capped;
         }
 
-        // The jitter is capped too, so `max` is a real upper bound.
         let span = (capped.as_millis() / 4).max(1) as u64;
         (capped + Duration::from_millis(seed % span)).min(self.max)
     }

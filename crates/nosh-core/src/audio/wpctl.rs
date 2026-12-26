@@ -1,9 +1,3 @@
-//! `wpctl` audio backend.
-//!
-//! Reads come from `wpctl status` and `wpctl list`. When `pactl` is available,
-//! `pactl subscribe` supplies change events. Otherwise the backend polls at a
-//! configurable interval. Writes are clamped before they reach the command.
-
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -227,8 +221,6 @@ impl WpctlBackend {
     }
 }
 
-/// Whether a `pactl subscribe` line can change the model. Stream events such
-/// as `on sink-input #12` fire constantly during playback and are ignored.
 fn is_endpoint_event(line: &str) -> bool {
     line.contains(" on sink #") || line.contains(" on source #") || line.contains(" on server")
 }
@@ -254,7 +246,6 @@ pub struct ParsedListEntry {
     pub is_default: bool,
 }
 
-/// Parses the Audio section of `wpctl status`.
 pub fn parse_status(output: &str) -> ParsedStatus {
     let mut status = ParsedStatus::default();
     let mut in_audio = false;
@@ -354,7 +345,6 @@ fn parse_volume(rest: &str) -> f64 {
     }
 }
 
-/// Parses `wpctl list audio sinks` or `wpctl list audio sources`.
 pub fn parse_list(output: &str) -> HashMap<u32, ParsedListEntry> {
     let mut entries = HashMap::new();
 

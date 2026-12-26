@@ -1,10 +1,3 @@
-//! Automatic keybind registration.
-//!
-//! Menus can declare a bind in `menus.toml`, and the standard media keys are
-//! always registered. This module writes those chords over the Hyprland
-//! command socket, skipping chords that another program already owns unless
-//! the bind is forced, and avoiding duplicates in the set.
-
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -71,7 +64,6 @@ impl Modifier {
         }
     }
 
-    /// Canonical order used when rebuilding a chord from a `modmask`.
     pub const ALL: [Self; 8] = [
         Self::Shift,
         Self::Caps,
@@ -91,7 +83,6 @@ pub struct Chord {
 }
 
 impl Chord {
-    /// Parses `"MODS, KEY"`. Modifiers are separated by whitespace or `+`.
     pub fn parse(text: &str) -> Result<Self, BindError> {
         let (modifiers, key) = text.split_once(',').ok_or_else(|| BindError::Chord {
             chord: text.to_string(),
@@ -126,7 +117,6 @@ impl Chord {
         })
     }
 
-    /// Rebuilds a chord from an existing bind, in canonical modifier order.
     pub fn from_bind(bind: &HyprBind) -> Self {
         let modifiers = Modifier::ALL
             .into_iter()
@@ -150,7 +140,6 @@ impl Chord {
             && bind.submap.is_empty()
     }
 
-    /// Renders the chord for `keyword bind`, for example `"SUPER SHIFT, Space"`.
     pub fn render_hyprlang(&self) -> String {
         let modifiers = self
             .modifiers
@@ -161,7 +150,6 @@ impl Chord {
         format!("{modifiers}, {}", self.key)
     }
 
-    /// Renders the chord for `hl.bind`, for example `"SUPER + SHIFT + Space"`.
     pub fn render_lua(&self) -> String {
         let mut parts: Vec<&str> = self
             .modifiers
@@ -181,7 +169,6 @@ impl Chord {
 pub struct BindSpec {
     pub chord: Chord,
     pub forced: bool,
-    /// Repeat while the chord is held.
     pub repeating: bool,
     pub command: Vec<String>,
     pub label: String,
@@ -202,7 +189,6 @@ pub struct PlannedBind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BindPlan {
     pub entries: Vec<PlannedBind>,
-    /// Managed binds that are still registered but no longer installed.
     pub stale: Vec<Chord>,
 }
 
@@ -225,7 +211,6 @@ impl BindPlan {
             .collect()
     }
 
-    /// Requests that bring the runtime binds in line with the plan.
     pub fn requests(&self, provider: ConfigProvider) -> Vec<String> {
         let mut requests = Vec::new();
 
@@ -258,11 +243,6 @@ pub struct BindSyncOutcome {
     pub missing: Vec<String>,
 }
 
-/// Binds the standard media keys to the matching shell command.
-///
-/// The keysym names are fixed by the XDG keyboard specification, so these
-/// binds need no configuration. They are forced because the shell owns the
-/// media keys, and an existing bind would otherwise hide the change indicator.
 pub fn media_binds(executable: &str) -> Vec<BindSpec> {
     const BINDS: [(&str, &str, &str); 6] = [
         ("XF86AudioRaiseVolume", "volume-up", "volume up"),
@@ -292,7 +272,6 @@ pub fn media_binds(executable: &str) -> Vec<BindSpec> {
         .collect()
 }
 
-/// Builds the specs for every menu that declares a bind.
 pub fn menu_binds(
     menus: &BTreeMap<String, MenuDef>,
     executable: &str,
@@ -320,7 +299,6 @@ pub fn menu_binds(
     (specs, errors)
 }
 
-/// Plans which specs may be installed against the current binds.
 pub fn plan(specs: &[BindSpec], existing: &[HyprBind]) -> BindPlan {
     let foreign: Vec<&HyprBind> = existing
         .iter()
@@ -409,7 +387,6 @@ pub fn plan(specs: &[BindSpec], existing: &[HyprBind]) -> BindPlan {
     BindPlan { entries, stale }
 }
 
-/// Reads the current binds, then unbinds and binds to match the plan.
 pub async fn sync(hypr: &Hyprland, specs: &[BindSpec]) -> Result<BindSyncOutcome, BindError> {
     let existing = hypr
         .binds()
@@ -462,7 +439,6 @@ pub async fn sync(hypr: &Hyprland, specs: &[BindSpec]) -> Result<BindSyncOutcome
     })
 }
 
-/// Runs one sync at startup, then again after a reconnect or a config reload.
 pub async fn run(hypr: Arc<Hyprland>, menus: BTreeMap<String, MenuDef>) {
     let executable = executable();
     let (mut specs, errors) = menu_binds(&menus, &executable);
@@ -528,8 +504,6 @@ fn is_ours(bind: &HyprBind) -> bool {
         .is_some_and(|name| name == "nosh")
 }
 
-/// The binary that registered the binds, so a keybind does not depend on
-/// `nosh` being on the compositor's `PATH`.
 fn executable() -> String {
     let Some(argument) = std::env::args_os().next().map(PathBuf::from) else {
         return "nosh".to_string();
@@ -597,7 +571,6 @@ fn shell_quote(argument: &str) -> String {
     }
 }
 
-/// The first word of a shell command, with quotes and escapes removed.
 fn first_shell_word(command: &str) -> String {
     let mut word = String::new();
     let mut chars = command.trim_start().chars();

@@ -1,8 +1,3 @@
-//! `brightnessctl` fallback for the internal panel.
-//!
-//! The service uses it when sysfs plus logind is unavailable. `--exponent=2.0`
-//! matches the sysfs curve, and `-m` selects machine-readable output.
-
 use std::time::Duration;
 
 use async_trait::async_trait;

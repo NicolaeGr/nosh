@@ -1,9 +1,3 @@
-//! The power profiles as the UI renders them.
-
-/// One profile exposed by `power-profiles-daemon`.
-///
-/// Unknown daemon values are kept instead of dropped, so a newer backend does
-/// not break the control.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum PowerProfile {
     PowerSaver,
@@ -32,7 +26,6 @@ impl PowerProfile {
         }
     }
 
-    /// The label shown in the toggle and the profile list.
     pub fn label(&self) -> &str {
         match self {
             Self::PowerSaver => "Power Saver",
@@ -46,7 +39,6 @@ impl PowerProfile {
         format!("power-profile-{}-symbolic", self.as_str())
     }
 
-    /// Balanced is the neutral profile, so the toggle shows it as off.
     pub fn is_balanced(&self) -> bool {
         matches!(self, Self::Balanced)
     }
@@ -58,12 +50,10 @@ impl std::fmt::Display for PowerProfile {
     }
 }
 
-/// The complete power profile state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PowerProfilesModel {
     pub active: PowerProfile,
     pub profiles: Vec<PowerProfile>,
-    /// The non-empty `PerformanceDegraded` reason, when the daemon reports one.
     pub degraded: Option<String>,
 }
 
@@ -77,8 +67,6 @@ impl Default for PowerProfilesModel {
     }
 }
 
-/// The profiles the daemon exposes when it reports none, and the canonical
-/// cycle order.
 pub fn default_profiles() -> Vec<PowerProfile> {
     vec![
         PowerProfile::PowerSaver,
@@ -87,8 +75,6 @@ pub fn default_profiles() -> Vec<PowerProfile> {
     ]
 }
 
-/// The next profile in the daemon's list. An active profile the daemon no
-/// longer lists falls back to the first available one.
 pub fn next_profile(active: &PowerProfile, profiles: &[PowerProfile]) -> Option<PowerProfile> {
     if profiles.is_empty() {
         return None;
@@ -102,21 +88,16 @@ pub fn next_profile(active: &PowerProfile, profiles: &[PowerProfile]) -> Option<
     Some(profiles[index].clone())
 }
 
-/// A command for the power profiles service.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PowerProfileCommand {
     Set(PowerProfile),
     Cycle,
 }
 
-/// The power profile state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PowerProfilesEvent {
-    /// Fresh state after startup or a daemon reconnect.
     Snapshot(PowerProfilesModel),
-    /// The daemon accepted a new profile or reported a property change.
     Changed(PowerProfilesModel),
-    /// The daemon is missing or the connection is down.
     Unavailable,
 }
 

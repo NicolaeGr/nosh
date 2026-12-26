@@ -1,9 +1,3 @@
-//! DDC/CI external display brightness through VCP code `0x10`.
-//!
-//! `ddcutil` is the default implementation. The [`DdcBackend`] trait allows a
-//! direct I2C implementation, but this crate ships only the process-based one
-//! because `ddcutil` handles monitor quirks and multiple buses.
-
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -18,7 +12,6 @@ use crate::brightness::model::{
 use crate::brightness::process::{command_exists, run_blocking};
 use crate::error::BrightnessError;
 
-/// Brightness VCP code.
 pub const VCP_BRIGHTNESS: u8 = 0x10;
 pub const DEFAULT_DDC_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -41,9 +34,6 @@ impl DdcValue {
     }
 }
 
-/// A synchronous DDC/CI implementation.
-///
-/// Calls run on a blocking task so a slow monitor never blocks the runtime.
 pub trait DdcBackend: Send + Sync {
     fn name(&self) -> &'static str;
     fn detect(&self) -> Result<Vec<DdcDisplay>, BrightnessError>;
@@ -115,10 +105,8 @@ impl DdcBackend for DdcutilBackend {
     }
 }
 
-/// Adapts any [`DdcBackend`] to the async device backend trait.
 pub struct DdcBackendBridge {
     backend: Arc<dyn DdcBackend>,
-    /// The last maximum value per bus, so writes do not need a second read.
     maxima: Mutex<HashMap<u8, u16>>,
 }
 
@@ -250,7 +238,6 @@ impl BrightnessBackend for DdcBackendBridge {
     }
 }
 
-/// Parses `ddcutil detect`.
 pub fn parse_detect(output: &str) -> Vec<DdcDisplay> {
     let mut displays = Vec::new();
     let mut bus: Option<u8> = None;
@@ -276,14 +263,12 @@ pub fn parse_detect(output: &str) -> Vec<DdcDisplay> {
         *connector = None;
     };
 
-    // Fields of an "Invalid display" or "Phantom display" block are ignored.
     let mut valid = false;
     for line in output.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        // A block header starts at the first column; its fields are indented.
         if !line.starts_with(char::is_whitespace) {
             flush(&mut displays, &mut bus, &mut connector, &mut monitor);
             valid = trimmed.starts_with("Display ");

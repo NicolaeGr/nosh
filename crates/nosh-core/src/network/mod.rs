@@ -1,12 +1,3 @@
-//! Wired, Wi-Fi, VPN, and airplane mode.
-//!
-//! NetworkManager over D-Bus is the only backend. The service reads the overview
-//! on startup, follows D-Bus signals, and loads access points only while the
-//! network dropdown is open.
-//!
-//! Airplane mode disables NetworkManager's Wi-Fi and WWAN and soft-blocks every
-//! rfkill radio. It never touches a wired interface.
-
 pub mod backend;
 pub mod model;
 pub mod nm;

@@ -1,10 +1,3 @@
-//! Hyprland monitor backend: `j/monitors all` reads, the shared event stream, and
-//! runtime `keyword monitor` writes.
-//!
-//! Writes use the command socket and require an `ok` reply. A rejected write
-//! becomes a typed error that the service turns into `ApplyFailed`. This module
-//! never writes a Hyprland config file and never reloads config.
-
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -30,7 +23,6 @@ pub struct HyprlandMonitorBackend {
 }
 
 impl HyprlandMonitorBackend {
-    /// Returns `None` when Hyprland is not the running compositor.
     pub fn detect() -> Result<Option<Self>, PathError> {
         Ok(Hyprland::detect()?.map(Self::with_connection))
     }
@@ -47,7 +39,6 @@ impl HyprlandMonitorBackend {
         self.hypr.paths()
     }
 
-    /// Reads the full layout, keeps it as `last`, and sends it.
     async fn resync(
         &self,
         events: &Sender<MonitorBackendEvent>,
@@ -58,8 +49,6 @@ impl HyprlandMonitorBackend {
         send_layout(events, layout).await
     }
 
-    /// Moves focus in the last read layout without a query. Falls back to a
-    /// full read when the monitor is not a known enabled one.
     async fn focus(
         &self,
         events: &Sender<MonitorBackendEvent>,
@@ -197,7 +186,6 @@ impl MonitorBackend for HyprlandMonitorBackend {
     }
 }
 
-/// Formats one enabled monitor as a Hyprland runtime keyword argument.
 pub fn format_monitor_request(monitor: &MonitorModel) -> String {
     let mode = monitor_mode(monitor);
     let position = format!("{}x{}", monitor.x, monitor.y);
@@ -222,12 +210,10 @@ pub fn format_monitor_request(monitor: &MonitorModel) -> String {
     format!("monitor \"{request}\"")
 }
 
-/// Formats the keyword argument that disables a monitor.
 pub fn format_monitor_disable(connector: &str) -> String {
     format!("monitor \"{connector},disable\"")
 }
 
-/// Formats an enabled monitor as an `hl.monitor(...)` Lua call.
 pub fn format_monitor_lua(monitor: &MonitorModel) -> String {
     let mode = monitor_mode(monitor);
     let position = format!("{}x{}", monitor.x, monitor.y);
@@ -258,7 +244,6 @@ pub fn format_monitor_lua(monitor: &MonitorModel) -> String {
     format!("eval hl.monitor({{ {} }})", fields.join(", "))
 }
 
-/// Formats the Lua call that disables a monitor.
 pub fn format_monitor_lua_disable(connector: &str) -> String {
     format!(
         "eval hl.monitor({{ output = \"{}\", disabled = true }})",

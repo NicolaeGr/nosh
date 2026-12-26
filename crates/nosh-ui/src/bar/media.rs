@@ -2,11 +2,6 @@ use gtk::prelude::*;
 use gtk4 as gtk;
 use nosh_core::MediaModel;
 
-/// The media button in the centre island and the divider before it.
-///
-/// The section hides when no player has a track, matching the idle centre
-/// island in the prototype. The centre panel measures the button when the
-/// island grows into the media tab.
 pub struct Media {
     section: gtk::Box,
     button: gtk::Button,
@@ -27,7 +22,6 @@ impl Media {
         label.add_css_class("MediaLabel");
         label.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
         label.set_lines(1);
-        // Room for three or four words before the middle ellipsis kicks in.
         label.set_max_width_chars(18);
         row.append(&icon);
         row.append(&label);
@@ -51,8 +45,6 @@ impl Media {
         }
     }
 
-    /// The divider and the button. The bar places this as one centre island
-    /// item so the divider disappears with the player.
     pub fn section(&self) -> &gtk::Box {
         &self.section
     }
@@ -61,7 +53,6 @@ impl Media {
         &self.button
     }
 
-    /// Shows the track or hides the section when nothing is playing.
     pub fn render(&self, model: &MediaModel) {
         if !model.is_active() {
             self.section.set_visible(false);

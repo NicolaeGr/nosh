@@ -1,5 +1,3 @@
-//! A label that scrolls when its text does not fit.
-
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Instant;
@@ -8,15 +6,10 @@ use gtk::glib;
 use gtk::prelude::*;
 use gtk4 as gtk;
 
-/// Holds the marquee at each end before it reverses, in seconds.
 const MARQUEE_PAUSE: f64 = 0.8;
 
-/// Marquee travel in logical pixels per second.
 const MARQUEE_SPEED: f64 = 26.0;
 
-/// A single-line label that scrolls back and forth when the text is wider
-/// than the space it was given. The panel passes the full track title here,
-/// so the text stays readable instead of being cut in the middle.
 pub(super) struct Marquee {
     viewport: gtk::ScrolledWindow,
     track: gtk::Box,
@@ -89,9 +82,6 @@ impl Marquee {
         marquee
     }
 
-    /// Starts the frame callback unless it is already running. It stops on its
-    /// own once the text fits, and `set_text` starts it again. An unmapped
-    /// viewport has no frames to animate; mapping it kicks the marquee.
     fn kick(self: &Rc<Self>) {
         if !self.viewport.is_mapped() || self.tick.borrow().is_some() {
             return;
@@ -137,8 +127,6 @@ impl Marquee {
         self.viewport.hadjustment().set_value(0.0);
     }
 
-    /// Moves the text when it overflows. Returns `Break` when there is nothing
-    /// left to animate, which stops the frame callback.
     fn advance(&self) -> glib::ControlFlow {
         let now = Instant::now();
         let dt = self
@@ -149,7 +137,6 @@ impl Marquee {
 
         let overflow = (self.track.width() - self.viewport.width()).max(0) as f64;
         if overflow < 1.0 {
-            // Short titles stay centered instead of hugging the left edge.
             if !self.centered.replace(true) {
                 self.label.set_halign(gtk::Align::Center);
                 self.reset();

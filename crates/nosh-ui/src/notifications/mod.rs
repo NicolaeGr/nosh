@@ -1,10 +1,3 @@
-//! The notification overlay.
-//!
-//! The window is sized to the cards instead of the output. That keeps every
-//! pixel that is not a card out of the window's input region, so the bar and
-//! the applications underneath stay clickable. For top corners the window is
-//! also anchored below the bar, which leaves the bar itself uncovered.
-
 mod card;
 mod history;
 mod icon;
@@ -33,8 +26,6 @@ use card::NotificationCard;
 const NAMESPACE: &str = "nosh-notifications-outer";
 const MIN_WIDTH: i32 = 360;
 const SIDE_MARGIN: i32 = 28;
-/// Inside the top edge margin, below the bar. The bar is about 40 logical
-/// pixels tall, so this clears it and leaves a small gap.
 const TOP_INSET: i32 = 44;
 const BOTTOM_MARGIN: i32 = 8;
 
@@ -50,8 +41,6 @@ struct Inner {
     layout: RefCell<MonitorLayout>,
     visible: RefCell<Vec<u32>>,
     cards: RefCell<HashMap<u32, Rc<NotificationCard>>>,
-    /// Open notifications without a card: there is no room, or popups are held
-    /// back by do not disturb or the lock screen.
     queued: RefCell<VecDeque<Notification>>,
     monitor: RefCell<Option<String>>,
     dnd: Cell<bool>,
@@ -76,8 +65,6 @@ impl NotificationsWindow {
         stack.add_css_class("notifications-stack");
         stack.set_size_request(MIN_WIDTH, -1);
         window.set_child(Some(&stack));
-        // Width is fixed by the contract. The height follows the cards so the
-        // surface never covers the empty space below them.
         window.set_default_size(MIN_WIDTH, -1);
 
         let inner = Rc::new(Inner {
@@ -100,11 +87,6 @@ impl NotificationsWindow {
         Self { inner }
     }
 
-    /// Applies fresh state after startup or a backend reconnect.
-    ///
-    /// Every full snapshot carries the notification list, and other services
-    /// emit one whenever their own state changes. Reconciling by id keeps
-    /// those snapshots from replaying cards that are already on screen.
     pub fn apply_snapshot(&self, model: &NotificationModel) {
         *self.inner.settings.borrow_mut() = model.settings.clone();
         self.inner.dnd.set(model.settings.dont_disturb);
@@ -142,16 +124,12 @@ impl NotificationsWindow {
         }
     }
 
-    /// Cards already on screen stay. The queue waits until do not disturb
-    /// ends, and what has not expired by then is shown.
     pub fn set_dnd(&self, enabled: bool) {
         self.inner.dnd.set(enabled);
         self.inner.start_held_timeouts();
         self.inner.promote();
     }
 
-    /// A session lock forbids mapping a new surface, so the window hides. The
-    /// timeouts run on, and what is still open after the unlock comes back.
     pub fn set_locked(&self, locked: bool) {
         if self.inner.locked.replace(locked) == locked {
             return;
@@ -172,7 +150,6 @@ impl Inner {
         self.settings.borrow().max_visible.max(1)
     }
 
-    /// Drops cards and queued items that the snapshot no longer lists.
     fn retain(&self, ids: &HashSet<u32>) {
         let stale: Vec<u32> = self
             .cards
@@ -197,14 +174,10 @@ impl Inner {
             || self.queued.borrow().iter().any(|item| item.id == id)
     }
 
-    /// True while no new card may appear.
     fn held(&self) -> bool {
         self.dnd.get() || self.locked.get()
     }
 
-    /// A queued notification normally waits for its card before its timeout
-    /// starts. While popups are held back it may never get one, so it starts
-    /// right away and ends up in the history.
     fn start_held_timeouts(&self) {
         if self.held() {
             self.core.send(NotificationCommand::StartAllTimeouts);
@@ -246,8 +219,6 @@ impl Inner {
         self.sync_visibility();
     }
 
-    /// A replacement keeps the card's position and does not replay the appear
-    /// animation, per the UI contract.
     fn replace_card(&self, id: u32, notification: Notification) {
         let Some(old) = self.cards.borrow().get(&id).cloned() else {
             return;
@@ -289,8 +260,6 @@ impl Inner {
         NotificationCard::new(&notification, Rc::clone(&self.core), on_done)
     }
 
-    /// Removes a card after its exit animation and promotes the next queued
-    /// notification.
     fn finished(&self, id: u32) {
         let Some(card) = self.cards.borrow_mut().remove(&id) else {
             return;
@@ -302,7 +271,6 @@ impl Inner {
         self.sync_visibility();
     }
 
-    /// Shows queued notifications while there is room and popups are allowed.
     fn promote(&self) {
         if self.held() {
             return;
@@ -331,9 +299,6 @@ impl Inner {
         }
     }
 
-    /// Moves the window to the monitor selected by the corner rule. The window
-    /// is hidden before `set_monitor` and presented again, so the layer surface
-    /// is recreated on the new output.
     fn sync_placement(&self) {
         apply_anchors(&self.window, self.settings.borrow().position);
         let Some((monitor, connector)) = self.target_monitor() else {
@@ -383,8 +348,6 @@ impl Inner {
             }
         }
 
-        // Connector names are not always available. Fall back to the geometry
-        // from the core layout, in logical pixels.
         if let Some((x, y, width, height)) = geometry {
             for index in 0..monitors.n_items() {
                 let Some(monitor) = monitors.item(index).and_downcast::<gdk::Monitor>() else {

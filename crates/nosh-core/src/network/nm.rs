@@ -1,15 +1,3 @@
-//! The NetworkManager D-Bus backend.
-//!
-//! One `GetManagedObjects` call returns devices, access points, and active
-//! connections. Connection profiles need one `GetSettings` call each because
-//! the settings objects expose no properties, so they are cached and read again
-//! only after a settings signal. While the access point list is not shown,
-//! strength updates of other access points are not even a change. The service
-//! debounces the rest, so a burst of signals costs one round of calls.
-//!
-//! Nothing here scans on a timer. `RequestScan` is only called from `scan_wifi`,
-//! and the device's `LastScan` property tells when that scan finished.
-
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::Read;
@@ -60,51 +48,37 @@ const DEVICE_TYPE_ETHERNET: u32 = 1;
 const DEVICE_TYPE_WIFI: u32 = 2;
 const DEVICE_TYPE_WWAN: u32 = 8;
 
-/// `NM_ACTIVATION_STATE_FLAG_EXTERNAL` from `nm-dbus-interface.h`.
 const ACTIVE_CONNECTION_EXTERNAL: u32 = 0x80;
 
-/// `NM_DEVICE_STATE_ACTIVATED` and `NM_DEVICE_STATE_FAILED`.
 const DEVICE_STATE_ACTIVATED: u32 = 100;
 const DEVICE_STATE_FAILED: u32 = 120;
 
-/// `NM_ACTIVE_CONNECTION_STATE_ACTIVATED` and `..._DEACTIVATED`.
 const ACTIVE_STATE_ACTIVATED: u32 = 2;
 const ACTIVE_STATE_DEACTIVATED: u32 = 4;
 
-/// How many ended active connections to remember for an activation whose
-/// reply has not been handled yet.
 const ENDED_ACTIVATIONS: usize = 8;
 
 type Interfaces = HashMap<String, HashMap<String, OwnedVariant>>;
 type ManagedObjects = HashMap<OwnedObjectPath, Interfaces>;
 type SettingsMap = HashMap<String, HashMap<String, OwnedVariant>>;
 
-/// Reads and writes network state over the system bus.
 pub struct NetworkManagerBackend {
     connection: OnceCell<zbus::Connection>,
     rfkill_root: PathBuf,
     disabled_wired: Mutex<HashSet<String>>,
     airplane_saved: Mutex<Option<AirplaneSaved>>,
     vpn_failures: Mutex<HashMap<String, String>>,
-    /// Connection profiles, until a settings signal says they changed.
     profiles: Mutex<Option<Vec<ConnectionProfile>>>,
     /// Bumped by every settings signal, so a read that raced one is not cached.
     profiles_generation: AtomicU64,
-    /// Whether the last read asked for access points, and which one is active.
-    /// The watch uses both to drop strength updates nobody sees.
     details: AtomicBool,
     active_ap: Mutex<Option<OwnedObjectPath>>,
     activations: Mutex<Activations>,
 }
 
-/// The connections this shell started that are still coming up.
-/// NetworkManager accepts an activation first and reports its failure later,
-/// in a signal.
 #[derive(Debug, Default)]
 struct Activations {
-    /// The Wi-Fi device and the SSID it is connecting to.
     wifi: Option<(OwnedObjectPath, Vec<u8>)>,
-    /// VPN profile UUIDs by active connection path.
     vpns: HashMap<OwnedObjectPath, String>,
     /// Active connections that ended and were not in `vpns`, with the reason.
     /// The signal can be handled before the reply that names the path.
@@ -112,7 +86,6 @@ struct Activations {
 }
 
 impl Activations {
-    /// A device's `StateChanged`.
     fn device_changed(&mut self, path: &str, state: u32, reason: u32) -> Option<ActivationFailure> {
         if self.wifi.as_ref()?.0.as_str() != path {
             return None;
@@ -130,7 +103,6 @@ impl Activations {
         }
     }
 
-    /// An active connection's `StateChanged`.
     fn active_changed(&mut self, path: &str, state: u32, reason: u32) -> Option<ActivationFailure> {
         if !matches!(state, ACTIVE_STATE_ACTIVATED | ACTIVE_STATE_DEACTIVATED) {
             return None;
@@ -150,8 +122,6 @@ impl Activations {
         ActivationFailure::vpn(uuid, reason)
     }
 
-    /// Follow a VPN that NetworkManager accepted. Returns the failure when it
-    /// has already ended.
     fn vpn_started(&mut self, path: OwnedObjectPath, uuid: &str) -> Option<ActivationFailure> {
         let ended = self
             .ended
@@ -276,8 +246,6 @@ impl NetworkManagerBackend {
             .map_err(dbus_error)
     }
 
-    /// The connection profiles, from the cache when no settings signal came
-    /// since the last read.
     async fn profiles(
         &self,
         connection: &zbus::Connection,
@@ -332,7 +300,6 @@ impl NetworkManagerBackend {
             match proxy.call::<_, _, SettingsMap>("GetSettings", &()).await {
                 Ok(settings) => profiles.push(ConnectionProfile { path, settings }),
                 Err(error) => {
-                    // A profile can disappear between the list and the read.
                     tracing::debug!(%error, "a NetworkManager connection profile could not be read");
                 }
             }
@@ -407,8 +374,6 @@ impl NetworkManagerBackend {
                         .disabled_wired
                         .lock()
                         .map(|mut disabled| {
-                            // Something else connected it again, for example
-                            // nmcli or a cable with autoconnect. Then it is on.
                             if state.is_active() || state.is_busy() {
                                 disabled.remove(&interface);
                             }
@@ -435,7 +400,6 @@ impl NetworkManagerBackend {
 
         wired.sort_by(|left, right| left.interface.cmp(&right.interface));
         if let Ok(mut disabled) = self.disabled_wired.lock() {
-            // A device that went away takes its flag with it.
             disabled.retain(|interface| wired.iter().any(|device| &device.interface == interface));
         }
 
@@ -559,7 +523,6 @@ impl NetworkManagerBackend {
     ) -> Result<OwnedObjectPath, BackendError> {
         let managed = self.managed_objects(connection).await?;
         if device_type == DEVICE_TYPE_WIFI && interface.is_none() {
-            // The same radio the model shows, not the first in hash order.
             if let Some(path) = pick_wifi_device(&managed) {
                 return Ok(path.clone());
             }
@@ -702,8 +665,6 @@ impl NetworkBackend for NetworkManagerBackend {
 
         let security = security
             .or_else(|| access_point_security(&managed, ssid))
-            // Out of range the security is unknown. A password means there is
-            // some, and WPA2 is by far the likeliest.
             .unwrap_or(if password.is_some() {
                 SecurityType::Wpa2Psk
             } else {
@@ -775,7 +736,6 @@ impl NetworkBackend for NetworkManagerBackend {
             )
             .await
             .map_err(dbus_error)?;
-            // One profile that cannot be deleted does not keep the others.
             if let Err(error) = proxy.call::<_, _, ()>("Delete", &()).await {
                 result = Err(dbus_error(error));
             }
@@ -810,12 +770,10 @@ impl NetworkBackend for NetworkManagerBackend {
         if !enabled {
             match proxy.call::<_, _, ()>("Disconnect", &()).await {
                 Ok(()) => {}
-                // The device already has no active connection.
                 Err(zbus::Error::MethodError(name, _, _))
                     if name.as_str().ends_with(".NotActive") => {}
                 Err(error) => return Err(dbus_error(error)),
             }
-            // Only a device that really went down reads as off.
             if let Ok(mut disabled) = self.disabled_wired.lock() {
                 disabled.insert(interface.to_string());
             }
@@ -831,8 +789,6 @@ impl NetworkBackend for NetworkManagerBackend {
             .await
             .map_err(dbus_error)?;
         let Some(profile) = available.into_iter().next() else {
-            // Enabled means no longer administratively disabled. Without a
-            // saved profile there is nothing to activate, which is not an error.
             return Ok(());
         };
         self.activate_connection(connection, &profile, &device)
@@ -880,7 +836,6 @@ impl NetworkBackend for NetworkManagerBackend {
         };
 
         self.set_vpn_failure(uuid, None);
-        // Stopping a VPN that is still coming up is not a failure.
         self.activations().vpns.remove(path);
 
         let proxy = zbus::Proxy::new(connection, NM_SERVICE, NM_PATH, NM_INTERFACE)
@@ -951,8 +906,6 @@ impl NetworkBackend for NetworkManagerBackend {
             .lock()
             .ok()
             .and_then(|mut saved| saved.take());
-        // Without a snapshot (the mode was turned on elsewhere, or before the
-        // shell started) turning it off brings every radio back.
         let (wireless, wwan) = match &saved {
             Some(saved) => (saved.wireless_enabled, saved.wwan_enabled),
             None => (true, wwan_enabled.map(|_| true)),
@@ -1001,8 +954,6 @@ impl NetworkBackend for NetworkManagerBackend {
     async fn watch(&self, events: Sender<NetworkBackendEvent>) -> Result<(), BackendError> {
         let connection = self.connection().await?;
 
-        // Devices, access points, active connections and settings live under
-        // the NetworkManager root.
         let rule = MatchRule::builder()
             .msg_type(Type::Signal)
             .path_namespace(NM_PATH)
@@ -1013,8 +964,6 @@ impl NetworkBackend for NetworkManagerBackend {
                 .await
                 .map_err(dbus_error)?;
 
-        // The object manager sits above it, at `/org/freedesktop`, so its
-        // InterfacesAdded and InterfacesRemoved need their own rule.
         let rule = MatchRule::builder()
             .msg_type(Type::Signal)
             .path(NM_OBJECT_MANAGER_PATH)
@@ -1069,7 +1018,6 @@ impl NetworkBackend for NetworkManagerBackend {
                                 }
                                 _ => continue,
                             };
-                            // The properties that moved with it report the rest.
                             let Some(failure) = failure else {
                                 continue;
                             };
@@ -1097,7 +1045,6 @@ impl NetworkBackend for NetworkManagerBackend {
                                 continue;
                             };
                             let details = self.details.load(Ordering::Relaxed);
-                            // Only a shown list has a scan to finish.
                             if details
                                 && interface == NM_WIRELESS_INTERFACE
                                 && changed.contains_key("LastScan")
@@ -1133,7 +1080,6 @@ impl NetworkBackend for NetworkManagerBackend {
                     else {
                         continue;
                     };
-                    // Other services may export objects at the same root.
                     if !path.as_str().starts_with(NM_PATH) {
                         continue;
                     }
@@ -1151,8 +1097,6 @@ impl NetworkBackend for NetworkManagerBackend {
                     self.forget_profiles();
                     *self.activations() = Activations::default();
                     if new_owner.is_empty() {
-                        // NetworkManager stopped. The service reports the
-                        // feature unavailable and probes until it returns.
                         return Err(BackendError::Unavailable(
                             "NetworkManager left the bus".to_string(),
                         ));
@@ -1171,7 +1115,6 @@ impl NetworkBackend for NetworkManagerBackend {
     }
 }
 
-// `MessageStream` yields `Option<Message>` through `StreamExt`.
 use futures_util::StreamExt;
 
 struct WifiDevice {
@@ -1235,13 +1178,6 @@ fn unseen_change<'a>(
     false
 }
 
-/// Whether the machine is in airplane mode, read from the radios themselves
-/// so a change made elsewhere (rfkill, nmcli, a hardware key, a restart of the
-/// shell) shows up.
-///
-/// With rfkill radios, airplane mode means every one of them is blocked. A
-/// machine without rfkill falls back to NetworkManager's Wi-Fi and mobile
-/// switches.
 fn airplane_enabled(
     radios: &[RfkillDevice],
     wireless_enabled: bool,
@@ -1380,7 +1316,6 @@ fn vpn_model(
                 .iter()
                 .find(|active| active.uuid.as_deref() == Some(uuid.as_str()));
             let external = is_active.map(|active| active.external).unwrap_or(false);
-            // A tunnel that came up since, from anywhere, has not failed.
             let activation_failed = failures
                 .as_ref()
                 .filter(|_| is_active.is_none())
@@ -1480,8 +1415,6 @@ fn set_wifi_security(
     Ok(())
 }
 
-/// The `802-11-wireless-security` section for a security type, or `None` for
-/// an open network.
 fn wireless_security(
     security: SecurityType,
     password: Option<&str>,
@@ -1496,7 +1429,6 @@ fn wireless_security(
         SecurityType::Owe => HashMap::from([("key-mgmt".to_string(), value("owe"))]),
         SecurityType::StaticWep | SecurityType::DynamicWep => HashMap::from([
             ("key-mgmt".to_string(), value("none")),
-            // NM_WEP_KEY_TYPE_PASSPHRASE
             ("wep-key-type".to_string(), value(1u32)),
             ("wep-key0".to_string(), value(password()?)),
         ]),
@@ -1588,7 +1520,6 @@ fn get_bytes(map: &HashMap<String, OwnedVariant>, key: &str) -> Option<Vec<u8>> 
     get_value(map, key).and_then(|value| Vec::<u8>::try_from(value.clone()).ok())
 }
 
-/// A UUID v4 shaped string. NetworkManager only requires uniqueness.
 fn generate_uuid() -> String {
     let mut bytes = [0u8; 16];
     let filled = File::open("/dev/urandom")
@@ -1671,7 +1602,6 @@ mod tests {
             false,
             active
         ));
-        // The active one drives the bar icon.
         assert!(!unseen_change(
             active_path,
             NM_AP_INTERFACE,
@@ -1679,7 +1609,6 @@ mod tests {
             false,
             active
         ));
-        // With the dropdown open every access point counts.
         assert!(!unseen_change(
             ap,
             NM_AP_INTERFACE,
@@ -1720,13 +1649,11 @@ mod tests {
             true,
             None
         ));
-        // Wi-Fi off alone is not airplane mode while Bluetooth is on.
         assert!(!airplane_enabled(
             &[radio(Wlan, true), radio(Bluetooth, false)],
             false,
             None
         ));
-        // Without rfkill, NetworkManager's switches decide.
         assert!(airplane_enabled(&[], false, None));
         assert!(airplane_enabled(&[], false, Some(false)));
         assert!(!airplane_enabled(&[], false, Some(true)));
@@ -1774,7 +1701,6 @@ mod tests {
             ..Activations::default()
         };
 
-        // Another device, then the steps on the way up.
         assert!(activations
             .device_changed("/org/freedesktop/NetworkManager/Devices/3", 120, 7)
             .is_none());
@@ -1786,7 +1712,6 @@ mod tests {
             activations.device_changed(device.as_str(), 120, 7),
             Some(ActivationFailure::wifi(b"home".to_vec(), 7))
         );
-        // NetworkManager may retry by itself.
         assert!(activations
             .device_changed(device.as_str(), 120, 7)
             .is_none());
@@ -1817,14 +1742,12 @@ mod tests {
             ActivationFailure::vpn("work".to_string(), 10)
         );
 
-        // The signal was handled before the reply.
         assert!(activations.active_changed(path(2).as_str(), 4, 9).is_none());
         assert_eq!(
             activations.vpn_started(path(2), "work"),
             ActivationFailure::vpn("work".to_string(), 9)
         );
 
-        // Once it is up, going down is not a failed activation.
         assert!(activations.vpn_started(path(3), "work").is_none());
         assert!(activations.active_changed(path(3).as_str(), 2, 1).is_none());
         assert!(activations.active_changed(path(3).as_str(), 4, 3).is_none());

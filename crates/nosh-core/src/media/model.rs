@@ -1,9 +1,6 @@
-//! The now-playing model shared by the bar, the panel, and the backend.
-
 use std::collections::HashMap;
 use std::time::Duration;
 
-/// The MPRIS playback state.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum PlaybackStatus {
     Playing,
@@ -26,10 +23,6 @@ impl PlaybackStatus {
     }
 }
 
-/// The track and controls of one MPRIS player.
-///
-/// An empty model means no player is running. `player` holds the bus name, so
-/// a transport command reaches the player the model was read from.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct MediaModel {
     pub player: Option<String>,
@@ -51,13 +44,10 @@ pub struct MediaModel {
 }
 
 impl MediaModel {
-    /// Whether there is a player with a track to show.
     pub fn is_active(&self) -> bool {
         self.player.is_some() && !self.title.is_empty()
     }
 
-    /// The line under the title. An empty artist falls back to the album, then
-    /// to a neutral label.
     pub fn subtitle(&self) -> String {
         if !self.artist.is_empty() {
             self.artist.clone()
@@ -70,7 +60,6 @@ impl MediaModel {
         }
     }
 
-    /// How much of the track has played, from 0 to 1.
     pub fn progress(&self) -> f64 {
         let Some(length) = self.length else {
             return 0.0;
@@ -82,17 +71,9 @@ impl MediaModel {
     }
 }
 
-/// Picks the player the shell shows, remembering earlier picks.
-///
-/// The shown player stays until another one plays while it does not, so
-/// pausing a track keeps it on screen. When the shown player has to change,
-/// a playing player wins over a paused one, and among those the one whose
-/// track or state changed last. The first bus name breaks ties.
 #[derive(Debug, Default)]
 pub struct PlayerPicker {
     current: Option<String>,
-    /// The track and state each player had at the last pick, and the pick
-    /// count at which they last changed.
     seen: HashMap<String, (PlaybackStatus, String, u64)>,
     picks: u64,
 }
@@ -102,7 +83,6 @@ impl PlayerPicker {
         Self::default()
     }
 
-    /// Returns the player to show, or an empty model when no player runs.
     pub fn pick(&mut self, mut players: Vec<MediaModel>) -> MediaModel {
         self.picks += 1;
         players.sort_by(|a, b| a.player.cmp(&b.player));
@@ -149,7 +129,6 @@ impl PlayerPicker {
         picked
     }
 
-    /// The player in `status` whose track or state changed last.
     fn latest(
         &self,
         players: &[MediaModel],
@@ -173,31 +152,21 @@ impl PlayerPicker {
     }
 }
 
-/// A command for the media service.
 #[derive(Debug, Clone, PartialEq)]
 pub enum MediaCommand {
     PlayPause,
     Next,
     Previous,
-    /// Seek the current track to an absolute position in milliseconds.
     Seek(u64),
     SetVolume(f64),
-    /// Whether the media view is on screen. The service polls the playback
-    /// position only while it is. When hidden, the D-Bus watch still reports
-    /// metadata changes and the bar keeps the title current.
     SetVisible(bool),
 }
 
-/// The now-playing player.
 #[derive(Debug, Clone, PartialEq)]
 pub enum MediaEvent {
-    /// Fresh state after startup or a backend reconnect.
     Snapshot(MediaModel),
-    /// The track, playback state, position, or controls changed.
     Changed(MediaModel),
-    /// A transport command failed.
     WriteFailed(String),
-    /// The session bus is missing or left.
     Unavailable,
 }
 

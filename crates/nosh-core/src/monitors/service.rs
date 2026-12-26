@@ -19,8 +19,6 @@ use crate::monitors::MonitorCommand;
 use crate::monitors::MonitorEvent;
 use crate::service::{seed, wait_or_closed};
 
-/// A backend that reports no monitors. It keeps the shell running on a
-/// compositor without a monitor adapter.
 pub struct StaticMonitorBackend;
 
 #[async_trait]
@@ -95,8 +93,6 @@ impl MonitorService {
             None
         });
 
-        // Reads and writes resolve separately but share one factory, and so
-        // one Hyprland connection.
         let hyprland = MonitorCandidate::new("hyprland", move || match &connection {
             Some(connection) => Ok(Arc::new(HyprlandMonitorBackend::with_connection(Arc::clone(
                 connection,
@@ -124,7 +120,6 @@ impl MonitorService {
         }
     }
 
-    /// Runs until the command receiver closes or the event receiver is dropped.
     pub async fn run(
         self,
         commands: Receiver<MonitorCommand>,
@@ -183,8 +178,6 @@ impl MonitorService {
                     return;
                 }
             }
-            // The static fallback reports no monitors. Mark the service
-            // unavailable but keep the recovery loop probing for Hyprland.
             let fallback_only = resolved.name == "static";
             if fallback_only && emit_unavailable(&events).await.is_err() {
                 return;
@@ -351,21 +344,16 @@ struct MonitorState {
     layout: Option<MonitorLayout>,
     primary: Option<String>,
     modes: HashMap<String, LayoutPreset>,
-    /// Each monitor's scale from before `Panning` forced 1.0, restored by the
-    /// next other preset.
     saved_scales: HashMap<String, f64>,
 }
 
 impl MonitorState {
-    /// Takes a fresh read and keeps the previous primary when it is still
-    /// enabled.
     fn adopt(&mut self, mut layout: MonitorLayout) -> MonitorLayout {
         self.primary = layout.apply_primary(self.primary.as_deref());
         self.layout = Some(layout.clone());
         layout
     }
 
-    /// Like [`Self::adopt`], but returns `None` when nothing changed.
     fn adopt_changed(&mut self, layout: MonitorLayout) -> Option<MonitorLayout> {
         let previous = self.layout.take();
         let layout = self.adopt(layout);
@@ -376,8 +364,6 @@ impl MonitorState {
         self.layout.clone().ok_or(MonitorError::NoLayout)
     }
 
-    /// Remembers the scales `Panning` is about to replace. A repeated
-    /// `Panning` keeps the first saved scale rather than 1.0.
     fn save_scales(&mut self, layout: &MonitorLayout) {
         for monitor in &layout.monitors {
             if monitor.scale > 0.0 {
@@ -431,7 +417,6 @@ async fn handle_command(
         MonitorCommand::Apply(mut layout) => {
             let _ = layout.respect_primary(state.primary.as_deref());
             if write_and_publish(read, write, layout, state, events).await {
-                // An explicit layout sets its own scales.
                 state.saved_scales.clear();
             }
         }
@@ -597,9 +582,6 @@ async fn fail(events: &Emitter<MonitorEvent>, error: MonitorError) {
         .await;
 }
 
-/// Re-probes the read candidates ahead of the selected backend. A candidate must
-/// pass probes for the full stability window before the service switches back to
-/// it.
 async fn recovery_loop(
     candidates: Vec<MonitorCandidate>,
     config: MonitorServiceConfig,
@@ -894,7 +876,6 @@ mod tests {
             Event::Monitors(MonitorEvent::ApplyFailed(message)) if message.contains("rejected")
         ));
 
-        // The compositor still reports DP-1 enabled, and that is published.
         let event = tokio::time::timeout(Duration::from_secs(1), event_rx.recv())
             .await
             .unwrap()
@@ -950,7 +931,6 @@ mod tests {
             .unwrap();
         match event {
             Event::Monitors(MonitorEvent::LayoutChanged(layout)) => {
-                // The compositor kept DP-2 on, so the request is not echoed.
                 assert!(layout.monitor("DP-2").unwrap().enabled);
             }
             other => panic!("expected a layout change, got {other:?}"),
@@ -1049,7 +1029,6 @@ mod tests {
             Event::Monitors(MonitorEvent::LayoutChanged(_))
         ));
 
-        // A changed read whose own primary would be the focused DP-1.
         let mut moved = monitor("DP-2", 1, false);
         moved.y = 1080;
         watch_tx
@@ -1225,7 +1204,6 @@ mod tests {
         hdmi.height = 1440;
         hdmi.scale = 1.25;
 
-        // One fake reads and writes, so a read returns the last write.
         let mut backend = FakeMonitorBackend::new(
             "fake",
             MonitorCapabilities::OBSERVE | MonitorCapabilities::WRITE,
@@ -1288,7 +1266,6 @@ mod tests {
         }
         assert_eq!(restored.monitor("DP-1").unwrap().scale, 2.0);
         assert_eq!(restored.monitor("HDMI-A-1").unwrap().scale, 1.25);
-        // 3840 / 2.0, then the rotated DP-2 is 1080 wide.
         assert_eq!(restored.monitor("DP-2").unwrap().x, 1920);
         assert_eq!(restored.monitor("HDMI-A-1").unwrap().x, 1920 + 1080);
 

@@ -30,12 +30,10 @@ pub struct BluetoothPanel {
     nearby_empty: gtk::Label,
     message: gtk::Label,
     forget: InlineForm,
-    /// The device the forget question is about.
     forget_device: RefCell<Option<String>>,
     pairing: InlineForm,
     code: gtk::Label,
     code_entry: gtk::Entry,
-    /// The prompt the pairing form shows.
     prompt: RefCell<Option<PairingPrompt>>,
     updating: Cell<bool>,
     model: RefCell<Rc<BluetoothModel>>,
@@ -103,7 +101,6 @@ impl BluetoothPanel {
 
         let message = message_label();
         content.append(&header);
-        // Above the list, where scrolling cannot hide the code.
         content.append(pairing.widget());
         content.append(&scrolled);
         content.append(&message);
@@ -194,7 +191,6 @@ impl BluetoothPanel {
         self.show(&model);
     }
 
-    /// Returns whether the adapter was switched on or off.
     pub fn render(self: &Rc<Self>, model: &BluetoothModel) -> bool {
         let model = Rc::new(model.clone());
         let previous = self.model.replace(Rc::clone(&model));
@@ -332,7 +328,6 @@ impl BluetoothPanel {
         Some(prompt)
     }
 
-    /// The pairing ended, or the device is gone.
     fn close_stale_forms(&self, model: &BluetoothModel) {
         let pairing = |prompt: &PairingPrompt| {
             model
@@ -354,7 +349,6 @@ impl BluetoothPanel {
     }
 }
 
-/// What a click on a device does. During a connection or a pairing it cancels.
 fn click_command(device: &BluetoothDevice) -> Option<BluetoothCommand> {
     let id = device.id.clone();
     match device.activity {

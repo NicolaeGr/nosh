@@ -1,8 +1,3 @@
-//! The per-device brightness backend trait and its resolver.
-//!
-//! Brightness resolves per device. An internal panel may use sysfs plus logind
-//! while an external display on the same machine uses DDC/CI.
-
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -12,7 +7,6 @@ use crate::brightness::model::{BrightnessDeviceId, BrightnessDeviceInfo, Brightn
 use crate::error::BrightnessError;
 
 bitflags! {
-    /// What a brightness backend can do for a device.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
     pub struct BrightnessCapabilities: u8 {
         const READ = 1 << 0;
@@ -21,7 +15,6 @@ bitflags! {
 }
 
 impl BrightnessCapabilities {
-    /// A device the slider can control.
     pub const CONTROL: Self = Self::READ.union(Self::WRITE);
 }
 
@@ -33,12 +26,10 @@ impl BrightnessCapabilities {
 pub trait BrightnessBackend: Send + Sync {
     fn name(&self) -> &'static str;
 
-    /// Whether this backend handles the given identifier.
     fn supports(&self, device: &BrightnessDeviceId) -> bool;
 
     async fn probe(&self) -> Result<BrightnessCapabilities, BrightnessError>;
 
-    /// Lists the devices this backend can control.
     async fn discover(&self) -> Result<Vec<BrightnessDeviceInfo>, BrightnessError>;
 
     async fn read(&self, device: &BrightnessDeviceId)
@@ -74,7 +65,6 @@ impl BrightnessCandidate {
     }
 }
 
-/// A device bound to a working backend.
 #[derive(Clone)]
 pub struct ResolvedBrightness {
     pub backend: BrightnessBackendRef,
@@ -84,7 +74,6 @@ pub struct ResolvedBrightness {
     pub reading: BrightnessReading,
 }
 
-/// Tries candidates for one device from most specific to most generic.
 pub async fn resolve_device(
     info: &BrightnessDeviceInfo,
     candidates: &[BrightnessCandidate],
@@ -161,15 +150,11 @@ pub async fn resolve_device(
     None
 }
 
-/// The devices found by one discovery pass and the candidate that found them.
 pub struct DiscoveredBrightness {
-    /// Index into the candidate list of the backend that reported the devices.
     pub source: usize,
     pub devices: Vec<BrightnessDeviceInfo>,
 }
 
-/// Returns the devices from the first candidate that discovers any, along with
-/// the index of that candidate. Binding then runs for each device.
 pub async fn discover_first(candidates: &[BrightnessCandidate]) -> Option<DiscoveredBrightness> {
     for (source, candidate) in candidates.iter().enumerate() {
         let backend = match candidate.create() {
@@ -235,9 +220,7 @@ pub(crate) mod test_support {
         pub writes: Mutex<Vec<(BrightnessDeviceId, f64)>>,
         pub reads: Mutex<usize>,
         pub failing: Mutex<HashSet<BrightnessDeviceId>>,
-        /// Devices whose reads and writes never finish.
         pub hanging: Mutex<HashSet<BrightnessDeviceId>>,
-        /// How long every write takes.
         pub write_delay: std::time::Duration,
     }
 

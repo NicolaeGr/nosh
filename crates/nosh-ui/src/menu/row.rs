@@ -1,5 +1,3 @@
-//! The widget of one menu item. The list view reuses it for many items.
-
 use std::cell::{OnceCell, RefCell};
 use std::path::Path;
 use std::rc::Rc;
@@ -16,11 +14,8 @@ use nosh_core::{ItemLayout, ItemState, MenuIcon, MenuItem, MenuPreview};
 
 use super::preview::{decode, PreviewCache, PreviewKey};
 
-/// The icon or image size of a row.
 const ROW_MEDIA: i32 = 36;
-/// The named icon size of a tile or card.
 const TILE_ICON: i32 = 40;
-/// The smallest image of a tile or card.
 const TILE_MEDIA: (i32, i32) = (180, 110);
 
 glib::wrapper! {
@@ -29,23 +24,17 @@ glib::wrapper! {
         @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget, gtk::Orientable;
 }
 
-/// The child widgets. Optional parts are hidden while an item lacks them.
 struct Parts {
     layout: ItemLayout,
     cell_width: i32,
     previews: Rc<PreviewCache>,
-    /// Shows named icons, and the images of a row.
     icon: gtk::Image,
-    /// Shows the images of a tile or card, which fill the cell width.
     picture: Option<gtk::Picture>,
     title: gtk::Label,
-    /// A tile has no description.
     description: Option<gtk::Label>,
     badge: gtk::Label,
 }
 
-/// A running image load. Dropping it stops the load, or skips the decode when
-/// no thread has started it yet.
 struct Loading {
     task: glib::JoinHandle<()>,
     cancelled: Arc<AtomicBool>,
@@ -80,8 +69,6 @@ mod imp {
 }
 
 impl MenuRow {
-    /// Builds the widgets for one cell. `cell_width` is the expected width, so
-    /// tile images are decoded large enough to fill it.
     pub fn new(layout: ItemLayout, cell_width: i32, previews: Rc<PreviewCache>) -> Self {
         let root: Self = glib::Object::new();
         let row = layout == ItemLayout::Row;
@@ -166,7 +153,6 @@ impl MenuRow {
         root
     }
 
-    /// Shows an item in place of the previous one.
     pub fn bind(&self, item: &MenuItem) {
         self.unbind();
         let parts = self.parts();
@@ -201,7 +187,6 @@ impl MenuRow {
         }
     }
 
-    /// Stops the image load and lets go of the image.
     pub fn unbind(&self) {
         self.imp().loading.take();
         self.set_texture(None);
@@ -296,8 +281,6 @@ fn set_optional_text(label: &gtk::Label, text: Option<&str>) {
     label.set_visible(text.is_some());
 }
 
-/// GTK renders an unknown icon name as `image-missing`. Use a generic
-/// executable icon instead when the theme has no entry for the name.
 fn resolve_icon_name(name: &str) -> String {
     const FALLBACK: &str = "application-x-executable";
     let Some(display) = gdk::Display::default() else {

@@ -1,5 +1,3 @@
-//! The built-in and user stylesheets.
-
 use std::cell::RefCell;
 
 use gtk::gdk;
@@ -17,7 +15,6 @@ thread_local! {
     static USER_STYLE: RefCell<Option<UserStyle>> = const { RefCell::new(None) };
 }
 
-/// The user stylesheet's provider and the text it holds.
 struct UserStyle {
     provider: gtk::CssProvider,
     css: String,
@@ -75,12 +72,6 @@ fn builtin_style() -> String {
     )
 }
 
-/// Re-reads the user stylesheet so a change reaches the next invocation. The
-/// file is loaded as written, so a parse error names its own line. A reload
-/// restyles every widget, so an unchanged file is left alone.
-///
-/// Older templates carry a `nosh:builtin-styles` marker. It is a plain CSS
-/// comment here, because the built-in provider stays installed either way.
 pub(super) fn refresh_user_style() {
     let Some(display) = gdk::Display::default() else {
         return;
@@ -142,7 +133,6 @@ fn ensure_user_style(path: &std::path::Path) {
     }
 }
 
-/// Builds a provider whose parse errors name `file`.
 pub(crate) fn css_provider(css: &str, file: &str) -> gtk::CssProvider {
     let provider = gtk::CssProvider::new();
     let file = file.to_string();

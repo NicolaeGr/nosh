@@ -1,5 +1,3 @@
-//! The bar network icon: wired when connected, otherwise Wi-Fi.
-
 use gtk::prelude::*;
 use gtk4 as gtk;
 use nosh_core::NetworkModel;

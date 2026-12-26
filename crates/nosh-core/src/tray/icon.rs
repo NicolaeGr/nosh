@@ -1,9 +1,3 @@
-//! Pixmap decoding and icon theme path lookup.
-//!
-//! StatusNotifierItem pixmaps are ARGB32 in network byte order. The UI needs
-//! RGBA bytes, so the core converts them once. Icon theme paths supplied by an
-//! item are searched to a bounded depth and the result is cached.
-
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -15,24 +9,16 @@ use crate::tray::model::IconPixmap;
 /// allocating from an untrusted size.
 pub const MAX_PIXMAP_SIZE: u32 = 512;
 
-/// The pixmap side the bar wants. The bar draws icons at about 1em, so this
-/// covers that at a scale of three or four.
 pub const PIXMAP_TARGET_SIZE: u32 = 64;
 
 /// The most pixels a pixmap may have to be scaled down. A larger one is
 /// rejected, so one item cannot make every read expensive.
 pub const MAX_SCALED_PIXELS: u64 = 2048 * 2048;
 
-/// The largest depth searched below an item's icon theme path.
 pub const MAX_ICON_DEPTH: usize = 4;
 
-/// The largest number of lookups kept in an [`IconCache`].
 pub const MAX_ICON_CACHE_ENTRIES: usize = 4096;
 
-/// Decodes one `(width, height, bytes)` pixmap.
-///
-/// Rejects a side of zero or a side above [`MAX_PIXMAP_SIZE`], a short buffer,
-/// and a size that overflows `usize`.
 pub fn decode_argb32(width: i32, height: i32, bytes: &[u8]) -> Option<IconPixmap> {
     if width <= 0 || height <= 0 {
         return None;
@@ -54,7 +40,6 @@ pub fn decode_argb32(width: i32, height: i32, bytes: &[u8]) -> Option<IconPixmap
 
     let mut rgba = Vec::with_capacity(needed);
     for pixel in bytes[..needed].chunks_exact(4) {
-        // Network byte order ARGB32: alpha, red, green, blue.
         rgba.extend_from_slice(&[pixel[1], pixel[2], pixel[3], pixel[0]]);
     }
 
@@ -65,7 +50,6 @@ pub fn decode_argb32(width: i32, height: i32, bytes: &[u8]) -> Option<IconPixmap
     })
 }
 
-/// Decodes every valid pixmap in the list and returns the largest by area.
 pub fn largest_pixmap(pixmaps: &[(i32, i32, Vec<u8>)]) -> Option<IconPixmap> {
     pixmaps
         .iter()
@@ -73,12 +57,6 @@ pub fn largest_pixmap(pixmaps: &[(i32, i32, Vec<u8>)]) -> Option<IconPixmap> {
         .max_by_key(|pixmap| u64::from(pixmap.width) * u64::from(pixmap.height))
 }
 
-/// Picks the pixmap to show at `target` pixels and decodes it.
-///
-/// The smallest pixmap that is at least `target` on its longer side wins, so
-/// the UI does not copy a large one it will scale down anyway. Without one,
-/// the largest wins. A pixmap larger than `target` is scaled down to it,
-/// which also keeps one above [`MAX_PIXMAP_SIZE`] instead of dropping it.
 pub fn pick_pixmap(pixmaps: &[(i32, i32, Vec<u8>)], target: u32) -> Option<IconPixmap> {
     let target = target.max(1);
     let mut fit: Option<(u32, u32, &[u8])> = None;
@@ -107,7 +85,6 @@ pub fn pick_pixmap(pixmaps: &[(i32, i32, Vec<u8>)], target: u32) -> Option<IconP
     }
 }
 
-/// Checks a pixmap's size against its buffer without decoding it.
 fn checked_pixmap(width: i32, height: i32, bytes: &[u8]) -> Option<(u32, u32, &[u8])> {
     let width = u32::try_from(width).ok().filter(|side| *side > 0)?;
     let height = u32::try_from(height).ok().filter(|side| *side > 0)?;
@@ -119,8 +96,6 @@ fn checked_pixmap(width: i32, height: i32, bytes: &[u8]) -> Option<(u32, u32, &[
     (bytes.len() >= needed).then(|| (width, height, &bytes[..needed]))
 }
 
-/// Scales an ARGB32 pixmap down so its longer side is `target`, averaging
-/// each block of source pixels by alpha, and returns RGBA.
 fn scale_down(width: u32, height: u32, bytes: &[u8], target: u32) -> IconPixmap {
     let longer = width.max(height);
     let scaled =
@@ -169,7 +144,6 @@ fn scale_down(width: u32, height: u32, bytes: &[u8], target: u32) -> IconPixmap 
     }
 }
 
-/// A cache of icon theme path lookups.
 #[derive(Debug, Default)]
 pub struct IconCache {
     entries: Mutex<HashMap<(PathBuf, String), Option<PathBuf>>>,
@@ -198,7 +172,6 @@ impl IconCache {
     }
 }
 
-/// The uncached lookup used by [`IconCache`]. Exposed for tests.
 pub fn find_icon_file(theme_path: &Path, name: &str) -> Option<PathBuf> {
     if name.is_empty() || name.contains('\0') {
         return None;
@@ -258,7 +231,6 @@ fn search(
         }
     }
 
-    // Sort for a stable result when an item ships several sizes.
     directories.sort();
     for directory in directories {
         if let Some(found) = search(&directory, names, depth + 1, visited) {
@@ -327,7 +299,6 @@ mod tests {
         let chosen = pick_pixmap(&[large, small.clone(), fits], 32).unwrap();
         assert_eq!((chosen.width, chosen.height), (32, 32));
 
-        // Nothing is large enough, so the largest wins.
         let chosen = pick_pixmap(&[small, (8, 8, vec![0; 8 * 8 * 4])], 32).unwrap();
         assert_eq!((chosen.width, chosen.height), (16, 16));
     }
@@ -348,11 +319,9 @@ mod tests {
 
     #[test]
     fn scaling_keeps_the_aspect_ratio_and_weights_by_alpha() {
-        // Two pixels side by side: opaque red and fully transparent green.
         let bytes = [0xff, 0xff, 0, 0, 0x00, 0, 0xff, 0];
         let chosen = pick_pixmap(&[(2, 1, bytes.to_vec())], 1).unwrap();
         assert_eq!((chosen.width, chosen.height), (1, 1));
-        // The transparent pixel adds no colour, only half the coverage.
         assert_eq!(chosen.rgba, vec![0xff, 0, 0, 0x7f]);
     }
 

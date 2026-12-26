@@ -1,5 +1,3 @@
-//! What `nosh <command>` asks the running shell to do.
-
 use nosh_core::{
     Command, DimReason, EndpointKind, LayoutPreset, BRIGHTNESS_STEP, DIM_PERCENT, VOLUME_STEP,
 };
@@ -11,7 +9,6 @@ pub(super) enum StartupAction {
     Menu(String),
     Session,
     QuickSettings,
-    /// Restart the running shell, which reads every config file again.
     Reload,
     Lock,
     Command(Command),
@@ -23,12 +20,6 @@ impl StartupAction {
     }
 }
 
-/// Maps a command line to what the running shell should do. `None` means
-/// there is nothing to do beyond starting (or raising) the shell.
-///
-/// The process that typed the command already rejected a bad command line
-/// (see `validate_arguments` in `main.rs`), so a mistake seen here came from
-/// another nosh version; it is logged and ignored.
 pub(super) fn startup_action(arguments: &[std::ffi::OsString]) -> Option<StartupAction> {
     let words = crate::command_words(arguments);
     if let Err(message) = crate::validate_words(&words) {
@@ -68,7 +59,6 @@ pub(super) fn startup_action(arguments: &[std::ffi::OsString]) -> Option<Startup
                 .unwrap_or_default(),
             mode: rest.get(1).and_then(|word| LayoutPreset::parse(word)),
         }),
-        // validate_words accepts only the commands above.
         _ => return None,
     };
     Some(action)

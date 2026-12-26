@@ -1,26 +1,19 @@
-//! The pieces the network, VPN and Bluetooth pages share: a list that keeps its row
-//! widgets between updates, and an inline form below a row.
-
 use std::cell::RefCell;
 
 use gtk::prelude::*;
 use gtk4 as gtk;
 
-/// One row of a [`RowList`]. The widget outlives updates, so a pointer, the
-/// focus and a half-finished click stay where they are.
 pub(crate) trait Row {
     type Model;
 
     fn key(model: &Self::Model) -> &str;
     fn widget(&self) -> gtk::Widget;
-    /// Show `model`. Called on every update, also when nothing changed.
     fn update(&self, model: &Self::Model);
 }
 
 pub(crate) struct RowList<R> {
     root: gtk::Box,
     rows: RefCell<Vec<(String, R)>>,
-    /// A form and the key of the row it belongs to.
     form: RefCell<Option<(String, gtk::Widget)>>,
 }
 
@@ -37,8 +30,6 @@ impl<R: Row> RowList<R> {
         &self.root
     }
 
-    /// Match the rows to `models`: update the ones that stay, create the new
-    /// ones, drop the rest, and follow the order.
     pub fn update(&self, models: &[R::Model], create: impl Fn() -> R) {
         let mut old = self.rows.take();
         let mut rows = Vec::with_capacity(models.len());
@@ -64,7 +55,6 @@ impl<R: Row> RowList<R> {
         }
     }
 
-    /// Show `form` below the row with this key.
     pub fn show_form(&self, key: &str, form: &gtk::Box) {
         self.hide_form();
         *self.form.borrow_mut() = Some((key.to_string(), form.clone().upcast()));
@@ -78,7 +68,6 @@ impl<R: Row> RowList<R> {
         }
     }
 
-    /// Put every child in order and leave those already in place alone.
     fn place(&self) {
         let form = self.form.borrow().clone();
         let mut children: Vec<gtk::Widget> = Vec::new();
@@ -92,7 +81,6 @@ impl<R: Row> RowList<R> {
                 }
             }
         }
-        // The row can drop out of a scan while the user types.
         if let Some((_, form)) = form.filter(|_| !placed) {
             children.push(form);
         }
@@ -109,7 +97,6 @@ impl<R: Row> RowList<R> {
     }
 }
 
-/// A question or an input below a row, with a cancel and an accept button.
 pub(crate) struct InlineForm {
     root: gtk::Box,
     title: gtk::Label,
@@ -150,7 +137,6 @@ impl InlineForm {
         }
     }
 
-    /// A form that asks to confirm, with an explanation.
     pub fn confirm(detail: &str, accept: &str) -> Self {
         let label = gtk::Label::new(Some(detail));
         label.add_css_class("NetworkConfirmDetail");
@@ -186,7 +172,6 @@ impl InlineForm {
     }
 }
 
-/// A button row with a name on the left and a status on the right.
 pub(crate) struct RowButton {
     pub button: gtk::Button,
     pub content: gtk::Box,
@@ -232,7 +217,6 @@ impl RowButton {
     }
 }
 
-/// The name and status labels of a row.
 pub(crate) fn row_labels() -> (gtk::Label, gtk::Label) {
     let name = gtk::Label::new(None);
     name.add_css_class("NetworkName");
@@ -254,7 +238,6 @@ pub(crate) fn set_class(widget: &impl IsA<gtk::Widget>, class: &str, on: bool) {
     }
 }
 
-/// The line that shows an error or a hint. Hidden while empty.
 pub(crate) fn message_label() -> gtk::Label {
     let label = gtk::Label::new(None);
     label.add_css_class("NetworkMessage");

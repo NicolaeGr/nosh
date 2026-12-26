@@ -1,11 +1,3 @@
-//! The UPower display device backend.
-//!
-//! Reads `org.freedesktop.UPower.Device` at the display device path on the
-//! system bus. UPower always exports that path; on a machine without a battery
-//! its `Type` is not a battery and the model shows the missing icon. The read
-//! and the watch use the same path and one proxy, which lives as long as the
-//! bus connection.
-
 use std::collections::HashMap;
 
 use async_channel::Sender;
@@ -25,11 +17,6 @@ pub const DEVICE_INTERFACE: &str = "org.freedesktop.UPower.Device";
 pub const DISPLAY_DEVICE_PATH: &str = "/org/freedesktop/UPower/devices/DisplayDevice";
 pub const PROPERTIES_INTERFACE: &str = "org.freedesktop.DBus.Properties";
 
-/// Reads the UPower display device over the system bus.
-///
-/// The connection and the device proxy are kept across reconnects, so a retry
-/// after UPower left the bus does not open a new bus connection. A transport
-/// error drops them and the next call connects again.
 pub struct UpowerBackend {
     device: Mutex<Option<zbus::Proxy<'static>>>,
 }
@@ -41,7 +28,6 @@ impl UpowerBackend {
         }
     }
 
-    /// The `org.freedesktop.DBus.Properties` proxy of the display device.
     async fn device(&self) -> Result<zbus::Proxy<'static>, BackendError> {
         let mut device = self.device.lock().await;
         if let Some(proxy) = device.as_ref() {
@@ -63,8 +49,6 @@ impl UpowerBackend {
         Ok(proxy)
     }
 
-    /// Maps a D-Bus error and forgets the connection when the bus itself
-    /// failed, rather than UPower.
     async fn fail(&self, error: zbus::Error) -> BackendError {
         if matches!(error, zbus::Error::InputOutput(_)) {
             *self.device.lock().await = None;
@@ -142,7 +126,6 @@ impl BatteryBackend for UpowerBackend {
                 }
                 owner = owner_changed.next() => {
                     match owner {
-                        // The name has a new owner. Re-read the device.
                         Some(Some(_)) => {
                             if events
                                 .send(BatteryBackendEvent::Reconnected)
@@ -152,13 +135,9 @@ impl BatteryBackend for UpowerBackend {
                                 return Ok(());
                             }
                         }
-                        // UPower left the bus. It is usually restarted or
-                        // bus-activated right away, so keep the subscription
-                        // and the last state, and wait for the new owner.
                         Some(None) => {
                             tracing::debug!("the UPower service left the bus");
                         }
-                        // The bus connection ended.
                         None => break,
                     }
                 }

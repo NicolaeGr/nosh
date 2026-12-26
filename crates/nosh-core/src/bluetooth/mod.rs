@@ -1,8 +1,3 @@
-//! Bluetooth adapters and devices over BlueZ.
-//!
-//! The shell holds no default agent, so pairing started by another device stays
-//! with whatever handles it today. Its own agent exists only while it pairs.
-
 pub mod agent;
 pub mod backend;
 pub mod bluez;

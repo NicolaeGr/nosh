@@ -27,10 +27,8 @@ pub const LEGACY_POWER_PROFILES_PATH: &str = "/net/hadess/PowerProfiles";
 pub const LEGACY_POWER_PROFILES_INTERFACE: &str = "net.hadess.PowerProfiles";
 pub const PROPERTIES_INTERFACE: &str = "org.freedesktop.DBus.Properties";
 
-/// How long one D-Bus call may take before the daemon counts as unavailable.
 const CALL_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// The bus name, object path and interface of one daemon API.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct DaemonName {
     service: &'static str,
@@ -38,7 +36,6 @@ struct DaemonName {
     interface: &'static str,
 }
 
-/// The names to try, current first.
 const DAEMON_NAMES: [DaemonName; 2] = [
     DaemonName {
         service: POWER_PROFILES_SERVICE,
@@ -52,8 +49,6 @@ const DAEMON_NAMES: [DaemonName; 2] = [
     },
 ];
 
-/// The daemon the probe found: its properties proxy and the interface the
-/// read, the write and the change filter use.
 #[derive(Clone)]
 struct Daemon {
     properties: zbus::Proxy<'static>,
@@ -88,14 +83,12 @@ impl DbusPowerProfilesBackend {
         Ok(opened)
     }
 
-    /// The daemon the last probe found.
     async fn daemon(&self) -> Result<Daemon, BackendError> {
         self.daemon.lock().await.clone().ok_or_else(|| {
             BackendError::Unavailable("the power profiles daemon was not probed".to_string())
         })
     }
 
-    /// Finds the first daemon name that answers and remembers it.
     async fn find_daemon(&self) -> Result<Daemon, BackendError> {
         let connection = self.connection().await?;
         let mut last_error = None;
@@ -130,8 +123,6 @@ impl DbusPowerProfilesBackend {
         Err(last_error.unwrap_or(BackendError::NoBackend))
     }
 
-    /// Runs one D-Bus call with the timeout and drops the connection when the
-    /// bus itself failed.
     async fn call<T>(
         &self,
         call: impl Future<Output = Result<T, zbus::Error>>,
@@ -174,8 +165,6 @@ impl PowerProfilesBackend for DbusPowerProfilesBackend {
         Ok(model_from_map(&values))
     }
 
-    /// Writes the `ActiveProfile` property. A daemon error, such as an
-    /// unknown profile, is returned as the daemon reported it.
     async fn set(&self, profile: &PowerProfile) -> Result<(), BackendError> {
         let daemon = self.daemon().await?;
         let value = zbus::Variant::from(profile.as_str());
@@ -194,8 +183,6 @@ impl PowerProfilesBackend for DbusPowerProfilesBackend {
             .await?;
         let mut owner_changed = self.call(daemon.properties.receive_owner_changed()).await?;
 
-        // Both streams are subscribed, so the service can read its first
-        // snapshot without missing a change.
         if events.send(PowerProfilesBackendEvent::Ready).await.is_err() {
             return Ok(());
         }
@@ -248,7 +235,6 @@ impl PowerProfilesBackend for DbusPowerProfilesBackend {
     }
 }
 
-/// Runs a D-Bus future with [`CALL_TIMEOUT`].
 async fn timed<T>(call: impl Future<Output = Result<T, zbus::Error>>) -> Result<T, BackendError> {
     match tokio::time::timeout(CALL_TIMEOUT, call).await {
         Ok(result) => result.map_err(dbus_error),
@@ -303,8 +289,6 @@ fn get_string(values: &HashMap<String, OwnedVariant>, key: &str) -> Option<Strin
         .and_then(|value| String::try_from(value.clone()).ok())
 }
 
-/// The entry key is `Profile` in current daemons. Accept the lower-case name
-/// too so older dictionaries parse.
 fn profile_name(entry: &HashMap<String, OwnedVariant>) -> Option<String> {
     get_string(entry, "Profile").or_else(|| get_string(entry, "profile"))
 }

@@ -29,9 +29,7 @@ use crate::service::{seed, stop_task, wait_or_closed};
 #[derive(Debug, Clone)]
 pub struct BluetoothServiceConfig {
     pub retry: RetryPolicy,
-    /// A connection that lasted this long resets the backoff.
     pub stable_connection: Duration,
-    /// Signal bursts inside this window collapse into one read.
     pub debounce: Duration,
     pub scan_duration: Duration,
 }
@@ -61,7 +59,6 @@ impl BluetoothService {
         Self { backend, config }
     }
 
-    /// Runs until the command receiver closes or the event receiver is dropped.
     pub async fn run(
         self,
         commands: Receiver<BluetoothCommand>,
@@ -99,7 +96,6 @@ impl BluetoothService {
         }
     }
 
-    /// Returns false when the shell is shutting down.
     async fn wait_available(
         &self,
         commands: &Receiver<BluetoothCommand>,
@@ -191,12 +187,9 @@ async fn sleep_until(deadline: Option<Instant>) {
     }
 }
 
-/// Why a connected session ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Stop {
-    /// The UI is gone: stop for good.
     Closed,
-    /// BlueZ is gone or unreadable: report and reconnect.
     Lost,
 }
 
@@ -206,19 +199,14 @@ struct Finished {
     result: Result<(), BackendError>,
 }
 
-/// The state of one connection to the backend.
 struct Session<'a> {
     backend: &'a BluetoothBackendRef,
     config: &'a BluetoothServiceConfig,
     events: &'a Emitter<BluetoothEvent>,
-    /// `None` until the first read.
     state: Option<BluetoothModel>,
-    /// Whether the model carries nearby devices.
     details: bool,
     refresh_at: Option<Instant>,
     scan_until: Option<Instant>,
-    /// Connecting and pairing take many seconds, so they run as tasks and the
-    /// user can still cancel them.
     busy: HashMap<String, DeviceActivity>,
     operations: JoinSet<Finished>,
     agent: Sender<AgentRequest>,
@@ -235,7 +223,6 @@ impl Session<'_> {
         self.events.send(event).await.map_err(|_| Stop::Closed)
     }
 
-    /// Adds what the shell itself is doing to a model read from the backend.
     fn decorate(&self, model: &mut BluetoothModel) {
         model.scanning = self.scan_until.is_some();
         for device in &mut model.devices {
@@ -243,8 +230,6 @@ impl Session<'_> {
         }
     }
 
-    /// Sends the state even when it is the same, for a switch that moved ahead
-    /// of the backend.
     async fn emit_changed(&mut self) -> Result<(), Stop> {
         let Some(mut state) = self.state.take() else {
             return Ok(());
@@ -281,7 +266,6 @@ impl Session<'_> {
             }
         };
         if !model.powered {
-            // BlueZ ends the search itself when the adapter goes off.
             self.scan_until = None;
         }
         self.decorate(&mut model);
@@ -377,7 +361,6 @@ impl Session<'_> {
             let error = BackendError::Message("Another device is still pairing".to_string());
             return self.fail(Some(&device), error).await;
         }
-        // Searching slows the connection down and the device is already found.
         self.stop_scan().await;
 
         self.busy.insert(device.clone(), activity);
@@ -424,7 +407,6 @@ impl Session<'_> {
         if finished.activity == DeviceActivity::Pairing {
             self.prompt = None;
         } else if current != Some(finished.activity) {
-            // A connection attempt that a disconnect has replaced.
             return Ok(());
         }
         self.busy.remove(&finished.device);
@@ -443,7 +425,6 @@ impl Session<'_> {
             return Ok(());
         }
         if !self.details {
-            // Nobody can see the question. Dropping the answer refuses it.
             return self.cancel_pairing(prompt.device).await;
         }
         let repeated = self
@@ -492,7 +473,6 @@ mod tests {
         model: Mutex<BluetoothModel>,
         calls: Mutex<Vec<String>>,
         events: Mutex<Option<Sender<BluetoothBackendEvent>>>,
-        /// Ends a running connect or pair with an error.
         abort: Notify,
         refuse_power: bool,
     }
@@ -598,7 +578,6 @@ mod tests {
     }
 
     impl Harness {
-        /// Starts with one device that is in range but not paired.
         async fn start(backend: FakeBackend) -> Self {
             *backend.model.lock().unwrap() = BluetoothModel {
                 available: true,

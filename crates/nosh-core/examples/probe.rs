@@ -1,9 +1,3 @@
-//! Reads the current Hyprland workspace state and prints it.
-//!
-//! Run with:
-//! `cargo run -p nosh-core --example probe`
-//! It exits cleanly when Hyprland is not the running compositor.
-
 use nosh_core::hyprland::HyprlandWorkspaceBackend;
 use nosh_core::WorkspaceBackend;
 

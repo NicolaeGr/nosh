@@ -1,13 +1,3 @@
-//! The session lock screen.
-//!
-//! The screen uses the `ext-session-lock-v1` protocol through
-//! `gtk4-session-lock`, so the compositor holds every input device and the
-//! shell's other windows cannot take focus. One window is assigned to each
-//! monitor while the session is locked.
-//!
-//! The password is checked through `AuthService`. The screen never unlocks on
-//! a logind `Unlock` signal alone.
-
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
@@ -40,17 +30,13 @@ struct State {
     busy: Cell<bool>,
     request: Cell<u64>,
     clock_source: RefCell<Option<glib::SourceId>>,
-    /// Prunes the surfaces of unplugged monitors while the lock lasts.
     monitors_watch: RefCell<Option<(gio::ListModel, glib::SignalHandlerId)>>,
     auth_timeout: RefCell<Option<glib::SourceId>>,
     on_unlocked: RefCell<Option<Rc<dyn Fn()>>>,
     marker: Option<LockMarker>,
-    /// Set while the lock being requested takes over one a crashed run left.
     recovering: Cell<bool>,
 }
 
-/// The widgets of one monitor. The library destroys the window when the lock
-/// ends or the monitor disappears.
 struct Surface {
     monitor: gdk::Monitor,
     window: gtk::ApplicationWindow,
@@ -104,18 +90,14 @@ impl LockScreen {
         pending
     }
 
-    /// True from the moment a lock is requested until the session unlocks.
     pub fn is_locked(&self) -> bool {
         self.state.instance.borrow().is_some()
     }
 
-    /// True once the compositor has confirmed the lock.
     pub fn is_confirmed(&self) -> bool {
         self.state.locked.get()
     }
 
-    /// Sets what runs once the lock is gone: after an unlock, and after the
-    /// compositor refused the lock.
     pub fn set_unlocked_handler(&self, handler: Rc<dyn Fn()>) {
         *self.state.on_unlocked.borrow_mut() = Some(handler);
     }
@@ -164,7 +146,6 @@ impl State {
                 };
                 state.locked.set(true);
                 state.recovering.set(false);
-                // Lets a pending suspend continue and sets logind's LockedHint.
                 state.core.send(SessionLockCommand::Locked);
                 state.set_error("");
                 state.start_clock();
@@ -189,7 +170,6 @@ impl State {
                     return;
                 };
                 state.teardown();
-                // The lock is no longer held, so a restart must not reclaim it.
                 state.clear_marker();
                 state.core.send(SessionLockCommand::Unlocked);
                 let handler = state.on_unlocked.borrow().clone();
@@ -213,19 +193,15 @@ impl State {
         // still re-locks on the next start. A panic after `locked` keeps it.
         self.write_marker();
         if !instance.lock() {
-            // `failed` may already have run before `lock` returned.
             self.fail();
         }
     }
 
-    /// Handles a lock the compositor refused, at once or later. Runs once per
-    /// request, and restores the shell through the unlocked handler.
     fn fail(&self) {
         if self.instance.borrow().is_none() {
             return;
         }
         if self.recovering.get() {
-            // The marker stays, so the next start tries the takeover again.
             tracing::error!(
                 "the compositor refused to hand over the lock the previous run held; \
                  the session stays locked by the crashed shell. Set \
@@ -257,8 +233,6 @@ impl State {
         }
     }
 
-    /// Clears all state after a failed lock or a successful unlock. The caller
-    /// decides whether the marker goes.
     fn teardown(&self) {
         self.locked.set(false);
         self.busy.set(false);
@@ -314,8 +288,6 @@ impl State {
                 .connect_clicked(move |_| state.submit(&entry));
         }
 
-        // A monitor plugged in mid-lock joins the others as they are: the
-        // message they show, and locked controls while a check runs.
         let message = self
             .surfaces
             .borrow()
@@ -380,7 +352,6 @@ impl State {
             if !state.busy.get() {
                 return;
             }
-            // The late result no longer matches, so it is ignored.
             state.request.set(0);
             state.show_failure("Authentication timed out. Try again.");
         });
@@ -418,14 +389,12 @@ impl State {
         self.arm_clock();
     }
 
-    /// Wakes once at the next minute boundary, which is all the clock shows.
     fn arm_clock(self: &Rc<Self>) {
         let weak = Rc::downgrade(self);
         let source = glib::timeout_add_local_once(until_next_minute(), move || {
             let Some(state) = weak.upgrade() else {
                 return;
             };
-            // The source is finished; removing it again would abort.
             state.clock_source.borrow_mut().take();
             if !state.locked.get() {
                 return;
@@ -469,8 +438,6 @@ impl State {
         *self.monitors_watch.borrow_mut() = Some((monitors, handler));
     }
 
-    /// Drops surfaces whose monitor is gone. The library destroys the window
-    /// on its own, so the stale entry would only keep the widgets alive.
     fn prune_surfaces(&self) {
         let Some(display) = gdk::Display::default() else {
             return;
@@ -563,8 +530,6 @@ fn build_surface(app: &gtk::Application, monitor: &gdk::Monitor) -> Surface {
     background.append(&card);
     background.append(&bottom);
 
-    // Clicking empty space puts the caret back in the password field. Clicking
-    // the button still runs its own handler.
     {
         let entry = entry.clone();
         let click = gtk::GestureClick::new();

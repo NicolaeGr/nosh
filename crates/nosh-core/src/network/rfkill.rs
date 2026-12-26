@@ -14,12 +14,9 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 pub const RFKILL_ROOT: &str = "/sys/class/rfkill";
-/// The character device accepts writes even when the sysfs `soft` attribute is
-/// root-only. A session that owns the device can change every radio through it.
 pub const RFKILL_DEVICE: &str = "/dev/rfkill";
 const RFKILL_OP_CHANGE: u8 = 2;
 
-/// The `type` attribute values from the kernel rfkill API.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum RfkillKind {
     All,
@@ -46,7 +43,6 @@ impl RfkillKind {
         }
     }
 
-    /// The kernel value used by the `/dev/rfkill` event struct.
     pub fn value(self) -> u8 {
         match self {
             Self::All => 0,
@@ -60,8 +56,6 @@ impl RfkillKind {
         }
     }
 
-    /// The kernel writes names such as `wlan` and `bluetooth` into the sysfs
-    /// `type` attribute. Accept the numeric values too.
     pub fn parse(value: &str) -> Self {
         let value = value.trim();
         match value.to_ascii_lowercase().as_str() {
@@ -79,8 +73,6 @@ impl RfkillKind {
         }
     }
 
-    /// A radio that airplane mode should block. Wired interfaces have no
-    /// rfkill entry, so this list is exactly the wireless set.
     pub fn is_wireless(self) -> bool {
         !matches!(self, Self::All)
     }
@@ -114,8 +106,6 @@ impl RfkillDevice {
     }
 }
 
-/// Read every rfkill switch. A missing directory means rfkill is not available;
-/// that is reported as an empty list, not an error.
 pub fn read_devices(root: &Path) -> io::Result<Vec<RfkillDevice>> {
     let entries = match fs::read_dir(root) {
         Ok(entries) => entries,
@@ -158,30 +148,22 @@ pub fn read_devices(root: &Path) -> io::Result<Vec<RfkillDevice>> {
     Ok(devices)
 }
 
-/// Whether any wireless switch exists.
 pub fn is_available(root: &Path) -> bool {
     read_devices(root)
         .map(|devices| devices.iter().any(|device| device.kind.is_wireless()))
         .unwrap_or(false)
 }
 
-/// Whether a radio of this kind exists, for example a Wi-Fi radio that
-/// NetworkManager removed from the bus because Wi-Fi is disabled.
 pub fn has_kind(root: &Path, kind: RfkillKind) -> bool {
     read_devices(root)
         .map(|devices| devices.iter().any(|device| device.kind == kind))
         .unwrap_or(false)
 }
 
-/// Soft-block or unblock every wireless radio through sysfs. Returns the
-/// devices that could not be written, so the caller can log them once.
 pub fn set_wireless_soft_blocked(root: &Path, blocked: bool) -> Vec<(String, io::Error)> {
     set_soft_blocked(root, blocked, None, RfkillKind::is_wireless)
 }
 
-/// Like [`set_wireless_soft_blocked`], but prefers the `/dev/rfkill` character
-/// device. Writes there are usually allowed for the session owner even when the
-/// sysfs attribute is root-only. A failed write falls back to sysfs.
 pub fn set_wireless_soft_blocked_via(
     root: &Path,
     blocked: bool,
@@ -190,8 +172,6 @@ pub fn set_wireless_soft_blocked_via(
     set_soft_blocked(root, blocked, Some(device_path), RfkillKind::is_wireless)
 }
 
-/// Like [`set_wireless_soft_blocked_via`], but lifts the block of one kind of
-/// radio only.
 pub fn unblock_kind_via(
     root: &Path,
     kind: RfkillKind,
@@ -225,9 +205,6 @@ fn set_soft_blocked(
     failures
 }
 
-/// Restore each wireless radio to the soft-block state captured before
-/// airplane mode was enabled. This uses sysfs; [`restore_soft_state_via`]
-/// prefers the rfkill character device.
 pub fn restore_soft_state(
     root: &Path,
     states: &[(RfkillDevice, bool)],
@@ -260,8 +237,6 @@ fn restore_soft_state_with(
     failures
 }
 
-/// Write one rfkill change. The sysfs fallback runs when the device is absent,
-/// cannot be opened, or rejects the event.
 fn change_soft(
     root: &Path,
     device: &RfkillDevice,
@@ -364,12 +339,10 @@ mod tests {
             fs::read_to_string(directory.path().join("rfkill0/soft")).unwrap(),
             "1"
         );
-        // Already blocked stays blocked.
         assert_eq!(
             fs::read_to_string(directory.path().join("rfkill1/soft")).unwrap(),
             "1"
         );
-        // Hard blocked is left alone.
         assert_eq!(
             fs::read_to_string(directory.path().join("rfkill2/soft")).unwrap(),
             "0"

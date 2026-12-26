@@ -1,9 +1,3 @@
-//! Parser for the Hyprland event socket.
-//!
-//! Each line is `event_name>>payload` and some events have no payload. The
-//! parser validates payloads before indexing, so a malformed line cannot panic
-//! the service.
-
 use crate::error::EventParseError;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,7 +40,6 @@ pub enum HyprlandEvent {
     CloseWindow {
         address: String,
     },
-    /// `movewindowv2>>ADDRESS,WORKSPACEID,WORKSPACENAME`.
     MoveWindow {
         address: String,
         workspace_id: i64,
@@ -70,7 +63,6 @@ pub enum HyprlandEvent {
         title: String,
     },
     ConfigReloaded,
-    /// Emitted by the connection reader after the event socket connects.
     Connected,
     MonitorAdded {
         id: i64,

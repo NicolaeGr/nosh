@@ -1,8 +1,3 @@
-//! One implementation of the polkit agent.
-//!
-//! polkitd is the only backend. The trait keeps the service testable without a
-//! system bus.
-
 use std::sync::Arc;
 
 use async_channel::Sender;
@@ -15,9 +10,6 @@ use crate::polkit::model::AgentRequest;
 pub trait PolkitBackend: Send + Sync {
     fn name(&self) -> &'static str;
 
-    /// Exports the agent object at `path` and registers it with polkitd.
-    ///
-    /// Prompts, password requests, and session ends arrive on `requests`.
     async fn register(
         &self,
         path: &str,
@@ -25,7 +17,6 @@ pub trait PolkitBackend: Send + Sync {
         requests: Sender<AgentRequest>,
     ) -> Result<(), BackendError>;
 
-    /// Removes the agent object and drops the registration.
     async fn unregister(&self, path: &str) -> Result<(), BackendError>;
 }
 

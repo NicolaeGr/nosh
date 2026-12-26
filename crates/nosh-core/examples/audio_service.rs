@@ -1,12 +1,3 @@
-//! Runs the Pulse audio service for one event and prints what it publishes.
-//!
-//! Run with:
-//! `cargo run -p nosh-core --example audio_service`
-//!
-//! The volume step is zero, so the service writes back the volume the model
-//! reports and the channel balance stays. A sink above the 150 % cap is
-//! written back at the cap.
-
 #[cfg(not(feature = "audio-pulse"))]
 fn main() {
     println!("the Pulse backend was not built; enable the audio-pulse feature");

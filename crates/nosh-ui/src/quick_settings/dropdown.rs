@@ -1,9 +1,3 @@
-//! An inline dropdown that slides open directly below a row of toggles.
-//!
-//! The revealer is inserted into the toggle column after the row that owns the
-//! control, so later rows move down while it is open. Only one is open at a
-//! time; the owner closes the others before opening a new one.
-
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
@@ -19,7 +13,6 @@ pub(crate) struct Dropdown {
     after: gtk::Widget,
     indicator: Option<gtk::Button>,
     open: Rc<Cell<bool>>,
-    /// The pending removal of the collapsed revealer.
     removal: Rc<RefCell<Option<glib::SourceId>>>,
 }
 
@@ -82,8 +75,6 @@ impl Dropdown {
         }
 
         self.revealer.set_reveal_child(false);
-        // Pull the revealer out once it has collapsed, so the rows below move
-        // back up. Reopening during the animation cancels the removal.
         let revealer = self.revealer.clone();
         let removal = Rc::clone(&self.removal);
         let source = glib::timeout_add_local_once(Duration::from_millis(320), move || {

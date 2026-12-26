@@ -1,8 +1,3 @@
-//! The power service.
-//!
-//! Reads the available actions at startup, then forwards one action per
-//! command. logind asks polkit to authenticate the user when it needs to.
-
 use async_channel::Receiver;
 
 use crate::event::Emitter;
@@ -29,7 +24,6 @@ impl PowerService {
         Self { backend }
     }
 
-    /// Runs until the command receiver closes or the event receiver is dropped.
     pub async fn run(
         self,
         commands: Receiver<PowerAction>,
@@ -72,8 +66,6 @@ impl PowerService {
         }
 
         while let Ok(action) = commands.recv().await {
-            // Log out ends the session object, not a logind manager call, so it
-            // is still tried when the capability probe failed.
             if !available && action != PowerAction::Logout {
                 if events
                     .send(PowerEvent::ActionFailed {

@@ -1,21 +1,11 @@
-//! Battery state as the UI renders it.
-//!
-//! UPower reports percentage as `0..100`. The core normalizes it to `0..=1` and
-//! computes the icon name, so the UI only copies fields.
-
 use std::time::Duration;
 
-/// UPower device type for an AC adapter (line power).
 pub const TYPE_LINE_POWER: u32 = 1;
-/// UPower device type for a battery.
 pub const TYPE_BATTERY: u32 = 2;
 
-/// A missing or unrecognized battery icon.
 pub const ICON_MISSING: &str = "battery-missing-symbolic";
-/// The icon for a full battery that is still charging.
 pub const ICON_FULL_CHARGED: &str = "battery-level-100-charged-symbolic";
 
-/// The UPower `State` property.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum BatteryState {
     #[default]
@@ -41,12 +31,10 @@ impl BatteryState {
         }
     }
 
-    /// Charging and fully charged share the charging icon suffix.
     pub const fn is_charging(self) -> bool {
         matches!(self, Self::Charging | Self::FullyCharged)
     }
 
-    /// The state as the UI shows it. Unknown has no label.
     pub const fn label(self) -> &'static str {
         match self {
             Self::Charging => "Charging",
@@ -60,12 +48,10 @@ impl BatteryState {
     }
 }
 
-/// The battery state the UI renders.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BatteryModel {
     pub present: bool,
     pub is_battery: bool,
-    /// `0.0..=1.0`.
     pub percentage: f64,
     pub state: BatteryState,
     pub charging: bool,
@@ -90,7 +76,6 @@ impl Default for BatteryModel {
 }
 
 impl BatteryModel {
-    /// The time left in the current state, when UPower reports one.
     pub fn remaining(&self) -> Option<Duration> {
         match self.state {
             BatteryState::Charging | BatteryState::PendingCharge => self.time_to_full,
@@ -99,7 +84,6 @@ impl BatteryModel {
         }
     }
 
-    /// `Charging · 1h 18m`, or just the state when UPower has no estimate.
     pub fn status_text(&self) -> String {
         match (self.state.label(), self.remaining()) {
             ("", _) => String::new(),
@@ -108,25 +92,19 @@ impl BatteryModel {
         }
     }
 
-    /// The tooltip text. The percentage is floored for parity with the Vala
-    /// widget and the state and estimate follow on a second line.
     pub fn tooltip(&self) -> String {
         tooltip(self)
     }
 }
 
-/// The raw UPower `org.freedesktop.UPower.Device` properties this service uses.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BatteryProperties {
     pub kind: u32,
-    /// `0.0..=100.0` as UPower reports it.
     pub percentage: f64,
     pub state: u32,
     pub present: bool,
     pub power_supply: bool,
-    /// Seconds, or zero when unknown.
     pub time_to_empty: i64,
-    /// Seconds, or zero when unknown.
     pub time_to_full: i64,
 }
 
@@ -162,7 +140,6 @@ impl BatteryProperties {
     }
 }
 
-/// Clamps UPower's `0..100` percentage and divides it by 100.
 pub fn normalize_percentage(percentage: f64) -> f64 {
     if percentage.is_finite() {
         percentage.clamp(0.0, 100.0) / 100.0
@@ -175,10 +152,6 @@ fn seconds(value: i64) -> Option<Duration> {
     (value > 0).then(|| Duration::from_secs(value as u64))
 }
 
-/// The icon for a battery model.
-///
-/// A full, charging battery uses a different icon from a full, idle one. The
-/// level rounds to the nearest ten percent.
 pub fn icon_name(model: &BatteryModel) -> String {
     if !model.is_battery {
         ICON_MISSING.to_string()
@@ -191,10 +164,6 @@ pub fn icon_name(model: &BatteryModel) -> String {
     }
 }
 
-/// `Battery: {floor(percentage * 100)}%`. The floor matches the Vala tooltip.
-///
-/// A state line follows when UPower reports one:
-/// `Battery: 32%\nCharging · 1h 18m until full`.
 pub fn tooltip(model: &BatteryModel) -> String {
     // `percentage` was divided by 100, so multiplying back can land just below
     // a whole number (29.0 becomes 28.999...). The epsilon undoes that error
@@ -220,7 +189,6 @@ pub fn tooltip(model: &BatteryModel) -> String {
     text
 }
 
-/// `4h 12m` or `42m`.
 pub fn format_duration(duration: Duration) -> String {
     let minutes = duration.as_secs() / 60;
     let hours = minutes / 60;
@@ -234,11 +202,8 @@ pub fn format_duration(duration: Duration) -> String {
 
 #[derive(Debug, Clone)]
 pub enum BatteryEvent {
-    /// Fresh state after startup or a reconnect.
     Snapshot(BatteryModel),
-    /// One or more display device properties changed. The model is complete.
     Changed(BatteryModel),
-    /// UPower is missing or reports no battery.
     Unavailable,
 }
 
@@ -314,7 +279,6 @@ mod tests {
             laptop(0.42, BatteryState::Charging).icon_name,
             "battery-level-40-charging-symbolic"
         );
-        // Pending states are not charging yet.
         assert_eq!(
             laptop(0.42, BatteryState::PendingCharge).icon_name,
             "battery-level-40-symbolic"

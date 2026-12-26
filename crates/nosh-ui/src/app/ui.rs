@@ -1,5 +1,3 @@
-//! The shell's windows and how core events reach them.
-
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -41,7 +39,6 @@ pub(super) struct Ui {
     notification_history: Rc<NotificationHistory>,
     notifications: Rc<NotificationsWindow>,
     indicator: Rc<ChangeIndicator>,
-    /// Set when the shell should start again once it has quit.
     reload: Rc<Cell<bool>>,
 }
 
@@ -158,7 +155,6 @@ impl Ui {
         }
     }
 
-    /// Pushes one part of the state to the windows that show it.
     fn render(&self, domain: Domain) {
         let state = self.state.borrow();
         let mut bars = self.bars.borrow_mut();
@@ -204,8 +200,6 @@ impl Ui {
     }
 
     fn show_indicator(&self, change: IndicatorChange) {
-        // The quick settings panel already shows the value it changed, so the
-        // floating indicator would be redundant over the open overlay.
         if self.quick_settings.is_open() {
             return;
         }
@@ -224,7 +218,6 @@ impl Ui {
         }
     }
 
-    /// The monitor of the focused workspace, falling back to the first output.
     fn active_monitor(&self) -> Option<gdk::Monitor> {
         let display = gdk::Display::default()?;
         let connector = self.state.borrow().focused_connector();
@@ -245,8 +238,6 @@ impl Ui {
         monitors.item(0).and_downcast::<gdk::Monitor>()
     }
 
-    /// Routes a core event: state events update the shell state and redraw
-    /// what changed, the rest go to the window they concern.
     pub(super) fn apply(&self, event: Event) {
         match event {
             Event::Workspaces(event) => self.update(|state| state.apply_workspaces(event)),
@@ -310,8 +301,6 @@ impl Ui {
         }
     }
 
-    /// Changes the shell state, then redraws what changed. The state borrow
-    /// ends before any window runs.
     fn update(&self, change: impl FnOnce(&mut ShellState) -> Update) {
         let update = change(&mut self.state.borrow_mut());
         if let Some(domain) = update.redraw {
@@ -386,7 +375,6 @@ impl Ui {
         }
     }
 
-    /// Carries out what a `nosh <command>` invocation asked for.
     pub(super) fn perform(&self, action: StartupAction) {
         match action {
             StartupAction::Menu(id) => self.open_menu(&id),
@@ -398,7 +386,6 @@ impl Ui {
         }
     }
 
-    /// Sends a request to the core. The window appears when `Opened` arrives.
     fn open_menu(&self, id: &str) {
         if self.lock_screen.is_locked() {
             return;
@@ -422,12 +409,8 @@ impl Ui {
         self.quick_settings.toggle(monitor.as_ref());
     }
 
-    /// Connects the handlers that need the whole `Ui`. Call once, right after
-    /// it is wrapped in an `Rc`.
     pub(super) fn connect_handlers(self: &Rc<Self>) {
         let weak = Rc::downgrade(self);
-        // The power menu's Lock goes through the same path as a logind lock,
-        // so menus, quick settings and a polkit prompt close first.
         self.power_menu.set_lock_handler(Rc::new(move || {
             if let Some(ui) = weak.upgrade() {
                 ui.lock();
@@ -435,24 +418,19 @@ impl Ui {
         }));
     }
 
-    /// Closes the transient panels and locks the session.
     fn lock(&self) {
         self.quick_settings.close();
         self.power_menu.close();
-        // Closing the centre panel also sends `close` to the panel feed script.
         self.center_panel.close_now();
         let menus = self.menus.borrow_mut().close_all();
         for id in menus {
             self.core.send(MenuCommand::Close(id));
         }
-        // A prompt opened before the lock must not wait behind the lock screen.
         self.polkit_prompt.cancel();
         self.lock_screen.lock();
         self.apply_lock_to_popups();
     }
 
-    /// Tells the passive overlays whether a session lock is held. A lock
-    /// forbids mapping a new surface, so both must stay hidden while it lasts.
     pub(super) fn apply_lock_to_popups(&self) {
         set_passive_overlays_locked(
             &self.notifications,
@@ -517,23 +495,18 @@ impl Ui {
     }
 }
 
-/// Quits the shell so that `app::run` starts it again. The restart keeps the
-/// process id, so a service manager sees no exit.
 fn request_reload(app: &gtk::Application, reload: &Cell<bool>) {
     tracing::info!("reloading the shell");
     reload.set(true);
     app.quit();
 }
 
-/// Opens a local folder in the default file manager, with a token that lets
-/// it raise its window.
 async fn open_folder(path: &str) -> Result<(), glib::Error> {
     let uri = gtk::gio::File::for_path(path).uri();
     let context = gdk::Display::default().map(|display| display.app_launch_context());
     gtk::gio::AppInfo::launch_default_for_uri_future(&uri, context.as_ref()).await
 }
 
-/// Gives a new bar everything the existing bars already show.
 fn draw_bar(bar: &mut BarWindow, state: &ShellState) {
     bar.set_workspaces(&state.workspaces);
     bar.set_stats(&state.stats);

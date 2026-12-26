@@ -1,5 +1,3 @@
-//! The `apps` builtin. It reads XDG desktop entries and searches them.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -51,8 +49,6 @@ impl MenuSource for AppsSource {
     }
 }
 
-/// Orders the full list by decayed launch score. The sort is stable, so apps
-/// without history keep their alphabetical order behind the used ones.
 fn order_by_usage(items: &[MenuItem], usage: &Usage) -> Vec<MenuItem> {
     let now = usage::now();
     let mut scored: Vec<(f64, &MenuItem)> = items
@@ -122,9 +118,6 @@ struct CustomEntry {
     terminal: bool,
 }
 
-/// Custom entries live in `apps.d/*.toml`. A file may use root-level fields or
-/// the `[[entry]]` wrapper, so a multi-entry file still loads. Unknown sections
-/// are ignored so provider and applet keys do not break this reader.
 fn custom_entries(env: &SourceEnv) -> Vec<MenuItem> {
     let directory = env.config_dir.join("apps.d");
     let Ok(entries) = std::fs::read_dir(&directory) else {
@@ -185,7 +178,6 @@ fn parse_custom_entries(text: &str, path: &Path) -> Vec<CustomEntry> {
     }
 }
 
-/// Menus opt into the launcher with `show_in_apps`.
 fn menu_entries(env: &SourceEnv) -> Vec<MenuItem> {
     env.menus
         .iter()
@@ -194,9 +186,6 @@ fn menu_entries(env: &SourceEnv) -> Vec<MenuItem> {
         .collect()
 }
 
-/// A duplicate name from another file gets the file stem. A duplicate within
-/// one file gets its occurrence count. Anything still clashing gets a numeric
-/// suffix, so a messy directory still loads.
 fn unique_id(
     name: &str,
     stem: &str,
@@ -425,8 +414,6 @@ fn is_true(value: &str) -> bool {
     matches!(value.trim().to_ascii_lowercase().as_str(), "true" | "1")
 }
 
-/// Undoes the escapes of a key-file string (`\s`, `\n`, `\t`, `\r`, `\\`).
-/// They apply to the whole value, before the `Exec` quoting rules.
 fn unescape_value(value: &str) -> String {
     let mut output = String::with_capacity(value.len());
     let mut characters = value.chars();
@@ -441,7 +428,6 @@ fn unescape_value(value: &str) -> String {
             Some('t') => output.push('\t'),
             Some('r') => output.push('\r'),
             Some('\\') => output.push('\\'),
-            // Not a key-file escape, so it is left for the `Exec` rules.
             Some(other) => output.extend(['\\', other]),
             None => output.push('\\'),
         }
@@ -514,7 +500,6 @@ fn push_argument(arguments: &mut Vec<String>, argument: String) {
 }
 
 fn strip_field_codes(argument: &str) -> Option<String> {
-    // A bare field code expands to one or more files and disappears from argv.
     if argument.len() == 2 && argument.starts_with('%') {
         return None;
     }

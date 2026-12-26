@@ -31,7 +31,6 @@ fn monitor_json() -> String {
     .to_string()
 }
 
-/// Real Hyprland lists disabled monitors only under `j/monitors all`.
 fn enabled_only(response: &str) -> String {
     let monitors: Vec<serde_json::Value> = serde_json::from_str(response).unwrap();
     let enabled: Vec<serde_json::Value> = monitors
@@ -174,7 +173,6 @@ fn monitor(connector: &str, id: i32, enabled: bool) -> MonitorModel {
     }
 }
 
-/// A watch reads the layout once after it subscribes to events.
 async fn expect_initial_resync(events: &async_channel::Receiver<MonitorBackendEvent>) {
     let MonitorBackendEvent::Layout(layout) =
         tokio::time::timeout(Duration::from_secs(2), events.recv())

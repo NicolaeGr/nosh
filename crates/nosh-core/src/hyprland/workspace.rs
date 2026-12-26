@@ -1,6 +1,3 @@
-//! Hyprland workspace backend: `j/workspaces` reads, shared event updates, and
-//! workspace dispatches.
-
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
@@ -27,7 +24,6 @@ pub struct HyprlandWorkspaceBackend {
 }
 
 impl HyprlandWorkspaceBackend {
-    /// Returns `None` when Hyprland is not the running compositor.
     pub fn detect() -> Result<Option<Self>, PathError> {
         Ok(Hyprland::detect()?.map(Self::with_connection))
     }
@@ -47,8 +43,6 @@ impl HyprlandWorkspaceBackend {
         self.hypr.paths()
     }
 
-    /// Reads the state and sends it as one snapshot. Returns `false` when the
-    /// receiver is gone.
     async fn refresh_and_emit(
         &self,
         events: &Sender<WorkspaceBackendEvent>,
@@ -60,8 +54,6 @@ impl HyprlandWorkspaceBackend {
             .is_ok())
     }
 
-    /// Marks the client's workspace urgent. Returns `None` when nothing
-    /// changed, else whether the receiver is still there.
     async fn emit_urgent(
         &self,
         address: &str,
@@ -102,8 +94,6 @@ impl WorkspaceBackend for HyprlandWorkspaceBackend {
         "hyprland"
     }
 
-    /// A `j/status` round trip, so a compositor that does not answer fails
-    /// the probe and a fallback is used until it recovers.
     async fn probe(&self) -> Result<WorkspaceCapabilities, BackendError> {
         self.hypr.try_refresh_provider().await?;
 
@@ -139,8 +129,6 @@ impl WorkspaceBackend for HyprlandWorkspaceBackend {
         Ok(state.clone())
     }
 
-    /// Asks Hyprland to focus the workspace. A rejected dispatch is an
-    /// error; focus is not set here but follows from the compositor's events.
     async fn activate(&self, workspace: &str) -> Result<(), BackendError> {
         let selector = self.selector(workspace).await;
         self.hypr
@@ -152,15 +140,9 @@ impl WorkspaceBackend for HyprlandWorkspaceBackend {
         let mut hypr_events = self.hypr.events();
         let mut state = self.hypr.state();
         let mut unknown = HashSet::new();
-        // A burst of events (a window opening sends several) becomes one read
-        // `REFRESH_DELAY` after its first event.
         let mut refresh_at: Option<Instant> = None;
-        // Urgent clients the state does not know yet; retried after the
-        // pending refresh, which may add them.
         let mut pending_urgent: Vec<String> = Vec::new();
 
-        // Subscribed above, so no event between this read and the loop is
-        // lost. A `Connected` that arrives later resyncs again.
         if !self.refresh_and_emit(&events).await? {
             return Ok(());
         }
@@ -185,8 +167,6 @@ impl WorkspaceBackend for HyprlandWorkspaceBackend {
                     match self.refresh_and_emit(&events).await {
                         Ok(true) => {}
                         Ok(false) => return Ok(()),
-                        // Keep the last state; the next event retries. Only a
-                        // lost event stream ends the watch.
                         Err(error) => {
                             tracing::warn!(%error, "workspace refresh failed; keeping the last state");
                             continue;
@@ -238,7 +218,6 @@ impl WorkspaceBackend for HyprlandWorkspaceBackend {
     }
 }
 
-/// How long a burst of events may wait before the one read it causes.
 const REFRESH_DELAY: Duration = Duration::from_millis(16);
 
 enum EventEffect<'a> {
@@ -247,8 +226,6 @@ enum EventEffect<'a> {
     Ignore,
 }
 
-/// Sorts events by whether they can change the workspace list, the monitor
-/// view, focus or the client map used for urgency.
 fn classify(event: &HyprlandEvent) -> EventEffect<'_> {
     match event {
         HyprlandEvent::Workspace { .. }
@@ -265,8 +242,6 @@ fn classify(event: &HyprlandEvent) -> EventEffect<'_> {
         | HyprlandEvent::ConfigReloaded
         | HyprlandEvent::Connected => EventEffect::Refresh,
         HyprlandEvent::Urgent { address } => EventEffect::Urgent(address),
-        // Special workspaces are not shown; titles, floating, fullscreen,
-        // the active window, submaps and layouts are not part of the model.
         HyprlandEvent::ActiveSpecial { .. }
         | HyprlandEvent::ActiveWindow { .. }
         | HyprlandEvent::ChangeFloatingMode { .. }

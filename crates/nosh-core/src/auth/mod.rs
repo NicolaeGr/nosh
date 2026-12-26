@@ -1,7 +1,3 @@
-//! PAM password checks for the lock screen and the power menu.
-//!
-//! The polkit prompt only borrows [`Secret`]; polkit runs its own helper.
-
 pub mod backend;
 pub mod model;
 pub mod pam;

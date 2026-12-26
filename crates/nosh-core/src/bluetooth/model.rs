@@ -1,12 +1,8 @@
-//! Bluetooth state as the UI renders it.
-
-/// What the shell is doing with a device right now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeviceActivity {
     Connecting,
     Disconnecting,
     Pairing,
-    /// The user gave up on a pairing that BlueZ has not ended yet.
     Cancelling,
 }
 
@@ -23,7 +19,6 @@ impl DeviceActivity {
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct BluetoothDevice {
-    /// The BlueZ object path.
     pub id: String,
     pub name: String,
     pub icon_name: String,
@@ -34,7 +29,6 @@ pub struct BluetoothDevice {
 }
 
 impl BluetoothDevice {
-    /// Whether the device belongs to the user, as opposed to one a scan found.
     pub fn is_known(&self) -> bool {
         self.paired || self.connected
     }
@@ -54,12 +48,9 @@ impl BluetoothDevice {
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct BluetoothModel {
-    /// Whether BlueZ runs and an adapter exists.
     pub available: bool,
     pub powered: bool,
-    /// Whether this shell is searching for devices.
     pub scanning: bool,
-    /// Known devices, and while the dropdown is open those found nearby.
     pub devices: Vec<BluetoothDevice>,
 }
 
@@ -98,7 +89,6 @@ impl BluetoothModel {
     }
 }
 
-/// Connected devices first, then by name, so rows do not move with the signal.
 pub fn sort_devices(devices: &mut [BluetoothDevice]) {
     devices.sort_by_cached_key(|device| {
         (
@@ -109,37 +99,27 @@ pub fn sort_devices(devices: &mut [BluetoothDevice]) {
     });
 }
 
-/// What a device wants from the user before it pairs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PairingRequest {
-    /// Both sides show this code and the user compares them.
     Confirm(String),
-    /// The user types this code on the device.
     Show(String),
-    /// The user enters the code of the device.
     Enter,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PairingPrompt {
-    /// The [`BluetoothDevice::id`].
     pub device: String,
     pub request: PairingRequest,
 }
 
-/// Devices are named by their [`BluetoothDevice::id`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BluetoothCommand {
     SetPowered(bool),
-    /// Whether the dropdown is open. Closing it ends a scan and an unanswered
-    /// pairing prompt, and drops nearby devices from the model.
     SetDetails(bool),
-    /// Search for a limited time. Connecting or pairing ends the search early.
     Scan,
     Connect(String),
     Disconnect(String),
     Pair(String),
-    /// Accept the open prompt, with the code for [`PairingRequest::Enter`].
     AnswerPairing(String),
     CancelPairing(String),
     Forget(String),
@@ -147,14 +127,10 @@ pub enum BluetoothCommand {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BluetoothEvent {
-    /// Fresh state after startup or a BlueZ restart.
     Snapshot(BluetoothModel),
     Changed(BluetoothModel),
-    /// The prompt is over once the device is no longer pairing.
     PairingRequested(PairingPrompt),
-    /// A user action failed. The message is ready to show.
     OperationFailed(String),
-    /// BlueZ is not running.
     Unavailable,
 }
 

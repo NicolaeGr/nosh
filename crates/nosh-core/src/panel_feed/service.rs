@@ -30,30 +30,21 @@ use crate::panel_feed::model::{parse_snapshot, resolve_program, FeedSnapshot, Pa
 use crate::panel_feed::PanelFeedCommand;
 use crate::panel_feed::PanelFeedEvent;
 
-/// A longer line is dropped, so a runaway script cannot grow memory.
 const MAX_LINE_BYTES: usize = 1024 * 1024;
 const RESTART: RetryPolicy = RetryPolicy {
     initial: Duration::from_secs(1),
     max: Duration::from_secs(60),
     jitter: true,
 };
-/// How long an exiting script gets after its stdout closes.
 const EXIT_GRACE: Duration = Duration::from_secs(2);
 /// How long stdout is still read after the script exits, for output that is
 /// still in the pipe. A background process can hold stdout open for good.
 const DRAIN_GRACE: Duration = Duration::from_millis(500);
-/// How long a script gets after SIGTERM when the shell shuts down.
 const STOP_GRACE: Duration = Duration::from_millis(500);
-/// The UI hears at most one snapshot per interval, always the latest, so a
-/// chatty script cannot flood the event channel.
 const PUBLISH_INTERVAL: Duration = Duration::from_millis(150);
-/// A longer stderr line is cut short in the log.
 const MAX_LOG_LINE_BYTES: usize = 2048;
-/// At most this many stderr lines are logged per [`LOG_WINDOW`].
 const LOG_BURST: u32 = 50;
 const LOG_WINDOW: Duration = Duration::from_secs(10);
-/// A run that printed a snapshot and lasted this long resets the backoff, so
-/// a script that prints once and exits is not restarted every second.
 const STABLE_RUN: Duration = Duration::from_secs(10);
 
 pub struct PanelFeedService {
@@ -61,21 +52,16 @@ pub struct PanelFeedService {
 }
 
 enum RunEnd {
-    /// The script exited or could not start.
     Exited,
-    /// The shell is shutting down.
     Stop,
 }
 
 struct Relay<'a> {
     events: &'a Emitter<PanelFeedEvent>,
-    /// What the UI last heard, so repeats are not sent. `None` before the
-    /// first event.
     published: Option<PanelFeedEvent>,
 }
 
 impl Relay<'_> {
-    /// Returns false when the event receiver is gone.
     async fn publish(&mut self, next: PanelFeedEvent) -> bool {
         if self.published.as_ref() == Some(&next) {
             return true;
@@ -97,8 +83,6 @@ impl PanelFeedService {
     ) {
         let events = events.into();
         let Some(argv) = self.config.command.filter(|argv| !argv.is_empty()) else {
-            // Keep the channel open, so the router does not log every panel
-            // open as a send to a closed service.
             while commands.recv().await.is_ok() {}
             return;
         };
@@ -176,7 +160,6 @@ async fn run_script(
     }
     let parent = libc::pid_t::try_from(std::process::id()).unwrap_or(0);
     // SAFETY: the hook runs between fork and exec and calls only prctl,
-    // getppid and raise, which are async-signal-safe.
     unsafe {
         command.pre_exec(move || terminate_with_parent(parent));
     }
@@ -194,7 +177,6 @@ async fn run_script(
     else {
         return RunEnd::Exited;
     };
-    // The script leads its own group, so its pid is the group id.
     let group = child.id().and_then(|pid| libc::pid_t::try_from(pid).ok());
     tracing::info!(program = %program.display(), "started the panel feed script");
 
@@ -205,12 +187,8 @@ async fn run_script(
     let mut overflow = false;
     let mut warned = false;
     let mut printed = false;
-    // A snapshot that arrived too soon after the last one waits here until
-    // `next_publish`; a newer one replaces it.
     let mut pending: Option<FeedSnapshot> = None;
     let mut next_publish = tokio::time::Instant::now();
-    // Set once the script itself has exited; stdout is still read until
-    // `drain_until`.
     let mut exited: Option<std::io::Result<std::process::ExitStatus>> = None;
     let mut drain_until = tokio::time::Instant::now();
 
@@ -256,15 +234,12 @@ async fn run_script(
                 exited = Some(status);
                 drain_until = tokio::time::Instant::now() + DRAIN_GRACE;
             },
-            // Something the script left running in the background can hold
-            // stdout open after the script itself has exited.
             _ = tokio::time::sleep_until(drain_until), if exited.is_some() => {
                 break RunEnd::Exited;
             },
         }
     };
 
-    // The last snapshot is shown even when it came in quick succession.
     let end = match (end, pending) {
         (RunEnd::Exited, Some(snapshot)) => {
             if relay.publish(PanelFeedEvent::Snapshot(snapshot)).await {
@@ -283,8 +258,6 @@ async fn run_script(
     match end {
         RunEnd::Exited => {
             reap(&mut child, group, exited, EXIT_GRACE).await;
-            // The group is gone, so stderr reaches EOF; this keeps the last
-            // words.
             let _ = tokio::time::timeout(EXIT_GRACE, logger).await;
         }
         RunEnd::Stop => {
@@ -308,12 +281,10 @@ async fn run_script(
 /// worker that lives as long as the runtime.
 fn terminate_with_parent(parent: libc::pid_t) -> std::io::Result<()> {
     // SAFETY: prctl, getppid and raise are async-signal-safe and take no
-    // pointers here.
     unsafe {
         if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
             return Err(std::io::Error::last_os_error());
         }
-        // nosh died between fork and prctl.
         if libc::getppid() != parent {
             libc::raise(libc::SIGTERM);
         }
@@ -329,8 +300,6 @@ fn parse_line(line: &[u8], warned: &mut bool) -> Option<FeedSnapshot> {
     }
     match parse_snapshot(text) {
         Ok(snapshot) => Some(snapshot),
-        // Warn once per run, so a script that prints junk every second does
-        // not flood the log.
         Err(error) if !*warned => {
             *warned = true;
             tracing::warn!(%error, "the panel feed printed a line that is not a snapshot");
@@ -343,10 +312,6 @@ fn parse_line(line: &[u8], warned: &mut bool) -> Option<FeedSnapshot> {
     }
 }
 
-/// Gives the script `grace` to exit, then kills its process group, and
-/// reports how it ended. The group is killed even when the script exited by
-/// itself, to end anything it left running in the background. `status` is
-/// the exit status when the script is already known to have exited.
 async fn reap(
     child: &mut Child,
     group: Option<libc::pid_t>,
@@ -384,8 +349,6 @@ fn signal_group(group: Option<libc::pid_t>, signal: libc::c_int) {
         }
     }
 }
-/// Writes the current panel state, then every change. Only the latest state
-/// is written, and a script that never reads stdin blocks this task alone.
 async fn write_panel_state(mut stdin: ChildStdin, mut panel: watch::Receiver<bool>) {
     loop {
         let line: &[u8] = if *panel.borrow_and_update() {
@@ -433,8 +396,6 @@ async fn log_stderr<R: AsyncBufRead + Unpin>(mut stderr: R) {
     }
 }
 
-/// At most [`LOG_BURST`] stderr lines per [`LOG_WINDOW`] reach the log, so a
-/// script that prints in a tight loop does not flood the journal.
 struct LogBudget {
     window_start: tokio::time::Instant,
     logged: u32,
@@ -442,10 +403,7 @@ struct LogBudget {
 }
 
 enum Allowance {
-    /// Log the line, after noting how many were dropped before it.
-    Log {
-        suppressed: u32,
-    },
+    Log { suppressed: u32 },
     Suppress,
 }
 
@@ -474,8 +432,6 @@ impl LogBudget {
     }
 }
 
-/// The longest prefix of `text` that fits in `max` bytes and ends on a
-/// character boundary.
 fn truncate(text: &str, max: usize) -> &str {
     if text.len() <= max {
         return text;
@@ -500,7 +456,6 @@ async fn next_line<R: AsyncBufRead + Unpin>(
     loop {
         let available = reader.fill_buf().await?;
         if available.is_empty() {
-            // A final line without a newline still counts.
             return Ok(!line.is_empty());
         }
         let (chunk, used, done) = match available.iter().position(|byte| *byte == b'\n') {
@@ -564,7 +519,6 @@ mod tests {
     #[tokio::test]
     async fn the_script_hears_the_panel_state_and_its_snapshots_arrive() {
         let dir = tempfile::tempdir().unwrap();
-        // Echoes each panel state back as the title.
         let config = script(
             dir.path(),
             r#"while read -r state; do printf '{"title":"%s"}\n' "$state"; done"#,
@@ -620,8 +574,6 @@ mod tests {
     #[tokio::test]
     async fn an_exit_is_seen_and_background_processes_are_killed() {
         let dir = tempfile::tempdir().unwrap();
-        // The background sleep inherits stdout, so stdout never closes on
-        // its own.
         let config = script(
             dir.path(),
             r#"sleep 300 & echo $! > child.pid; echo '{"title":"a"}'; exit 0"#,
@@ -638,7 +590,6 @@ mod tests {
 
         let pid = std::fs::read_to_string(dir.path().join("child.pid")).unwrap();
         let stat = format!("/proc/{}/stat", pid.trim());
-        // Gone, or a zombie waiting for whoever adopted it.
         let alive = || {
             std::fs::read_to_string(&stat)
                 .ok()
@@ -706,8 +657,6 @@ mod tests {
         use std::os::unix::process::{CommandExt, ExitStatusExt};
 
         let parent = libc::pid_t::try_from(std::process::id()).unwrap();
-        // The death signal follows the spawning thread, so a thread that
-        // ends stands in for nosh dying.
         let mut child = std::thread::spawn(move || {
             let mut command = std::process::Command::new("sleep");
             command.arg("300");
@@ -753,7 +702,6 @@ mod tests {
     fn long_stderr_lines_are_cut_on_a_character_boundary() {
         assert_eq!(truncate("short", 8), "short");
         assert_eq!(truncate("abcdef", 3), "abc");
-        // "é" is two bytes, so a cut through it backs off.
         assert_eq!(truncate("aé", 2), "a");
     }
 

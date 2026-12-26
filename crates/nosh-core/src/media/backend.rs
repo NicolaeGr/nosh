@@ -7,28 +7,19 @@ use async_trait::async_trait;
 use crate::error::BackendError;
 use crate::media::model::MediaModel;
 
-/// A change reported by a running media backend.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MediaBackendEvent {
-    /// The track, playback state, or controls changed.
     Changed,
 }
 
-/// One implementation of MPRIS reading and control.
-///
-/// A session bus without players is not an error. Reads return an empty model
-/// and writes do nothing until a player appears.
 #[async_trait]
 pub trait MediaBackend: Send + Sync {
     fn name(&self) -> &'static str;
 
-    /// Checks that the bus is reachable. A missing player is not a failure.
     async fn probe(&self) -> Result<(), BackendError>;
 
-    /// The player the shell should show, or an empty model when nothing runs.
     async fn read(&self) -> Result<MediaModel, BackendError>;
 
-    /// Runs until the connection fails or the event receiver closes.
     async fn watch(&self, events: Sender<MediaBackendEvent>) -> Result<(), BackendError>;
 
     async fn play_pause(&self, player: &str) -> Result<(), BackendError>;

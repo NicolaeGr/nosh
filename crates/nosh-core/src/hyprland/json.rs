@@ -65,7 +65,6 @@ pub struct HyprClient {
     pub title: String,
     pub initial_class: String,
     pub initial_title: String,
-    /// Hyprland reports `-1` for a client without a known process.
     pub pid: i32,
     pub xwayland: bool,
     pub pinned: bool,
@@ -106,8 +105,6 @@ pub struct HyprStatus {
     pub config_provider: Option<String>,
 }
 
-/// Builds the workspace models, monitor models, client map, and focus key from
-/// a Hyprland read.
 pub fn build_workspace_state(
     monitors: &[HyprMonitor],
     workspaces: &[HyprWorkspace],
@@ -252,8 +249,6 @@ mod tests {
         }
     }
 
-    /// Trimmed from `hyprctl -j workspaces`, `clients`, `monitors all` and
-    /// `binds` on Hyprland 0.57.2.
     const REAL_WORKSPACE: &str = r#"{
         "address": "9", "id": 9, "type": "normal", "name": "9",
         "monitor": "DP-1", "monitorID": 1, "windows": 1,

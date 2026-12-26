@@ -1,9 +1,5 @@
-//! Client-side filtering and ordering for `search = "client"` sources.
-
 use super::model::MenuItem;
 
-/// A query longer than this is truncated. Nobody types a useful 256 character
-/// search and long input should not cost scanning time.
 const MAX_QUERY_CHARS: usize = 256;
 
 /// Scores a case-insensitive match. Returns `None` when the query cannot match.
@@ -27,7 +23,6 @@ pub fn fuzzy_score(query: &str, haystack: &str) -> Option<i32> {
     )
 }
 
-/// Scores two texts that are already lowercase.
 fn score(query: &[char], haystack: &[char], rows: &mut Rows) -> Option<i32> {
     if query.is_empty() {
         return Some(0);
@@ -52,8 +47,6 @@ fn substring_score(query: &[char], haystack: &[char], position: usize) -> i32 {
     score - ((haystack.len() - query.len()) as i32 / 2)
 }
 
-/// The number of edits allowed by [`approximate_score`]. Short queries get
-/// none: a single edit in three letters matches too much.
 fn max_typos(length: usize) -> usize {
     match length {
         0..=3 => 0,
@@ -167,8 +160,6 @@ fn find_substring(haystack: &[char], needle: &[char]) -> Option<usize> {
         .position(|window| window == needle)
 }
 
-/// The last three rows of the [`edit_distance`] table. One search reuses them
-/// for every word it compares.
 #[derive(Default)]
 struct Rows {
     before_previous: Vec<usize>,
@@ -176,7 +167,6 @@ struct Rows {
     current: Vec<usize>,
 }
 
-/// Optimal string alignment distance: Levenshtein plus adjacent swaps.
 fn edit_distance(left: &[char], right: &[char], rows: &mut Rows) -> usize {
     let width = right.len() + 1;
     rows.before_previous.clear();
@@ -222,7 +212,6 @@ fn is_boundary(haystack: &[char], position: usize) -> bool {
     position > 0 && !haystack[position - 1].is_alphanumeric()
 }
 
-/// The lowercase search texts of one item.
 struct ItemText {
     name: Vec<char>,
     keywords: Vec<Vec<char>>,
@@ -255,8 +244,6 @@ impl ItemText {
     }
 }
 
-/// Items with their search texts lowercased up front, so a search per
-/// keystroke only lowercases the query.
 #[derive(Default)]
 pub struct SearchIndex {
     items: Vec<MenuItem>,
@@ -273,14 +260,10 @@ impl SearchIndex {
         &self.items
     }
 
-    /// Returns the best `limit` matches in order. An empty query keeps the
-    /// source order.
     pub fn search(&self, query: &str, limit: usize) -> Vec<MenuItem> {
         self.search_with(query, limit, |_| 0)
     }
 
-    /// Like [`SearchIndex::search`], with a per-item bonus added to every
-    /// match score. Sources use it to break near-ties with launch history.
     pub fn search_with(
         &self,
         query: &str,
@@ -320,8 +303,6 @@ impl SearchIndex {
     }
 }
 
-/// Filters and orders a list that is searched once. Keep a [`SearchIndex`] to
-/// search the same list again.
 pub fn filter_and_sort(items: &[MenuItem], query: &str) -> Vec<MenuItem> {
     SearchIndex::new(items.to_vec()).search(query, usize::MAX)
 }

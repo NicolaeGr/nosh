@@ -1,5 +1,3 @@
-//! The panel feed cards and the graph of the selected one.
-
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -11,22 +9,14 @@ use nosh_core::{FeedCard, FeedPoint, FeedSnapshot};
 
 use super::calendar::CalendarView;
 
-/// How far past now a feed point may be stamped and still be drawn.
 const FUTURE_TOLERANCE: Duration = Duration::from_secs(60);
 
-/// The graph fills what the calendar column leaves below the cards: about
-/// 55px in a five-row month and 35px in a six-row one. Below this it would
-/// be unreadable.
 const GRAPH_MIN_HEIGHT: i32 = 24;
 
-/// Room on the graph's right for the min and max labels.
 const GRAPH_GUTTER: f64 = 24.0;
 
-/// Keeps the line from reaching the graph's top and bottom edges.
 const GRAPH_PAD_Y: f64 = 3.0;
 
-/// The smallest value span the graph scales to, so noise on a steady reading
-/// stays a nearly flat line.
 const GRAPH_MIN_SPAN: f64 = 0.5;
 
 /// One feed card button. Its click handler reads the card it shows from
@@ -35,7 +25,6 @@ pub(super) struct FeedCardWidgets {
     pub(super) button: gtk::Button,
     name: gtk::Label,
     value: gtk::Label,
-    /// The id and label of the card shown.
     card: Rc<RefCell<(String, String)>>,
 }
 
@@ -96,9 +85,6 @@ impl FeedCardWidgets {
     }
 }
 
-/// The selected card's history over the snapshot's window, ending at now. The
-/// line takes the label colour of `.FeedGraphLine`, and the top and bottom of
-/// the scale sit in a gutter on the right.
 pub(super) struct FeedGraph {
     root: gtk::Overlay,
     area: gtk::DrawingArea,
@@ -110,7 +96,6 @@ pub(super) struct FeedGraph {
 
 struct GraphData {
     history: HashMap<String, Vec<FeedPoint>>,
-    /// Card id and label.
     selected: Option<(String, String)>,
     window: Duration,
     unit: String,
@@ -128,8 +113,6 @@ impl Default for GraphData {
 }
 
 impl GraphData {
-    /// The selected card's points inside the window, as seconds into the
-    /// window and values.
     fn points(&self, now: SystemTime) -> Vec<(f64, f64)> {
         let start = now
             .checked_sub(self.window)
@@ -227,8 +210,6 @@ impl FeedGraph {
         self.refresh();
     }
 
-    /// Takes the window and unit of `snapshot`, and the history of the
-    /// `shown` cards only: no other card can be selected.
     pub(super) fn set_snapshot(&self, snapshot: &FeedSnapshot, shown: &[FeedCard]) {
         {
             let mut data = self.data.borrow_mut();
@@ -242,7 +223,6 @@ impl FeedGraph {
         self.refresh();
     }
 
-    /// Updates the labels and redraws.
     pub(super) fn refresh(&self) {
         let data = self.data.borrow();
         let points = data.points(SystemTime::now());
@@ -252,8 +232,6 @@ impl FeedGraph {
         self.empty.set_visible(!drawable && data.selected.is_some());
         self.empty
             .set_text(&format!("No readings in the {}", window_text(data.window)));
-        // The labels mark the plot's top and bottom, so they use the same
-        // widened range as the line.
         if let Some((lo, hi)) = display_range(&points) {
             self.max.set_text(&format!("{hi:.1}{}", data.unit));
             self.min.set_text(&format!("{lo:.1}{}", data.unit));
@@ -268,7 +246,6 @@ impl FeedGraph {
     }
 }
 
-/// `last hour`, `last 6 hours`, `last 2 days`, `last 30 minutes`.
 fn window_text(window: Duration) -> String {
     const HOUR: u64 = 3600;
     const DAY: u64 = 24 * HOUR;
@@ -287,8 +264,6 @@ fn window_text(window: Duration) -> String {
     }
 }
 
-/// The value range the graph spans: the data's, widened to at least
-/// [`GRAPH_MIN_SPAN`] around its middle.
 fn display_range(points: &[(f64, f64)]) -> Option<(f64, f64)> {
     let (lo, hi) = points
         .iter()
@@ -342,7 +317,6 @@ fn draw_graph(
         }
     };
 
-    // Area under the line, fading out towards the bottom.
     let (first_x, last_x) = (coords[0].0, coords[coords.len() - 1].0);
     trace(cr);
     cr.line_to(last_x, height);
@@ -387,8 +361,6 @@ mod tests {
             window: Duration::from_secs(3600),
             unit: String::new(),
         };
-        // Before the window: dropped. Slightly ahead: on the right edge.
-        // Far ahead: dropped.
         assert_eq!(
             data.points(now),
             vec![(1800.0, -1800.0), (3600.0, 0.0), (3600.0, 30.0)]

@@ -1,5 +1,3 @@
-//! Menu configuration and the item contract shared by every source.
-
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
@@ -7,18 +5,12 @@ use serde::{Deserialize, Serialize};
 
 use super::keys::TERMINAL_ACTION;
 
-/// The only schema version this build understands.
 pub const SCHEMA_VERSION: u32 = 1;
 
-/// The default number of items a source may return per query.
 pub const DEFAULT_LIMIT: usize = 300;
-/// The default debounce for a source that receives the query.
 pub const DEFAULT_DEBOUNCE_MS: u64 = 60;
-/// The default timeout for an external source.
 pub const DEFAULT_TIMEOUT_MS: u64 = 300;
-/// The largest single output line an external source may emit.
 pub const MAX_LINE_BYTES: usize = 64 * 1024;
-/// The largest total output an external source may emit.
 pub const MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,10 +33,8 @@ pub enum ItemLayout {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SearchMode {
-    /// Load once, then nosh filters and sorts.
     #[default]
     Client,
-    /// Every debounced query is sent to the source, which owns the order.
     Source,
 }
 
@@ -150,7 +140,6 @@ impl Default for ViewDef {
 }
 
 impl ViewDef {
-    /// The column count the UI should use.
     pub fn resolved_columns(&self) -> u32 {
         self.columns.unwrap_or(match self.kind {
             ViewKind::List => 1,
@@ -215,23 +204,17 @@ pub struct ActionDef {
     pub after: After,
     #[serde(default)]
     pub launch: LaunchMode,
-    /// Start the command inside the menu's terminal wrapper.
     #[serde(default)]
     pub terminal: bool,
 }
 
-/// How the action process is started.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum LaunchMode {
-    /// UWSM or a systemd scope, then a direct spawn.
     #[default]
     Auto,
-    /// UWSM, then a direct spawn.
     Uwsm,
-    /// A systemd user scope, then a direct spawn.
     SystemdRun,
-    /// A direct spawn.
     Detached,
 }
 
@@ -267,7 +250,6 @@ pub struct PreviewRef {
     pub kind: PreviewKind,
 }
 
-/// Maps the fields of an external JSON object onto the item slots.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Template {
@@ -291,7 +273,6 @@ pub struct Template {
 }
 
 impl Template {
-    /// The mapping used when a menu does not define one.
     pub fn default_fields() -> Self {
         Self {
             id: Some("id".to_string()),
@@ -312,8 +293,6 @@ impl Template {
         }
     }
 
-    /// Builds an item from one JSON object. A missing or empty name skips the
-    /// item, because no useful row can be rendered without one.
     pub fn apply(&self, value: &serde_json::Value) -> Result<MenuItem, ItemError> {
         let object = value.as_object().ok_or(ItemError::NotObject)?;
 
@@ -490,7 +469,6 @@ impl std::fmt::Display for ItemError {
 
 impl std::error::Error for ItemError {}
 
-/// One row the UI can render.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MenuItem {
@@ -593,7 +571,6 @@ pub enum ItemState {
     },
 }
 
-/// Suffixes duplicate ids so the UI can use them as keys.
 pub fn dedupe_ids(items: &mut [MenuItem]) {
     let mut seen = std::collections::HashMap::new();
     for item in items {
@@ -619,7 +596,6 @@ pub struct MenuBind {
     pub forced: bool,
 }
 
-/// The argv that starts a terminal emulator. The action argv follows it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TerminalDef {
@@ -634,10 +610,8 @@ pub struct MenuDef {
     pub description: Option<String>,
     #[serde(default)]
     pub icon: Option<MenuIcon>,
-    /// Skipped by the `menus` builtin. The menu stays reachable by id.
     #[serde(default)]
     pub hidden: bool,
-    /// Listed by the `apps` builtin as a launcher entry.
     #[serde(default)]
     pub show_in_apps: bool,
     #[serde(default)]
@@ -653,11 +627,8 @@ pub struct MenuDef {
     pub actions: BTreeMap<String, ActionDef>,
     #[serde(default)]
     pub context_menu: BTreeMap<String, ActionDef>,
-    /// Terminal emulator argv used by actions marked `terminal = true` and by
-    /// the reserved `terminal` action.
     #[serde(default)]
     pub terminal: Option<TerminalDef>,
-    /// In-menu key bindings, as `"ctrl+return" = "action name"`.
     #[serde(default)]
     pub keys: BTreeMap<String, String>,
     #[serde(default)]
@@ -697,10 +668,6 @@ impl MenuDef {
         item.action.clone().or_else(|| self.action.clone())
     }
 
-    /// Resolves the default action or a named alternate.
-    ///
-    /// The name `terminal` is reserved: it runs the default action inside the
-    /// menu terminal. Every other name looks up `actions`, then `context_menu`.
     pub fn action_named(&self, item: &MenuItem, name: Option<&str>) -> Option<ActionDef> {
         match name {
             None => self.action_for(item),
@@ -718,7 +685,6 @@ impl MenuDef {
     }
 }
 
-/// A command for the menu service.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MenuCommand {
     Open(String),
@@ -728,11 +694,8 @@ pub enum MenuCommand {
     },
     Activate {
         id: String,
-        /// The generation of the result list the UI showed, from
-        /// `MenuEvent::Results`, or 0 before any list arrived.
         generation: u64,
         index: usize,
-        /// A named alternate action, or `None` for the default action.
         action: Option<String>,
     },
     Reload(String),

@@ -37,8 +37,6 @@ fn main() -> ExitCode {
     }
 }
 
-/// The words after the program name, from the command on: flags before the
-/// command are skipped, as are arguments that are not UTF-8.
 fn command_words(arguments: &[std::ffi::OsString]) -> Vec<&str> {
     let words: Vec<&str> = arguments
         .iter()
@@ -52,17 +50,12 @@ fn command_words(arguments: &[std::ffi::OsString]) -> Vec<&str> {
     words[first..].to_vec()
 }
 
-/// Checks the command line before anything starts, so a mistake is reported
-/// by the process that made it, with a failing exit status, and an unknown
-/// word does not start a whole shell. `app::cli` maps the same words to
-/// actions and relies on this check.
 fn validate_arguments(arguments: &[std::ffi::OsString]) -> Result<(), String> {
     validate_words(&command_words(arguments))
 }
 
 fn validate_words(words: &[&str]) -> Result<(), String> {
     let Some((command, rest)) = words.split_first() else {
-        // No command starts the shell.
         return Ok(());
     };
     match *command {

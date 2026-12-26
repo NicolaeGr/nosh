@@ -1,9 +1,3 @@
-//! The events the core sends to the UI.
-//!
-//! Each service owns its event type, next to its model, and sends it through
-//! an [`Emitter`] for that type, which cannot send another service's events.
-//! [`Event`] wraps them on the one channel the UI reads.
-
 use std::fmt;
 use std::marker::PhantomData;
 
@@ -30,7 +24,6 @@ use crate::stats::SystemStatsEvent;
 use crate::tray::TrayEvent;
 use crate::workspaces::WorkspaceEvent;
 
-/// Every service publishes state through this enum.
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub enum Event {
@@ -91,8 +84,6 @@ from_service_event!(
     Menu(MenuEvent),
 );
 
-/// A service's handle on the event channel. It takes only that service's
-/// events and wraps each in [`Event`] on the way out.
 pub struct Emitter<E> {
     sender: Sender<Event>,
     event: PhantomData<fn(E)>,
@@ -122,7 +113,6 @@ impl<E> From<Sender<Event>> for Emitter<E> {
     }
 }
 
-/// The UI stopped reading events, so the shell is shutting down.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EventsClosed;
 
@@ -139,7 +129,6 @@ impl<E> Emitter<E> {
         self.sender.is_closed()
     }
 
-    /// Waits until the channel is closed.
     pub async fn closed(&self) {
         self.sender.closed().await;
     }
@@ -153,8 +142,6 @@ impl<E: Into<Event>> Emitter<E> {
             .map_err(|_| EventsClosed)
     }
 
-    /// Sends without waiting. The channel is unbounded, so this fails only
-    /// once it is closed.
     pub fn try_send(&self, event: E) -> Result<(), EventsClosed> {
         self.sender.try_send(event.into()).map_err(|_| EventsClosed)
     }

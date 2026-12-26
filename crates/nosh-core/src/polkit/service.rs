@@ -1,8 +1,3 @@
-//! The polkit agent service.
-//!
-//! Registers one agent with polkitd, forwards prompts to the UI, and relays
-//! passwords to the helper session that owns the dialog.
-
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
@@ -31,8 +26,6 @@ impl PolkitService {
         Self { backend }
     }
 
-    /// Runs until the command receiver closes or the agent request channel
-    /// closes.
     pub async fn run(
         self,
         commands: Receiver<PolkitCommand>,
@@ -83,19 +76,11 @@ impl PolkitService {
 /// request whose `Begin` has not reached the service yet.
 const EARLY_CANCELS: usize = 16;
 
-/// The open requests. The card shows one at a time and later ones wait in a
-/// queue, so a new request never replaces a card the user is typing into.
 #[derive(Default)]
 struct Sessions {
-    /// One password channel per live helper session, shown or queued.
-    /// Dropping a channel makes its helper session stop.
     pending: HashMap<String, Sender<Secret>>,
-    /// Requests waiting for the card, oldest first.
     queue: VecDeque<(PolkitPrompt, oneshot::Sender<()>)>,
-    /// The cookie the card shows. It stays set after a failure until the user
-    /// closes the card, so the failure is seen before the next request.
     current: Option<String>,
-    /// Cookies polkitd cancelled before their `Begin` arrived.
     cancelled: VecDeque<String>,
 }
 
@@ -110,7 +95,6 @@ impl Sessions {
                 ..
             } => {
                 if let Some(index) = self.cancelled.iter().position(|c| *c == prompt.cookie) {
-                    // Dropping both channels ends the agent call as cancelled.
                     self.cancelled.remove(index);
                     return out;
                 }
@@ -190,14 +174,11 @@ impl Sessions {
                             "dropping a polkit answer while the previous one is pending"
                         );
                     }
-                    // The session is ending. Its `End` closes or fails the
-                    // card, so the entry stays until then.
                     Err(TrySendError::Closed(_)) => {}
                 }
             }
             PolkitCommand::Cancel { cookie } => {
                 if !self.remove(&cookie, &mut out) && self.current.as_deref() == Some(&cookie) {
-                    // The user closed a failed card.
                     self.current = None;
                     self.advance(&mut out);
                 }
@@ -210,8 +191,6 @@ impl Sessions {
         self.current.as_deref() == Some(cookie) && self.pending.contains_key(cookie)
     }
 
-    /// Ends a live session. Only a session that was still live reports
-    /// `Cancelled`, and only a shown one moves the queue on.
     fn remove(&mut self, cookie: &str, out: &mut Vec<PolkitEvent>) -> bool {
         if self.pending.remove(cookie).is_none() {
             return false;
@@ -227,14 +206,12 @@ impl Sessions {
         true
     }
 
-    /// Shows the oldest queued request when the card is free.
     fn advance(&mut self, out: &mut Vec<PolkitEvent>) {
         while self.current.is_none() {
             let Some((prompt, start)) = self.queue.pop_front() else {
                 return;
             };
             if start.send(()).is_err() {
-                // The agent call is gone.
                 self.pending.remove(&prompt.cookie);
                 continue;
             }
@@ -358,7 +335,6 @@ mod tests {
         let (event_tx, event_rx) = async_channel::unbounded();
         tokio::spawn(PolkitService::with_backend(backend.clone()).run(command_rx, event_tx));
 
-        // Registration happens before the service accepts requests.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
         while backend.requests.lock().unwrap().is_none() {
             assert!(
@@ -399,7 +375,6 @@ mod tests {
 
         let (second, mut second_request) = begin("second");
         backend.sender().send(second).await.unwrap();
-        // The second request neither replaces the card nor starts its helper.
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert!(events.try_recv().is_err());
         assert!(second_request.started.try_recv().is_err());
@@ -440,7 +415,6 @@ mod tests {
             })
             .await
             .unwrap();
-        // The session was already over, so no Cancelled is reported.
         assert!(matches!(
             next_polkit(&mut events).await,
             PolkitEvent::Prompt(prompt) if prompt.cookie == "second"
@@ -526,7 +500,6 @@ mod tests {
             })
             .await
             .unwrap();
-        // A message for another cookie is not shown.
         backend
             .sender()
             .send(AgentRequest::Message {
@@ -564,7 +537,6 @@ mod tests {
         backend.sender().send(request).await.unwrap();
         let _ = next_polkit(&mut events).await;
 
-        // Nobody reads the passwords, so the second answer finds the channel full.
         for password in ["one", "two"] {
             commands
                 .send(PolkitCommand::Respond {
@@ -574,8 +546,6 @@ mod tests {
                 .await
                 .unwrap();
         }
-        // The service still handles commands. A cancel on the same channel
-        // is handled after both answers.
         commands
             .send(PolkitCommand::Cancel {
                 cookie: "cookie".to_string(),

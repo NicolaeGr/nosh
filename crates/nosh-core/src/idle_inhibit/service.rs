@@ -28,7 +28,6 @@ use crate::service::seed;
 #[derive(Debug, Clone)]
 pub struct IdleInhibitServiceConfig {
     pub retry: RetryPolicy,
-    /// A connection that lasted this long resets the backoff.
     pub stable_connection: Duration,
 }
 
@@ -62,7 +61,6 @@ impl IdleInhibitService {
         Self { backend, config }
     }
 
-    /// Runs until the command receiver closes or the event receiver is dropped.
     pub async fn run(
         self,
         commands: Receiver<IdleInhibitCommand>,
@@ -108,8 +106,6 @@ impl IdleInhibitService {
                         let Ok(command) = result else {
                             return;
                         };
-                        // Toggle flips the desired state, so two quick toggles
-                        // cancel out even before the first one is applied.
                         let requested = match command {
                             IdleInhibitCommand::Set(value) => value,
                             IdleInhibitCommand::Toggle => !desired_active,
@@ -225,8 +221,6 @@ async fn report_unavailable(events: &Emitter<IdleInhibitEvent>) -> Result<(), ()
         .map_err(|_| ())
 }
 
-/// Rejects commands while disconnected: each one clears the desired state and
-/// reports the inhibitor as unavailable.
 async fn wait_or_closed(
     commands: &Receiver<IdleInhibitCommand>,
     events: &Emitter<IdleInhibitEvent>,
@@ -268,8 +262,6 @@ mod tests {
     use crate::idle_inhibit::backend::{InhibitBackendEvent, InhibitSession};
     use async_channel::Sender;
 
-    /// Mirrors the Wayland worker: a request is limited by the protocol's
-    /// availability, and only a real change is reported as `ActiveChanged`.
     #[derive(Clone)]
     struct FakeSession {
         events: Receiver<InhibitBackendEvent>,
@@ -293,7 +285,6 @@ mod tests {
             }
         }
 
-        /// The protocol appears or disappears, as the worker reports it.
         fn set_available(&self, available: bool) {
             self.available.store(available, Ordering::SeqCst);
             if !available && self.active.swap(false, Ordering::SeqCst) {
@@ -582,7 +573,6 @@ mod tests {
         assert_eq!(backend.last_session().applied(), vec![true, false]);
     }
 
-    /// Starts a service, turns the inhibitor on, then takes the protocol away.
     async fn start_active_then_lose_the_protocol(
         backend: &Arc<FakeBackend>,
     ) -> (Sender<IdleInhibitCommand>, Receiver<Event>) {

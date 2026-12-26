@@ -2,7 +2,6 @@ use crate::monitors::preset::LayoutPreset;
 use bitflags::bitflags;
 
 bitflags! {
-    /// Capabilities a monitor backend provides.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
     pub struct MonitorCapabilities: u8 {
         const READ = 1 << 0;
@@ -12,7 +11,6 @@ bitflags! {
 }
 
 impl MonitorCapabilities {
-    /// Read and watch, the minimum needed for bars and placement.
     pub const OBSERVE: Self = Self::READ.union(Self::WATCH);
 }
 
@@ -30,7 +28,6 @@ pub struct MonitorId {
     pub serial: String,
 }
 
-/// The `wl_output` transform. The numeric values match Hyprland and Wayland.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum Transform {
     #[default]
@@ -76,14 +73,11 @@ impl Transform {
         self.value() >= 4
     }
 
-    /// Whether the transform turns the output by 90 or 270 degrees, which
-    /// swaps its width and height.
     pub const fn is_rotated(self) -> bool {
         self.value() % 2 == 1
     }
 }
 
-/// One monitor, in physical pixels plus the logical scale.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MonitorModel {
     pub id: MonitorId,
@@ -105,8 +99,6 @@ impl MonitorModel {
         &self.id.connector
     }
 
-    /// The width used for layout arithmetic, in logical pixels: scaled, and
-    /// swapped with the height when the monitor is rotated.
     pub fn logical_width(&self) -> f64 {
         let width = if self.transform.is_rotated() {
             self.height
@@ -133,8 +125,6 @@ impl MonitorModel {
         }
     }
 
-    /// Center in compositor coordinates. Positions are logical, so the extent
-    /// is the logical size.
     pub fn center(&self) -> (f64, f64) {
         (
             self.x as f64 + self.logical_width() / 2.0,
@@ -143,7 +133,6 @@ impl MonitorModel {
     }
 }
 
-/// The complete monitor layout, including disabled monitors.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct MonitorLayout {
     pub monitors: Vec<MonitorModel>,
@@ -175,8 +164,6 @@ impl MonitorLayout {
         self.enabled().find(|monitor| monitor.focused)
     }
 
-    /// Chooses the primary from the previous value, the focused monitor, then
-    /// the first enabled monitor. Returns `None` when no monitor is enabled.
     pub fn choose_primary(&self, previous: Option<&str>) -> Option<String> {
         let enabled = |connector: &str| {
             self.monitors
@@ -199,16 +186,12 @@ impl MonitorLayout {
             })
     }
 
-    /// Recomputes the primary from the previous value and ignores any primary
-    /// set by a read backend.
     pub fn apply_primary(&mut self, previous: Option<&str>) -> Option<String> {
         let primary = self.choose_primary(previous);
         self.set_primary(primary.clone());
         primary
     }
 
-    /// Keeps an explicitly requested primary while it is still enabled, then
-    /// falls back to [`Self::choose_primary`].
     pub fn respect_primary(&mut self, previous: Option<&str>) -> Option<String> {
         let requested = self
             .primary
@@ -225,8 +208,6 @@ impl MonitorLayout {
         primary
     }
 
-    /// Sets the primary connector and the per-monitor flag. The caller decides
-    /// whether the connector is valid.
     pub fn set_primary(&mut self, primary: Option<String>) {
         for monitor in &mut self.monitors {
             monitor.primary = primary.as_deref() == Some(monitor.connector());
@@ -235,9 +216,6 @@ impl MonitorLayout {
     }
 }
 
-/// A command for the monitor service.
-///
-/// [`MonitorLayout`] holds `f64` geometry, so this is `PartialEq` but not `Eq`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum MonitorCommand {
     Apply(MonitorLayout),
@@ -258,14 +236,11 @@ pub enum MonitorCommand {
 
 #[derive(Debug, Clone)]
 pub enum MonitorEvent {
-    /// Fresh state after a resync or reconnect.
     Snapshot {
         layout: MonitorLayout,
         backend: &'static str,
     },
-    /// The compositor reported a monitor change. The layout is complete.
     LayoutChanged(MonitorLayout),
-    /// A write was rejected or could not be delivered.
     ApplyFailed(String),
     BackendChanged {
         backend: &'static str,

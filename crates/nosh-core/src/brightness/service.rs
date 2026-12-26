@@ -1,12 +1,3 @@
-//! The brightness service.
-//!
-//! The service owns the device list, the last known values, and the command
-//! queue. It never waits for a device: each write runs on its own task, one at
-//! a time per device, and reports back to the actor. A newer value replaces the
-//! one waiting behind a running write, so a slow DDC/CI call cannot hold up the
-//! slider or another display. Slider movement is merged before it reaches a
-//! backend.
-
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -38,19 +29,12 @@ use crate::paths::NoshPaths;
 
 #[derive(Debug, Clone)]
 pub struct BrightnessServiceConfig {
-    /// Merges slider movement into one backend write per device.
     pub debounce: Duration,
-    /// The longest a queued value waits while new ones keep arriving, so a
-    /// continuous slider drag still writes.
     pub debounce_max_wait: Duration,
     pub command_timeout: Duration,
     pub ddc_timeout: Duration,
-    /// How often internal brightness files are checked for external changes.
     pub poll_interval: Duration,
-    /// How often an unavailable DDC display is looked for again.
     pub ddc_retry_interval: Duration,
-    /// Where the DRM connectors are listed. A change there starts a search for
-    /// DDC displays.
     pub drm_root: PathBuf,
     pub keep_snapshot: bool,
     pub snapshot_path: Option<PathBuf>,
@@ -143,7 +127,6 @@ impl BrightnessService {
         }
     }
 
-    /// Runs until the command receiver closes or the event receiver is dropped.
     pub async fn run(
         self,
         commands: Receiver<BrightnessCommand>,
@@ -237,15 +220,11 @@ impl BrightnessService {
                     let current = connected_outputs(&self.config.drm_root).await;
                     if current != outputs {
                         outputs = current;
-                        // A monitor may not answer DDC right after it is
-                        // connected, so the retry ticker looks once more.
                         state.recheck = true;
                         self.request_external_discovery(&mut state, &discovery_tx);
                     }
                 }
                 _ = retry_ticker.tick() => {
-                    // Hotplug is rare, so the full discovery runs on the slow
-                    // ticker instead of on every poll.
                     if self.poll(&mut state, &events, true).await.is_err() {
                         return;
                     }
@@ -275,8 +254,6 @@ impl BrightnessService {
         }
     }
 
-    /// Starts a search for DDC displays. Only one runs at a time; a request
-    /// made meanwhile runs after it.
     fn request_external_discovery(&self, state: &mut BrightnessState, sender: &Sender<Discovery>) {
         if self.external.is_empty() {
             return;
@@ -289,8 +266,6 @@ impl BrightnessService {
         let candidates = self.external.clone();
         let sender = sender.clone();
         tokio::spawn(async move {
-            // DDC reads are slow. Bind every display here so the service only
-            // has to insert the finished devices.
             let started = Instant::now();
             let mut bound = Vec::new();
             if let Some(discovered) = discover_first(&candidates).await {
@@ -328,8 +303,6 @@ impl BrightnessService {
                 schedule(state, targets, events).await
             }
             BrightnessCommand::Step(delta) => {
-                // A step becomes an absolute target before it enters the queue.
-                // A queued value is the base so two rapid steps move twice.
                 let targets = state
                     .devices
                     .iter()
@@ -354,7 +327,6 @@ impl BrightnessService {
             | BrightnessCommand::Dim { .. }
             | BrightnessCommand::Restore { .. } => {
                 if state.capture.is_some() {
-                    // These depend on the snapshot that is being taken.
                     state.backlog.push_back(command);
                     return Ok(());
                 }
@@ -368,7 +340,6 @@ impl BrightnessService {
         }
     }
 
-    /// Runs a command that uses the saved levels. No capture may be running.
     async fn handle_dim_command(
         &self,
         command: BrightnessCommand,
@@ -406,7 +377,6 @@ impl BrightnessService {
         }
     }
 
-    /// Saves the captured levels, then runs whatever waited for them.
     async fn finish_capture(
         &self,
         state: &mut BrightnessState,
@@ -436,7 +406,6 @@ impl BrightnessService {
         Ok(())
     }
 
-    /// Reads internal brightness files and picks up sysfs backlight changes.
     async fn poll(
         &self,
         state: &mut BrightnessState,
@@ -542,8 +511,6 @@ impl BrightnessService {
     }
 }
 
-/// A trailing debounce with a maximum wait. Each new value pushes the deadline
-/// back, but never past `max_wait` after the first queued value.
 struct Debounce {
     delay: Duration,
     max_wait: Duration,
@@ -573,9 +540,7 @@ impl Debounce {
     }
 }
 
-/// The displays found by one background discovery.
 struct Discovery {
-    /// When it began. Its readings may predate any later write.
     started: Instant,
     devices: Vec<BoundDevice>,
 }
@@ -585,7 +550,6 @@ struct BoundDevice {
     backend: BrightnessBackendRef,
     priority: usize,
     candidates: Vec<BrightnessCandidate>,
-    /// When the last successful write finished.
     written_at: Option<Instant>,
 }
 
@@ -595,22 +559,17 @@ impl BoundDevice {
     }
 }
 
-/// The write that runs for a device and the newest value waiting behind it.
-/// Only one write runs per device; a newer value replaces the waiting one.
 struct WriteSlot {
     running: f64,
     next: Option<(f64, ChangeOrigin)>,
 }
 
-/// The result of one device write, sent back to the actor by its task.
 struct WriteOutcome {
     id: BrightnessDeviceId,
     target: f64,
     origin: ChangeOrigin,
-    /// A fallback backend that took over during the write.
     rebound: Option<Rebound>,
     result: Result<(), BrightnessError>,
-    /// After a failed DDC write, a read that shows the display still answers.
     verified: Option<BrightnessReading>,
 }
 
@@ -621,8 +580,6 @@ struct Rebound {
     reading: BrightnessReading,
 }
 
-/// A restore whose writes are still running. The snapshot file is removed and
-/// `Restored` is sent once every device has finished.
 struct RestoreBatch {
     outstanding: BTreeSet<BrightnessDeviceId>,
     all_ok: bool,
@@ -631,37 +588,26 @@ struct RestoreBatch {
     keep_snapshot: bool,
 }
 
-/// A snapshot whose device reads are still running.
 struct Capture {
-    /// The dim that starts once the levels are saved.
     dim: Option<(DimReason, f64)>,
-    /// Devices written since the reads began. Their readings are out of date,
-    /// and the pending dim must not override the newer value.
     written: BTreeSet<BrightnessDeviceId>,
 }
 
-/// What the snapshot file holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SavedLevels {
-    /// Nothing a restore should apply.
     None,
     /// Levels that were never fully restored: the shell stopped while the
     /// screen was dimmed, or a device did not take its restore. The screen may
     /// still be dim, so the next dim keeps them. A new level from the user
     /// makes them out of date.
     Leftover,
-    /// Levels captured by this service for a dim or a snapshot command.
     Captured,
 }
 
 struct BrightnessState {
     devices: Vec<BoundDevice>,
-    /// The dim requests that are currently active, with the level each one
-    /// asked for. The dimmest request wins, and the hardware is restored only
-    /// when the map is empty.
     dim: BTreeMap<DimReason, f64>,
     saved: SavedLevels,
-    /// User values waiting for the debounce.
     queued: BTreeMap<BrightnessDeviceId, f64>,
     debounce: Debounce,
     slots: BTreeMap<BrightnessDeviceId, WriteSlot>,
@@ -669,13 +615,9 @@ struct BrightnessState {
     write_tx: Sender<WriteOutcome>,
     write_rx: Receiver<WriteOutcome>,
     capture: Option<Capture>,
-    /// A search for DDC displays is running.
     discovering: bool,
-    /// Another search was requested while one was running.
     discover_again: bool,
-    /// Look for DDC displays at the next retry, even if none is unavailable.
     recheck: bool,
-    /// Snapshot, dim, and restore commands waiting for the running capture.
     backlog: VecDeque<BrightnessCommand>,
     capture_tx: Sender<Vec<(BrightnessDeviceId, BrightnessReading)>>,
     capture_rx: Receiver<Vec<(BrightnessDeviceId, BrightnessReading)>>,
@@ -688,7 +630,6 @@ impl Default for BrightnessState {
         Self {
             devices: Vec::new(),
             dim: BTreeMap::new(),
-            // A file from an earlier run may exist.
             saved: SavedLevels::Leftover,
             queued: BTreeMap::new(),
             debounce: Debounce::new(Duration::ZERO, Duration::ZERO),
@@ -714,7 +655,6 @@ impl BrightnessState {
             .position(|device| &device.device.id == id)
     }
 
-    /// The newest value that is queued or being written for a device.
     fn pending_for(&self, id: &BrightnessDeviceId) -> Option<f64> {
         if let Some(value) = self.queued.get(id) {
             return Some(*value);
@@ -724,15 +664,12 @@ impl BrightnessState {
             .map(|slot| slot.next.map_or(slot.running, |(value, _)| value))
     }
 
-    /// Forgets leftover levels once the brightness was changed on purpose.
     fn drop_leftover_levels(&mut self) {
         if self.dim.is_empty() && self.saved == SavedLevels::Leftover {
             self.saved = SavedLevels::None;
         }
     }
 
-    /// Devices with a queued or running write. Their readings may predate the
-    /// write, so polls and discovery leave them alone.
     fn busy_ids(&self) -> BTreeSet<BrightnessDeviceId> {
         self.queued
             .keys()
@@ -787,7 +724,6 @@ async fn add_or_rebind(
             }
             return false;
         }
-        // A device that came back gets a fresh backend and its current value.
         if let Some(bound) = bind_device(info, candidates).await {
             state.devices[index] = bound;
             return true;
@@ -830,8 +766,6 @@ async fn bind_device(
     })
 }
 
-/// Adds external displays discovered in the background and retires devices that
-/// disappeared.
 fn apply_external(state: &mut BrightnessState, discovery: Discovery) -> bool {
     let Discovery { started, devices } = discovery;
     let found: Vec<BrightnessDeviceId> = devices
@@ -884,7 +818,6 @@ fn apply_external(state: &mut BrightnessState, discovery: Discovery) -> bool {
     changed
 }
 
-/// Queues user values behind the debounce and tells the UI about them.
 async fn schedule(
     state: &mut BrightnessState,
     targets: Vec<(BrightnessDeviceId, f64)>,
@@ -917,7 +850,6 @@ async fn schedule(
     Ok(())
 }
 
-/// Hands the debounced user values to their write slots.
 fn flush_queued(state: &mut BrightnessState) {
     state.debounce.clear();
     let writes = std::mem::take(&mut state.queued);
@@ -926,9 +858,6 @@ fn flush_queued(state: &mut BrightnessState) {
     }
 }
 
-/// Starts a write on the device's own task, or replaces the value waiting
-/// behind the write that is already running. An unavailable device is tried
-/// too, since the write may bring it back.
 fn start_write(
     state: &mut BrightnessState,
     id: &BrightnessDeviceId,
@@ -966,7 +895,6 @@ fn start_write(
     );
 }
 
-/// One device write with backend fallback. Runs on its own task.
 async fn run_write(
     backend: BrightnessBackendRef,
     id: BrightnessDeviceId,
@@ -1064,7 +992,6 @@ async fn write_with_fallback(
     }
 }
 
-/// Applies every write that has finished and reports them with one snapshot.
 async fn finish_writes(
     state: &mut BrightnessState,
     first: WriteOutcome,
@@ -1086,8 +1013,6 @@ async fn finish_writes(
     Ok(())
 }
 
-/// Applies one finished write and starts the value waiting behind it. Returns
-/// whether the write succeeded. `Err` means the event channel closed.
 async fn finish_write(
     state: &mut BrightnessState,
     outcome: WriteOutcome,
@@ -1174,15 +1099,12 @@ async fn finish_write(
     Ok(succeeded)
 }
 
-/// Counts a finished write toward the running restore, and completes the
-/// restore once every device has settled.
 async fn settle_restore(
     state: &mut BrightnessState,
     id: &BrightnessDeviceId,
     succeeded: bool,
     events: &Emitter<BrightnessEvent>,
 ) -> Result<(), ()> {
-    // A newer write for the device decides the outcome.
     if state.slots.contains_key(id) {
         return Ok(());
     }
@@ -1217,12 +1139,8 @@ async fn complete_restore(
     events.send(BrightnessEvent::Restored).await.map_err(|_| ())
 }
 
-/// How long a snapshot waits for one device's reading before it uses the last
-/// known value.
 const SNAPSHOT_READ_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Reads every idle device on a background task. `finish_capture` saves the
-/// levels when the readings arrive.
 fn start_capture(state: &mut BrightnessState, dim: Option<(DimReason, f64)>) {
     let busy = state.busy_ids();
     let reads: Vec<_> = state
@@ -1277,8 +1195,6 @@ fn apply_captured(
     }
 }
 
-/// Writes the current levels to the snapshot file. A device with a write on
-/// the way is saved at the value it is moving to.
 async fn save_levels(state: &BrightnessState, config: &BrightnessServiceConfig) {
     let Some(path) = &config.snapshot_path else {
         tracing::warn!("no brightness snapshot path is configured");
@@ -1338,7 +1254,6 @@ async fn dim(
     write_dim_level(state, &BTreeSet::new());
 }
 
-/// Writes the dimmest requested level to every available device not in `skip`.
 fn write_dim_level(state: &mut BrightnessState, skip: &BTreeSet<BrightnessDeviceId>) {
     let Some(target) = dim_target(&state.dim) else {
         return;
@@ -1350,8 +1265,6 @@ fn write_dim_level(state: &mut BrightnessState, skip: &BTreeSet<BrightnessDevice
     }
 }
 
-/// The dimmest active request. Two sources that want different levels must not
-/// fight over the hardware.
 fn dim_target(dim: &BTreeMap<DimReason, f64>) -> Option<f64> {
     dim.values().copied().reduce(f64::min).map(clamp_percent)
 }
@@ -1368,8 +1281,6 @@ async fn restore(
         return Ok(());
     }
 
-    // Another source still wants the screen dimmed. Keep the snapshot and
-    // reapply the dimmest remaining level instead of restoring the hardware.
     if let Some(target) = dim_target(&state.dim) {
         tracing::debug!(%reason, target, "keeping the screen dimmed for another reason");
         write_dim_level(state, &BTreeSet::new());
@@ -1594,7 +1505,6 @@ mod tests {
         })
         .await;
 
-        // A value every 10 ms never leaves a 50 ms gap.
         for step in 0..40 {
             commands
                 .send(BrightnessCommand::Set(f64::from(step)))
@@ -1704,8 +1614,6 @@ mod tests {
     async fn a_failing_device_does_not_stop_the_other_one() {
         let (commands, command_rx) = async_channel::unbounded();
         let (event_tx, event_rx) = async_channel::unbounded();
-        // Two command devices show that the first-device rule applies only to
-        // internal panels.
         let device_a = BrightnessDeviceInfo::command("Desk lamp");
         let device_b = BrightnessDeviceInfo::command("Wall light");
         let backend = FakeBrightnessBackend::new("command", vec![device_a, device_b]).arc();
@@ -1914,7 +1822,6 @@ mod tests {
         })
         .await;
 
-        // A second source dims further. The snapshot was captured once.
         commands
             .send(BrightnessCommand::Dim {
                 value: 10.0,
@@ -1934,8 +1841,6 @@ mod tests {
         })
         .await;
 
-        // The idle source resumes while the lock is still up: the screen stays
-        // dimmed at the dimmest remaining request.
         commands
             .send(BrightnessCommand::Restore {
                 reason: DimReason::Idle,
@@ -2157,8 +2062,6 @@ mod tests {
             FakeBrightnessBackend::new("brightnessctl", vec![info("intel_backlight")]).arc();
         let candidates = vec![fake_candidate(preferred), fake_candidate(fallback.clone())];
 
-        // The device was bound while the preferred backend was missing, so it
-        // sits on the second candidate.
         let bound = bind_device(info("intel_backlight"), &[fake_candidate(fallback)])
             .await
             .unwrap();
@@ -2178,8 +2081,6 @@ mod tests {
 
     #[tokio::test]
     async fn polling_does_not_rebind_a_device_on_its_fallback_backend() {
-        // The preferred backend sees no devices, so the panel binds to the
-        // fallback. Later polls must not probe and read the fallback again.
         let preferred = FakeBrightnessBackend::new("sysfs-logind", Vec::new()).arc();
         let fallback =
             FakeBrightnessBackend::new("brightnessctl", vec![info("intel_backlight")]).arc();
@@ -2286,7 +2187,6 @@ mod tests {
         })
         .await;
 
-        // 20 starts writing; 30 and then 40 wait behind it.
         for value in [20.0, 30.0, 40.0] {
             commands.send(BrightnessCommand::Set(value)).await.unwrap();
             tokio::time::sleep(Duration::from_millis(40)).await;
@@ -2323,7 +2223,6 @@ mod tests {
         let (event_tx, event_rx) = async_channel::unbounded();
         let task = tokio::spawn(lamps(backend.clone(), path.clone()).run(command_rx, event_tx));
 
-        // The restore arrives while the dim is still reading the old levels.
         commands
             .send(BrightnessCommand::Dim {
                 value: 10.0,
@@ -2421,7 +2320,6 @@ mod tests {
         )
         .await
         .unwrap();
-        // A file left by an earlier run.
         let file = BrightnessSnapshotFile::from_devices(&[bound.device], 1);
         snapshot::save(&path, &file).await.unwrap();
 

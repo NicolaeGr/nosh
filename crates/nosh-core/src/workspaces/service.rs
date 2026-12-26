@@ -16,8 +16,6 @@ use crate::workspaces::state::WorkspaceState;
 use crate::workspaces::WorkspaceCommand;
 use crate::workspaces::WorkspaceEvent;
 
-/// A backend that reports no workspaces. It keeps the shell running on a
-/// compositor without a workspace adapter.
 pub struct StaticWorkspaceBackend;
 
 #[async_trait]
@@ -121,7 +119,6 @@ impl WorkspaceService {
         Self { candidates, config }
     }
 
-    /// Runs until the command receiver closes or the event receiver is dropped.
     pub async fn run(
         self,
         commands: Receiver<WorkspaceCommand>,
@@ -235,7 +232,6 @@ impl WorkspaceService {
                         }
                     }
                     result = &mut watch => {
-                        // Forward what the watch sent before it ended.
                         while let Ok(event) = watch_rx.try_recv() {
                             if !forward_event(&events, event, resolved.name).await {
                                 return;

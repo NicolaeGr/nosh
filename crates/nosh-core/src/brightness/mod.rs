@@ -1,10 +1,3 @@
-//! Brightness across the internal panel, DDC/CI monitors, and user commands.
-//!
-//! The service owns a queue, resolves a backend per device, and merges slider
-//! movement before any I/O happens. Internal panels use sysfs reads with logind
-//! writes and fall back to `brightnessctl`. External displays use DDC/CI through
-//! `ddcutil`.
-
 pub mod backend;
 pub mod brightnessctl;
 pub mod command;

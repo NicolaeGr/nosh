@@ -1,11 +1,3 @@
-//! In-menu key bindings.
-//!
-//! A binding is `MODIFIER+...+KEY`, for example `ctrl+return`. Modifiers are
-//! `ctrl`, `shift`, `alt`, and `super`. The key name is lowercase and resolved
-//! against GDK key names by the UI, with `enter` matching both Return and
-//! KP_Enter.
-
-/// The action name that forces the default action through the terminal wrapper.
 pub const TERMINAL_ACTION: &str = "terminal";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,7 +10,6 @@ pub struct MenuKey {
 }
 
 impl MenuKey {
-    /// Parses `"ctrl+shift+return"`. The key is the last `+` segment.
     pub fn parse(text: &str) -> Result<Self, String> {
         let parts: Vec<&str> = text.split('+').map(str::trim).collect();
         if parts.iter().any(|part| part.is_empty()) {

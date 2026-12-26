@@ -26,18 +26,12 @@ const HELPER_BINARIES: [&str; 3] = [
     "/usr/libexec/polkit-agent-helper-1",
 ];
 
-/// One line from the helper.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HelperMessage {
-    /// PAM asks for a value. `echo` is false for a password.
     Prompt { text: String, echo: bool },
-    /// Informational text that needs no answer.
     Info(String),
-    /// An error to show, followed by another prompt or the end.
     Error(String),
-    /// The helper authenticated the user and told polkitd.
     Success,
-    /// PAM rejected the attempt.
     Failure,
 }
 
@@ -49,7 +43,6 @@ pub struct HelperSession {
 }
 
 impl HelperSession {
-    /// Starts a session for one polkit cookie.
     pub async fn start(username: &str, cookie: &str) -> Result<Self, BackendError> {
         let (reader, writer, child, over_socket) = connect(username).await?;
         let mut session = Self::from_parts(reader, writer, child);
@@ -74,8 +67,6 @@ impl HelperSession {
         }
     }
 
-    /// A session over streams that are already connected, without the
-    /// handshake. Tests drive the agent through it with a fake helper.
     #[cfg(test)]
     pub(crate) fn from_streams(
         reader: impl AsyncRead + Unpin + Send + 'static,
@@ -84,10 +75,6 @@ impl HelperSession {
         Self::from_parts(Box::new(reader), Box::new(writer), None)
     }
 
-    /// Reads the next meaningful line from the helper.
-    ///
-    /// Unknown lines are skipped. `None` means the helper closed the stream
-    /// without reporting a result.
     pub async fn next(&mut self) -> Option<HelperMessage> {
         loop {
             self.line.clear();
@@ -244,12 +231,7 @@ fn unescape(value: &str) -> String {
     String::from_utf8_lossy(&output).into_owned()
 }
 
-/// The name the helper passes to PAM, resolved the way polkit does it.
-///
-/// `getpwuid_r` reads the system user database, so identities from NSS (LDAP,
-/// SSSD, systemd-homed) resolve the same way they do for polkit.
 pub fn username_for(uid: u32) -> Option<String> {
-    // The first call usually fits. NSS may ask for a bigger buffer.
     let mut buffer = vec![0u8; 1024];
     let mut passwd: libc::passwd = unsafe { std::mem::zeroed() };
     loop {
@@ -279,7 +261,6 @@ pub fn username_for(uid: u32) -> Option<String> {
 }
 
 pub fn current_uid() -> u32 {
-    // No safe wrapper exists in std for the real user id.
     unsafe { libc::getuid() }
 }
 
@@ -324,11 +305,8 @@ mod tests {
 
     #[test]
     fn octal_escapes_are_decoded_as_utf8() {
-        // "Contraseña" with the ñ (U+00F1) escaped byte by byte.
         assert_eq!(unescape("Contrase\\303\\261a"), "Contraseña");
-        // Unescaped multi-byte text passes through.
         assert_eq!(unescape("Mot de passe é"), "Mot de passe é");
-        // A broken sequence is replaced rather than dropped.
         assert_eq!(unescape("a\\377b"), "a\u{FFFD}b");
     }
 

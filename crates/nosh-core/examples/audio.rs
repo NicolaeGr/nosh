@@ -1,8 +1,3 @@
-//! Probes the audio backends and prints the current model.
-//!
-//! Run with:
-//! `cargo run -p nosh-core --example audio`
-
 #[cfg(feature = "audio-pulse")]
 use nosh_core::PulseBackend;
 use nosh_core::{AudioBackend, AudioModel, WpctlBackend};

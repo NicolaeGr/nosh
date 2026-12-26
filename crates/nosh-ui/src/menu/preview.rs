@@ -1,5 +1,3 @@
-//! Item images, decoded off the main thread at the size they are shown.
-
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -8,10 +6,8 @@ use gtk::gdk;
 use gtk::gdk_pixbuf::Pixbuf;
 use gtk4 as gtk;
 
-/// How many decoded images one open menu keeps.
 const CACHE_LEN: usize = 256;
 
-/// An image file and the size in device pixels it is decoded to.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PreviewKey {
     pub path: PathBuf,
@@ -19,7 +15,6 @@ pub struct PreviewKey {
     pub height: i32,
 }
 
-/// The decoded images of one open menu. The oldest one leaves first.
 #[derive(Default)]
 pub struct PreviewCache {
     textures: RefCell<HashMap<PreviewKey, gdk::Texture>>,
@@ -46,9 +41,6 @@ impl PreviewCache {
     }
 }
 
-/// Decodes an image so it covers `width` by `height`, and cuts off what lies
-/// outside. A smaller image keeps its size. It blocks, so call it on a worker
-/// thread.
 pub fn decode(key: &PreviewKey) -> Option<gdk::Texture> {
     let pixbuf = match load_covering(&key.path, key.width, key.height) {
         Ok(pixbuf) => pixbuf,
@@ -62,7 +54,6 @@ pub fn decode(key: &PreviewKey) -> Option<gdk::Texture> {
 
 fn load_covering(path: &Path, width: i32, height: i32) -> Result<Pixbuf, gtk::glib::Error> {
     let Some((_, source_width, source_height)) = Pixbuf::file_info(path) else {
-        // The header is not readable, so let the full decode name the error.
         return Pixbuf::from_file(path);
     };
     let (scaled_width, scaled_height) = cover_size((source_width, source_height), (width, height));
@@ -78,8 +69,6 @@ fn load_covering(path: &Path, width: i32, height: i32) -> Result<Pixbuf, gtk::gl
     ))
 }
 
-/// The size that covers `target` with the aspect ratio of `source`, without
-/// enlarging it.
 fn cover_size(source: (i32, i32), target: (i32, i32)) -> (i32, i32) {
     let (width, height) = (f64::from(source.0.max(1)), f64::from(source.1.max(1)));
     let scale = (f64::from(target.0) / width)

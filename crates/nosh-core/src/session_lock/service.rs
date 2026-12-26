@@ -1,10 +1,3 @@
-//! The session lock service.
-//!
-//! Forwards logind's `Lock` and `Unlock` to the UI, keeps `LockedHint` in step
-//! with the UI's lock, and holds a sleep `delay` inhibitor that it releases
-//! only once the screen is locked. A missing logind does not stop the shell,
-//! because the UI can still lock itself; the service retries with a backoff.
-
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -28,19 +21,14 @@ pub struct SessionLockService {
     sleep_lock_timeout: Duration,
 }
 
-/// What the service knows across reconnects.
 #[derive(Default)]
 struct State {
-    /// The UI's last report.
     locked: bool,
-    /// The last `Unavailable` was sent and nothing has worked since.
     reported_unavailable: bool,
 }
 
 enum SessionEnd {
-    /// The command queue or the event channel closed.
     Shutdown,
-    /// The logind watch stopped.
     Lost,
 }
 
@@ -57,7 +45,6 @@ impl SessionLockService {
         }
     }
 
-    /// Runs until the command queue or the event receiver closes.
     pub async fn run(
         self,
         commands: Receiver<SessionLockCommand>,
@@ -73,7 +60,6 @@ impl SessionLockService {
                     state.reported_unavailable = false;
                     match self.session(&commands, &events, &mut state).await {
                         SessionEnd::Shutdown => return,
-                        // A watch that ran for a while starts the backoff over.
                         SessionEnd::Lost => backoff.reset(),
                     }
                 }
@@ -100,7 +86,6 @@ impl SessionLockService {
         }
     }
 
-    /// One logind connection: forwards signals and handles sleep.
     async fn session(
         &self,
         commands: &Receiver<SessionLockCommand>,
@@ -113,7 +98,6 @@ impl SessionLockService {
 
         let mut inhibitor = self.inhibit().await;
         self.set_hint(state.locked).await;
-        // Set while a suspend waits for the lock.
         let mut sleep_deadline: Option<Instant> = None;
 
         let end = loop {
@@ -150,8 +134,6 @@ impl SessionLockService {
                             if state.locked {
                                 inhibitor = None;
                             } else {
-                                // The UI answers with `Locked`, also when it
-                                // already holds a lock the service missed.
                                 if events.send(SessionLockEvent::Lock).await.is_err() {
                                     break SessionEnd::Shutdown;
                                 }
@@ -212,8 +194,6 @@ async fn sleep_until(deadline: Option<Instant>) {
     }
 }
 
-/// Waits for `duration` while recording the UI's lock reports. Returns true
-/// when the command queue closed.
 async fn wait_tracking(
     commands: &Receiver<SessionLockCommand>,
     state: &mut State,
@@ -249,7 +229,6 @@ mod tests {
         hints: Mutex<Vec<bool>>,
     }
 
-    /// Counts held inhibitors, like a logind fd that is released on drop.
     struct Held(Arc<AtomicUsize>);
 
     impl Drop for Held {

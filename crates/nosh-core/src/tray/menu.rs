@@ -1,9 +1,3 @@
-//! The DBusMenu client.
-//!
-//! Turns `GetLayout` into a [`TrayMenu`] and applies `ItemsPropertiesUpdated`
-//! changes. Every call has a timeout, so a slow item cannot block the core or
-//! the GTK thread.
-
 use std::collections::HashMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -15,7 +9,6 @@ use crate::tray::model::{item_from_properties, TrayMenu, TrayMenuItem};
 
 pub const DBUSMENU_INTERFACE: &str = "com.canonical.dbusmenu";
 
-/// The properties requested from `GetLayout`.
 pub const WANTED_PROPERTIES: [&str; 9] = [
     "label",
     "enabled",
@@ -28,17 +21,12 @@ pub const WANTED_PROPERTIES: [&str; 9] = [
     "shortcut",
 ];
 
-/// The deepest menu nesting accepted from an item.
 pub const MAX_MENU_DEPTH: usize = 32;
 
-/// The largest number of menu entries accepted from one item.
 pub const MAX_MENU_ITEMS: usize = 2048;
 
-/// The default timeout for one DBusMenu call.
 pub const MENU_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// The layout node as DBusMenu sends it. `children` are variants that each
-/// contain another `(ia{sv}av)` structure.
 #[derive(Debug, Clone, Deserialize, Type)]
 pub(crate) struct RawLayoutNode {
     pub id: i32,
@@ -46,7 +34,6 @@ pub(crate) struct RawLayoutNode {
     pub children: Vec<OwnedVariant>,
 }
 
-/// A client for one item's `com.canonical.dbusmenu` object.
 pub struct DbusMenuClient {
     proxy: zbus::Proxy<'static>,
     timeout: Duration,
@@ -75,7 +62,6 @@ impl DbusMenuClient {
         &self.proxy
     }
 
-    /// Asks the item to prepare its menu. Errors and timeouts are ignored.
     pub async fn about_to_show(&self) {
         let body = (0i32,);
         let call = self.proxy.call_method("AboutToShow", &body);
@@ -84,8 +70,6 @@ impl DbusMenuClient {
         }
     }
 
-    /// Reads the full menu. `None` means the call failed or timed out, so the
-    /// UI can fall back to `Activate`.
     pub async fn layout(&self) -> Option<TrayMenu> {
         let wanted: &[&str] = &WANTED_PROPERTIES;
         let body = (0i32, -1i32, wanted);
@@ -106,7 +90,6 @@ impl DbusMenuClient {
         }
     }
 
-    /// Sends one menu event. Failures are logged and dropped.
     pub async fn send_event(&self, menu_id: i32, event: &str) {
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -124,7 +107,6 @@ impl DbusMenuClient {
     }
 }
 
-/// Builds a menu from the root layout node.
 pub(crate) fn menu_from_root(revision: u32, root: RawLayoutNode) -> TrayMenu {
     let mut count = 0usize;
     let items = root
@@ -180,7 +162,6 @@ fn item_from_node(node: RawLayoutNode, depth: usize, count: &mut usize) -> Optio
     Some(item_from_properties(node.id, &node.properties, children))
 }
 
-/// Parses a `GetLayout` reply body without a proxy. Exposed for tests.
 #[cfg(test)]
 pub(crate) fn menu_from_layout(revision: u32, root: RawLayoutNode) -> TrayMenu {
     menu_from_root(revision, root)
@@ -210,7 +191,6 @@ mod tests {
             children: Vec::new(),
         };
 
-        // The root itself is not rendered, so an empty root is an empty menu.
         assert_eq!(
             menu_from_layout(7, root),
             TrayMenu {

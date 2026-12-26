@@ -1,11 +1,8 @@
-//! Workspace models shared by the backend and the service.
-
 use std::cmp::Ordering;
 
 use bitflags::bitflags;
 
 bitflags! {
-    /// Capabilities a workspace backend provides.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
     pub struct WorkspaceCapabilities: u8 {
         const READ = 1 << 0;
@@ -16,7 +13,6 @@ bitflags! {
 }
 
 impl WorkspaceCapabilities {
-    /// Read and watch, the minimum the service needs to publish a snapshot.
     pub const OBSERVE: Self = Self::READ.union(Self::WATCH);
 }
 
@@ -26,22 +22,16 @@ pub struct WorkspaceModel {
     /// Named workspaces have negative ids.
     pub id: String,
     pub name: String,
-    /// Connector name when known.
     pub monitor: Option<String>,
     pub focused: bool,
     pub urgent: bool,
 }
 
-/// The monitor view used by the workspace service.
-///
-/// The full layout lives in [`crate::monitors`], so workspace filtering does
-/// not depend on placement details.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceMonitor {
     pub id: i32,
     pub connector: String,
     pub focused: bool,
-    /// The workspace this monitor shows, focused or not.
     pub active_workspace: Option<String>,
 }
 
@@ -58,7 +48,6 @@ impl WorkspaceSnapshot {
     }
 }
 
-/// Canonical client address: no `0x` prefix, lowercase.
 pub fn normalize_address(address: &str) -> String {
     address
         .strip_prefix("0x")
@@ -66,13 +55,10 @@ pub fn normalize_address(address: &str) -> String {
         .to_ascii_lowercase()
 }
 
-/// Sorts numbered workspaces by number, then named workspaces by name.
 pub fn sort_workspaces(workspaces: &mut [WorkspaceModel]) {
     workspaces.sort_by(compare_workspaces);
 }
 
-/// The order of [`sort_workspaces`]: positive numeric ids first, by number,
-/// then every other workspace (named ones have negative ids) by name.
 pub fn compare_workspaces(left: &WorkspaceModel, right: &WorkspaceModel) -> Ordering {
     match (left.number(), right.number()) {
         (Some(left), Some(right)) => left.cmp(&right),
@@ -83,12 +69,10 @@ pub fn compare_workspaces(left: &WorkspaceModel, right: &WorkspaceModel) -> Orde
 }
 
 impl WorkspaceModel {
-    /// The workspace number, for a numbered (not named) workspace.
     pub fn number(&self) -> Option<i64> {
         self.id.parse::<i64>().ok().filter(|number| *number > 0)
     }
 
-    /// The text a bar shows: the number, or the name of a named workspace.
     pub fn label(&self) -> &str {
         if self.number().is_some() || self.name.is_empty() {
             &self.id
@@ -98,7 +82,6 @@ impl WorkspaceModel {
     }
 }
 
-/// A command for the workspace service.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkspaceCommand {
     Activate(String),
@@ -106,7 +89,6 @@ pub enum WorkspaceCommand {
 
 #[derive(Debug, Clone)]
 pub enum WorkspaceEvent {
-    /// Fresh state after a resync or reconnect.
     Snapshot {
         state: WorkspaceSnapshot,
         backend: &'static str,

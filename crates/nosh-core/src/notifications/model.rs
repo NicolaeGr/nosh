@@ -1,5 +1,3 @@
-//! Notification payloads and standard hint helpers.
-
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -14,8 +12,6 @@ pub const SERVER_VENDOR: &str = "nosh";
 pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const SPEC_VERSION: &str = "1.2";
 
-/// The capabilities returned by `GetCapabilities`. Only what the shell really
-/// does: it plays no sounds and shows no images inside the body.
 pub const CAPABILITIES: [&str; 7] = [
     "action-icons",
     "actions",
@@ -46,16 +42,13 @@ pub const STORED_HINTS: [&str; 5] = [
     HINT_URGENCY,
 ];
 
-/// The action id freedesktop clients use to dismiss a notification.
 pub const ACTION_DISMISS: &str = "dismiss";
-/// The action id freedesktop clients use to expire a notification.
 pub const ACTION_EXPIRE: &str = "expire";
 
 const MAX_LABEL_CHARS: usize = 256;
 const MAX_BODY_BYTES: usize = 64 * 1024;
 const MAX_ACTIONS: usize = 16;
 
-/// One notification held by the store.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Notification {
     pub id: u32,
@@ -67,7 +60,6 @@ pub struct Notification {
     pub hints: HashMap<String, OwnedVariant>,
     /// Milliseconds. `0` means never, and `-1` the server default.
     pub expire_timeout: i32,
-    /// Unix seconds.
     pub time: i64,
 }
 
@@ -107,7 +99,6 @@ pub struct NotificationAction {
     pub label: String,
 }
 
-/// The reason reported in `NotificationClosed`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u32)]
 pub enum ClosedReason {
@@ -132,7 +123,6 @@ impl ClosedReason {
     }
 }
 
-/// The urgency hint. A missing or invalid hint is normal urgency.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Urgency {
     Low,
@@ -159,11 +149,9 @@ impl Urgency {
     }
 }
 
-/// The settings the daemon and the UI read.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NotificationSettings {
     pub dont_disturb: bool,
-    /// How long a popup stays when its application leaves that to the server.
     pub default_timeout: Duration,
     pub max_visible: usize,
     pub position: Corner,
@@ -183,9 +171,6 @@ impl Default for NotificationSettings {
 }
 
 impl NotificationSettings {
-    /// How long the notification may stay once its popup is shown. `None`
-    /// means until someone closes it. A critical notification that asks for no
-    /// timeout of its own also stays.
     pub fn timeout_for(&self, notification: &Notification) -> Option<Duration> {
         match notification.expire_timeout {
             0 => None,
@@ -196,18 +181,13 @@ impl NotificationSettings {
     }
 }
 
-/// The notification state shipped to the UI.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NotificationModel {
-    /// The notifications that are still open, oldest first.
     pub notifications: Vec<Notification>,
-    /// The expired ones, newest first.
     pub history: Vec<Notification>,
     pub settings: NotificationSettings,
 }
 
-/// Builds actions from the flat `id, label, id, label` array. A trailing
-/// unmatched id is ignored.
 pub fn parse_actions(raw: &[String]) -> Vec<NotificationAction> {
     raw.chunks_exact(2)
         .filter(|pair| !pair[0].is_empty())
@@ -219,7 +199,6 @@ pub fn parse_actions(raw: &[String]) -> Vec<NotificationAction> {
         .collect()
 }
 
-/// Strips control characters and caps the length of a single-line field.
 pub fn sanitize_label(value: &str) -> String {
     let cleaned: String = value
         .chars()
@@ -282,51 +261,35 @@ pub fn hint_string(hints: &HashMap<String, OwnedVariant>, key: &str) -> Option<S
 /// notification that waits behind others does not expire unseen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NotificationCommand {
-    /// The user closed the notification.
     Dismiss(u32),
-    /// The popup is on screen. Starts the timeout, or continues a paused one.
     StartTimeout(u32),
-    /// Popups are held back, by do not disturb or the lock screen. Starts the
-    /// timeout of every open notification, since none may get its popup.
     StartAllTimeouts,
-    /// The pointer is over the popup. Stops the timeout where it is.
     PauseTimeout(u32),
     Invoke {
         id: u32,
         action: String,
-        /// An xdg-activation token that lets the application raise its window.
         activation_token: Option<String>,
     },
-    /// Removes one expired notification from the history.
     Forget(u32),
-    /// Dismisses every open notification and empties the history.
     ClearAll,
     SetDnd(bool),
 }
 
-/// The notification daemon and store.
 #[derive(Debug, Clone, PartialEq)]
 pub enum NotificationEvent {
-    /// Fresh state after startup or a reconnect.
     Snapshot(NotificationModel),
-    /// A notification was stored. `suppress_popup` is true under DND.
     Received {
         notification: Notification,
         replaced: bool,
         suppress_popup: bool,
     },
-    /// A notification is no longer open. An expired one that goes into the
-    /// history is announced with `Archived` first.
     Closed {
         id: u32,
         reason: ClosedReason,
     },
-    /// An expired notification was put at the front of the history.
     Archived(Notification),
-    /// A notification left the history.
     Forgotten(u32),
     HistoryCleared,
-    /// An action was invoked from this shell.
     Invoked {
         id: u32,
         action: String,

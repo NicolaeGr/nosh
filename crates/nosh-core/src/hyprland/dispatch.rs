@@ -21,7 +21,6 @@ impl ConfigProvider {
     }
 }
 
-/// Chooses the provider from `configProvider` in `j/status`, else hyprlang.
 pub fn detect_provider(config_provider: Option<&str>) -> ConfigProvider {
     config_provider
         .and_then(ConfigProvider::parse)
@@ -138,7 +137,6 @@ fn strip_address_prefix(value: &str) -> &str {
     value.strip_prefix("0x").unwrap_or(value)
 }
 
-/// Lua accepts a bare number for numeric ids and needs a string otherwise.
 fn lua_value(value: &str) -> String {
     if value.parse::<i64>().is_ok() {
         value.to_string()

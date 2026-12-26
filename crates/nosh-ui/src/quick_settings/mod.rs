@@ -72,7 +72,6 @@ impl QuickSettingsWindow {
         card.add_css_class("QuickSettingsCard");
         card.set_halign(gtk::Align::End);
         card.set_valign(gtk::Align::Start);
-        // Scaled from the prototype's 58/16 by the bar's 0.75 factor.
         card.set_margin_top(44);
         card.set_margin_end(12);
         card.set_margin_start(12);
@@ -168,12 +167,10 @@ impl QuickSettingsWindow {
         self.inner.card.grab_focus();
     }
 
-    /// The monitor the panel was last opened on. The power menu reuses it.
     pub fn current_monitor(&self) -> Option<gdk::Monitor> {
         self.inner.monitor.borrow().clone()
     }
 
-    /// Runs when the header's session button is pressed.
     pub fn set_session_handler(&self, handler: Rc<dyn Fn()>) {
         *self.inner.session_handler.borrow_mut() = Some(handler);
     }

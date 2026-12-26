@@ -1,5 +1,3 @@
-//! A passive overlay for volume, mute, and brightness changes.
-
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
@@ -118,8 +116,6 @@ impl ChangeIndicator {
         }
     }
 
-    /// Hides the indicator and keeps it hidden until the session unlocks. A
-    /// session lock forbids mapping a new surface.
     pub fn set_locked(&self, locked: bool) {
         self.locked.set(locked);
         if !locked {

@@ -1,26 +1,12 @@
-//! Parsing of `RegisterStatusNotifierItem` arguments.
-//!
-//! A registration string can be a bus name, a bus name and an object path, or
-//! only an object path. The path-only form needs the sender from the D-Bus
-//! message header.
-
-/// One status notifier item address.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Registration {
     pub bus_name: String,
     pub object_path: String,
 }
 
-/// The default object path for a registration that only names a bus.
 pub const DEFAULT_OBJECT_PATH: &str = "/StatusNotifierItem";
 
 impl Registration {
-    /// Parses a registration string in the documented order.
-    ///
-    /// 1. A string starting with `/` is an object path. The sender supplies the
-    ///    bus name.
-    /// 2. A string containing `/` is a bus name followed by an object path.
-    /// 3. Anything else is a bus name and the default object path is used.
     pub fn parse(service: &str, sender: Option<&str>) -> Option<Self> {
         let service = service.trim();
         if service.is_empty() {
@@ -54,8 +40,6 @@ impl Registration {
         })
     }
 
-    /// The identifier the watcher and the UI use. The bus name cannot contain a
-    /// slash, so the concatenation is unambiguous.
     pub fn item_id(&self) -> String {
         format!("{}{}", self.bus_name, self.object_path)
     }

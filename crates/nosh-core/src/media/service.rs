@@ -1,10 +1,3 @@
-//! The MPRIS service.
-//!
-//! Publishes a snapshot at startup and re-reads the player after every change
-//! or transport command. A missing session bus reports the feature as
-//! unavailable and retries with backoff, so the rest of the shell starts
-//! normally.
-
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -19,24 +12,15 @@ use crate::media::MediaCommand;
 use crate::media::MediaEvent;
 use crate::service::{seed, stop_task};
 
-/// Fast polls after a change, before the interval backs off.
 const SETTLE_POLLS: u8 = 5;
-/// The steady-state interval is this many times the configured poll.
 const SLOW_POLL_FACTOR: u32 = 5;
-/// How long to wait for a burst of change signals to end before reading the
-/// player.
 const WATCH_DEBOUNCE: Duration = Duration::from_millis(50);
-/// A paused player is polled this rarely.
 const PAUSED_POLL: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone)]
 pub struct MediaServiceConfig {
     pub retry: RetryPolicy,
-    /// A connection that lasted this long resets the backoff.
     pub stable_connection: Duration,
-    /// How often to re-read the player while connected. Players publish
-    /// metadata in stages, and some fields, such as Firefox cover art, can
-    /// arrive after the change signal without a second signal.
     pub poll: Duration,
 }
 
@@ -68,7 +52,6 @@ impl MediaService {
         Self { backend, config }
     }
 
-    /// Runs until the command receiver closes or the event receiver is dropped.
     pub async fn run(
         self,
         commands: Receiver<MediaCommand>,
@@ -76,10 +59,6 @@ impl MediaService {
     ) {
         let events = events.into();
         let mut backoff = Backoff::new(self.config.retry, seed());
-        // The service polls only while a media view is on screen. When the
-        // panel is closed the watch keeps the model current, and the position
-        // is not shown anyway. The view stays on screen across reconnects, so
-        // this lives outside the connection loop.
         let mut visible = false;
 
         loop {
@@ -141,7 +120,6 @@ impl MediaService {
             // the fast interval forever.
             let mut settle = SETTLE_POLLS;
 
-            // True when the shell is shutting down, false to reconnect.
             let shutdown = loop {
                 tokio::select! {
                     result = commands.recv() => {
@@ -166,9 +144,6 @@ impl MediaService {
                             command => command,
                         };
                         settle = SETTLE_POLLS;
-                        // A dragged slider queues many seeks or volume
-                        // changes. Only the last of a run matters, and the
-                        // player is read once after the whole batch.
                         let mut batch = vec![command];
                         while let Ok(command) = commands.try_recv() {
                             batch.push(command);
@@ -198,8 +173,6 @@ impl MediaService {
                         if event.is_err() {
                             break false;
                         }
-                        // A track change arrives as a burst of signals. Wait
-                        // for the burst to end and read the player once.
                         tokio::time::sleep(WATCH_DEBOUNCE).await;
                         while watch_rx.try_recv().is_ok() {}
                         settle = SETTLE_POLLS;
@@ -261,12 +234,6 @@ impl MediaService {
     }
 }
 
-/// Waits for `duration` while the backend is away. Returns true when the
-/// command channel closed, which means the shell is shutting down.
-///
-/// A visibility change is kept so polling matches the view once the backend
-/// is back. Transport commands are dropped: there is no player to send them
-/// to.
 async fn wait_or_closed(
     commands: &Receiver<MediaCommand>,
     duration: Duration,
@@ -285,9 +252,6 @@ async fn wait_or_closed(
     }
 }
 
-/// Drops the commands a later one in the batch makes pointless: a volume change
-/// followed by another, and a seek followed by another seek on the same
-/// track. The rest keep their order.
 fn coalesce(batch: Vec<MediaCommand>) -> Vec<MediaCommand> {
     let mut kept: Vec<MediaCommand> = Vec::with_capacity(batch.len());
     for command in batch.into_iter().rev() {
@@ -383,12 +347,6 @@ async fn report_unavailable(events: &Emitter<MediaEvent>) -> Result<(), ()> {
     events.send(MediaEvent::Unavailable).await.map_err(|_| ())
 }
 
-/// How often to re-read the player without a signal, or `None` to not poll.
-/// The service polls only while a media view is on screen. A change is
-/// followed by a burst of fast polls because players stage their metadata, and
-/// the steady state is slow because the panel advances the position itself. A
-/// paused player only needs an occasional safety net, and a player that is not
-/// there needs nothing: the watch reports it appearing or changing.
 fn poll_delay(state: &MediaModel, active: Duration, settle: u8, visible: bool) -> Option<Duration> {
     if !visible {
         return None;
@@ -577,8 +535,6 @@ mod tests {
         let (_commands, events) = start(service);
         backend.wait_until_watching().await;
 
-        // No media view is on screen, so the service must not read the player.
-        // The watch reports changes on its own.
         backend.set_model(track("Second")).await;
         let quiet = tokio::time::timeout(Duration::from_millis(100), next_media(&events)).await;
         assert!(quiet.is_err(), "the hidden service polled the player");

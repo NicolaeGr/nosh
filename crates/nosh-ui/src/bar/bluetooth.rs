@@ -1,5 +1,3 @@
-//! The bar Bluetooth icon, shown while a device is connected.
-
 use gtk::prelude::*;
 use gtk4 as gtk;
 use nosh_core::BluetoothModel;

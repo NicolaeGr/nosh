@@ -1,5 +1,3 @@
-//! Session actions through logind for the power menu.
-
 pub mod backend;
 pub mod logind;
 pub mod model;

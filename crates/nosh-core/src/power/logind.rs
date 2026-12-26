@@ -29,7 +29,6 @@ pub async fn display_session(connection: &zbus::Connection) -> Result<String, Ba
         .await
         .map_err(dbus_error)?;
 
-    // The real user id, so the lookup matches the session owner.
     let uid = unsafe { libc::getuid() };
     let user_path: zbus::OwnedObjectPath =
         manager.call("GetUser", &(uid,)).await.map_err(dbus_error)?;
@@ -52,11 +51,9 @@ pub async fn display_session(connection: &zbus::Connection) -> Result<String, Ba
     Ok(session)
 }
 
-/// The answer to a logind `Can*` question.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Capability {
     Yes,
-    /// logind accepts the action only after another authentication step.
     Challenge,
     No,
 }
@@ -141,9 +138,6 @@ impl PowerBackend for LogindBackend {
     }
 
     async fn probe(&self) -> Result<(), BackendError> {
-        // One denied capability does not mean the menu is unusable. Only a
-        // logind that answers nothing disables the actions. Logout is still
-        // tried, since it goes to the session object.
         let mut last = None;
         for method in ["CanPowerOff", "CanReboot", "CanSuspend", "CanHibernate"] {
             match self.can(method).await {
@@ -172,7 +166,6 @@ impl PowerBackend for LogindBackend {
                     capability
                 }
                 Err(error) => {
-                    // One unanswered capability drops one action, not the menu.
                     tracing::warn!(%error, method, "logind did not answer, dropping the action");
                     last_error = Some(error);
                     continue;
@@ -194,7 +187,6 @@ impl PowerBackend for LogindBackend {
             }
         }
 
-        // Logout only needs a session object, which the caller always has.
         supported.push(PowerAction::Logout);
 
         Ok(PowerModel {
@@ -217,7 +209,6 @@ impl PowerBackend for LogindBackend {
 fn dbus_error(error: zbus::Error) -> BackendError {
     if let zbus::Error::MethodError(name, _, _) = &error {
         if let Some(message) = method_error_message(name.as_str()) {
-            // The user-facing text drops the D-Bus details, so they go to the log.
             tracing::debug!(%error, "logind answered with an error");
             return BackendError::Message(message.to_string());
         }
@@ -225,11 +216,6 @@ fn dbus_error(error: zbus::Error) -> BackendError {
     BackendError::Unavailable(error.to_string())
 }
 
-/// The user-facing text for an error name logind or the bus returns.
-///
-/// `None` means logind itself could not be reached, which the caller reports
-/// as an unavailable backend. Any other method error gets its own line, or a
-/// generic one, instead of claiming that logind is missing.
 fn method_error_message(name: &str) -> Option<&'static str> {
     let message = match name {
         "org.freedesktop.DBus.Error.ServiceUnknown"

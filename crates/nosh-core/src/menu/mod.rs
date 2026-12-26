@@ -1,9 +1,3 @@
-//! Generic menus: configuration, sources, search, actions, and the service.
-//!
-//! A menu is one view plus one source. Sources are functions of a query. The
-//! app launcher, a wallpaper picker, a clipboard menu, and a power menu are all
-//! the same engine with different configuration.
-
 pub mod action;
 pub mod config;
 pub mod keys;

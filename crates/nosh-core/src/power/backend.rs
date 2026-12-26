@@ -1,8 +1,3 @@
-//! One implementation of the session actions.
-//!
-//! logind is the only backend. The trait keeps the service testable without a
-//! system bus.
-
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -16,7 +11,6 @@ pub trait PowerBackend: Send + Sync {
 
     async fn probe(&self) -> Result<(), BackendError>;
 
-    /// Reads which actions the system accepts.
     async fn read(&self) -> Result<PowerModel, BackendError>;
 
     /// Sends the action. The call returns when logind accepts it, not when the

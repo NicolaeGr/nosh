@@ -1,5 +1,3 @@
-//! The picture of a notification, for the popup and the centre panel.
-
 use std::path::{Path, PathBuf};
 
 use gtk::gdk;
@@ -23,7 +21,6 @@ enum Source {
 }
 
 impl Source {
-    /// Reads a hint that is a path, a `file://` URI, or an icon name.
     fn parse(value: &str) -> Option<Self> {
         if value.is_empty() {
             return None;
@@ -39,9 +36,6 @@ impl Source {
     }
 }
 
-/// Builds the icon at `pixels` logical pixels. Files are decoded on a worker
-/// thread and appear when they are ready. The second value is true when only
-/// the generic icon was found.
 pub(crate) fn notification_icon(notification: &Notification, pixels: i32) -> (gtk::Image, bool) {
     let image = gtk::Image::new();
     image.set_pixel_size(pixels);
@@ -60,7 +54,6 @@ pub(crate) fn notification_icon(notification: &Notification, pixels: i32) -> (gt
         }
     }
 
-    // The name also stands in while the file loads, or when it is broken.
     let fallback = file.is_none() && name.is_none();
     image.set_icon_name(Some(&name.unwrap_or_else(fallback_icon)));
     if let Some(path) = file {
@@ -69,7 +62,6 @@ pub(crate) fn notification_icon(notification: &Notification, pixels: i32) -> (gt
     (image, fallback)
 }
 
-/// The icon name when the theme has it, also in another letter case.
 pub(crate) fn themed(name: &str) -> Option<String> {
     let theme = gtk::IconTheme::for_display(&gdk::Display::default()?);
     [name.to_string(), name.to_lowercase(), name.to_uppercase()]
@@ -85,7 +77,6 @@ fn fallback_icon() -> String {
 }
 
 fn load(image: &gtk::Image, path: PathBuf, pixels: i32) {
-    // Twice the size stays sharp on a scaled monitor.
     let side = pixels * 2;
     let weak = image.downgrade();
     glib::spawn_future_local(async move {

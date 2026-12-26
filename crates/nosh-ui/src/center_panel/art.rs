@@ -1,5 +1,3 @@
-//! Cover art: finding, loading, and decoding it.
-
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -10,15 +8,12 @@ use nosh_core::MediaModel;
 
 use super::MEDIA_WIDTH;
 
-/// Cover art keeps its own aspect ratio inside this box. The width matches
-/// the media page minus its horizontal padding.
 const ART_MAX_WIDTH: i32 = MEDIA_WIDTH - 2 * 15;
 
 const ART_MAX_HEIGHT: i32 = 168;
 
 const ART_MIN_HEIGHT: i32 = 132;
 
-/// Square placeholder when no player supplies art.
 pub(super) const ART_SQUARE: i32 = 168;
 
 /// The browser art fallback accepts files modified this close to the track
@@ -47,25 +42,17 @@ pub(super) fn is_remote_url(url: &str) -> bool {
     lower.starts_with("https://") || lower.starts_with("http://")
 }
 
-/// Decoded cover art, scaled to the size the panel shows it at.
 pub(super) struct LoadedArt {
     pub(super) texture: gdk::Texture,
     pub(super) width: i32,
     pub(super) height: i32,
 }
 
-/// Where a Firefox-family browser's art may be, for a track without a usable
-/// art URL.
 pub(super) struct BrowserArt {
-    /// The artwork directory, when already known.
     pub(super) dir: Option<PathBuf>,
-    /// Images older than this belong to an earlier track. `None` accepts any.
     pub(super) since: Option<SystemTime>,
 }
 
-/// Loads the art from a local file, then from the browser's artwork
-/// directory. Runs on a worker thread. Also returns the browser directory it
-/// found, so the next load does not search for it again.
 pub(super) fn load_local_art(
     path: Option<PathBuf>,
     browser: Option<BrowserArt>,
@@ -92,8 +79,6 @@ pub(super) fn load_local_art(
     (art, Some(dir))
 }
 
-/// Decodes an image straight to the size the art box shows it at, so a large
-/// cover is never held at full size.
 pub(super) fn decode_art(bytes: &[u8]) -> Option<LoadedArt> {
     use gtk::gdk_pixbuf::prelude::*;
 
@@ -172,7 +157,6 @@ fn newest_image(dir: &Path) -> Option<(SystemTime, PathBuf)> {
     best
 }
 
-/// Fits the cover inside the art box without changing its aspect ratio.
 fn art_size(width: i32, height: i32) -> (i32, i32) {
     if width <= 0 || height <= 0 {
         return (ART_SQUARE, ART_SQUARE);

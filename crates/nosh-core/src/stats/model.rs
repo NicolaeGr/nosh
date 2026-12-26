@@ -1,20 +1,9 @@
-//! CPU and memory percentages as the UI renders them.
-//!
-//! The counters stay in the core. The UI receives two whole percentages in
-//! `0..=100` and maps them to its level classes. A metric that has not been
-//! measured yet is `None`, so the UI never shows a made-up 0%.
-
-/// Aggregate CPU counters from the `cpu` line in `/proc/stat`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CpuTimes {
-    /// `user + nice + system + idle + iowait + irq + softirq + steal`. Guest
-    /// time is already part of `user` and `nice`, so it is not added again.
     pub total: u64,
-    /// `idle + iowait`.
     pub idle: u64,
 }
 
-/// Memory totals from `/proc/meminfo`, in KiB.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MemoryInfo {
     pub total_kib: u64,
@@ -22,7 +11,6 @@ pub struct MemoryInfo {
 }
 
 impl MemoryInfo {
-    /// Used memory as a whole percent, rounded to the nearest.
     pub fn percent(&self) -> u8 {
         if self.total_kib == 0 {
             return 0;
@@ -35,7 +23,6 @@ impl MemoryInfo {
     }
 }
 
-/// The CPU and memory percentages the bar renders, `None` until measured.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SystemStats {
     pub cpu_percent: Option<u8>,
@@ -62,7 +49,6 @@ pub fn cpu_percent(previous: Option<CpuTimes>, current: CpuTimes) -> Option<u8> 
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SystemStatsEvent {
-    /// A fresh CPU and memory sample.
     Changed(SystemStats),
 }
 
@@ -93,9 +79,7 @@ mod tests {
 
     #[test]
     fn cpu_percent_rounds_to_the_nearest_whole_percent() {
-        // 100 total, 49 idle -> 51 percent busy.
         assert_eq!(cpu_percent(Some(sample(0, 0)), sample(100, 49)), Some(51));
-        // 100 total, 50.5 idle -> 49.5 percent busy.
         assert_eq!(cpu_percent(Some(sample(0, 0)), sample(200, 101)), Some(50));
     }
 

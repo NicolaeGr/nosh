@@ -1,5 +1,3 @@
-//! One layer-shell window per open menu, with a virtualized item list.
-
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -27,7 +25,6 @@ pub struct MenuManager {
     styles: HashMap<String, MenuStyle>,
 }
 
-/// A per-menu stylesheet and the text its provider holds.
 struct MenuStyle {
     provider: gtk::CssProvider,
     css: String,
@@ -49,8 +46,6 @@ impl MenuManager {
         self.windows.insert(id, window);
     }
 
-    /// Re-reads `menus.d/<id>.css` so a change reaches the next invocation.
-    /// Rules should be scoped with `.menu-<id>` to avoid changing other menus.
     fn refresh_style(&mut self, id: &str) {
         let Ok(paths) = nosh_core::NoshPaths::from_env() else {
             return;
@@ -73,7 +68,6 @@ impl MenuManager {
         };
 
         if let Some(style) = self.styles.get_mut(id) {
-            // A reload restyles every widget, so an unchanged file is left.
             if style.css != css {
                 style.provider.load_from_data(&css);
                 style.css = css;
@@ -105,12 +99,10 @@ impl MenuManager {
             window.show_error(message);
             window.activating.set(false);
         } else {
-            // A menu that fails before it opens has no window to show it in.
             tracing::warn!(menu = id, message, "a menu without a window failed");
         }
     }
 
-    /// Accepts the next activation after one that kept the menu open.
     pub fn finish_action(&mut self, id: &str) {
         if let Some(window) = self.windows.get(id) {
             window.activating.set(false);
@@ -123,8 +115,6 @@ impl MenuManager {
         }
     }
 
-    /// Destroys every open menu window and returns their ids, so the caller
-    /// can end the matching core sessions.
     pub fn close_all(&mut self) -> Vec<String> {
         self.windows
             .drain()
@@ -142,19 +132,12 @@ struct MenuWindow {
     selection: gtk::SingleSelection,
     entry: gtk::Entry,
     error: gtk::Label,
-    /// The generation of the list in `store`, sent back with an activation
-    /// so the core can tell which list an index belongs to.
     generation: Rc<Cell<u64>>,
-    /// Set while the core answers an activation, so a repeated Enter or a
-    /// second click does not launch the item again.
     activating: Rc<Cell<bool>>,
 }
 
 impl MenuWindow {
     fn new(app: &gtk::Application, id: &str, def: MenuDef, core: Rc<Core>) -> Self {
-        // An exclusive menu holds the keyboard, so a click beside it has to
-        // close it. Its surface covers the output to receive that click, like
-        // the power menu, and the panel takes the configured place inside.
         let full_screen = def.window.keyboard == Keyboard::Exclusive;
 
         let window = gtk::ApplicationWindow::new(app);
@@ -376,7 +359,6 @@ impl MenuWindow {
         self.generation.set(generation);
         let items: Vec<glib::BoxedAnyObject> =
             items.into_iter().map(glib::BoxedAnyObject::new).collect();
-        // One splice is one change for the view, however long the list is.
         self.store.splice(0, self.store.n_items(), &items);
         if self.store.n_items() > 0 {
             self.selection.set_selected(0);
@@ -425,8 +407,6 @@ fn menu_bindings(def: &MenuDef) -> Vec<KeyBinding> {
         .collect()
 }
 
-/// Resolves a config key name against GDK key names. `enter` covers both the
-/// main and keypad Return keys, and `return` covers the main one.
 fn resolve_keys(name: &str) -> Vec<gdk::Key> {
     match name {
         "enter" => vec![gdk::Key::Return, gdk::Key::KP_Enter],
@@ -441,7 +421,6 @@ fn resolve_keys(name: &str) -> Vec<gdk::Key> {
     }
 }
 
-/// Turns `page_up` into `Page_Up` for GDK names that use capitals.
 fn capitalize(name: &str) -> String {
     name.split('_')
         .map(|part| {
@@ -507,7 +486,6 @@ fn handle_key(
     let entry_focused = entry.has_focus();
 
     if matches!(key, gdk::Key::Down | gdk::Key::Tab) && entry_focused {
-        // TabForward starts at the first item, unlike Down.
         view.child_focus(gtk::DirectionType::TabForward);
         return glib::Propagation::Stop;
     }
@@ -529,7 +507,6 @@ fn handle_key(
         return glib::Propagation::Stop;
     }
 
-    // Typing anywhere outside the search bar belongs to the search bar.
     if !entry_focused
         && !state.intersects(
             gdk::ModifierType::CONTROL_MASK
@@ -555,8 +532,6 @@ fn handle_key(
     glib::Propagation::Proceed
 }
 
-/// Keeps the selection on the row that has keyboard focus. The view's own cell
-/// around `row` takes the focus, so the controller goes there.
 fn attach_row_focus(row: &MenuRow, list_item: &gtk::ListItem, selection: &gtk::SingleSelection) {
     let row = row.downgrade();
     let list_item = list_item.downgrade();
@@ -582,8 +557,6 @@ fn attach_row_focus(row: &MenuRow, list_item: &gtk::ListItem, selection: &gtk::S
     });
 }
 
-/// Activates a row on a single click. The views' own single-click mode also
-/// selects on hover, so clicks are handled here instead.
 fn attach_row_click(
     row: &MenuRow,
     list_item: &gtk::ListItem,
@@ -591,7 +564,6 @@ fn attach_row_click(
 ) {
     let click = gtk::GestureClick::new();
     click.set_button(gdk::BUTTON_PRIMARY);
-    // The list item owns the row, so a strong reference would be a cycle.
     let list_item = list_item.downgrade();
     let send = send.clone();
     click.connect_released(move |gesture, presses, _, _| {
@@ -636,7 +608,6 @@ fn delete_before_cursor(entry: &gtk::Entry) {
     }
 }
 
-/// No anchors, or only `center`, centers the surface on the output.
 fn is_anchored(def: &MenuDef, edge: Edge) -> bool {
     def.window.anchors.iter().any(|anchor| {
         matches!(
@@ -649,8 +620,6 @@ fn is_anchored(def: &MenuDef, edge: Edge) -> bool {
     })
 }
 
-/// Places the panel where layer-shell would put a surface with the same
-/// anchors: at one edge, stretched between two, or centered.
 fn panel_align(def: &MenuDef, start: Edge, end: Edge) -> gtk::Align {
     match (is_anchored(def, start), is_anchored(def, end)) {
         (true, true) => gtk::Align::Fill,
@@ -676,8 +645,6 @@ fn close_on_outside_click(
         let (Some(panel), Some(window)) = (panel.upgrade(), gesture.widget()) else {
             return;
         };
-        // A click in a popover, such as the context menu of the search entry,
-        // also passes here. Its surface may reach past the panel.
         let surface = gesture.current_event().and_then(|event| event.surface());
         if surface != window.native().and_then(|native| native.surface()) {
             return;

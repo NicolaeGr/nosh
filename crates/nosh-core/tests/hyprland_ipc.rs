@@ -21,7 +21,6 @@ fn paths(directory: &TempDir) -> HyprlandPaths {
     }
 }
 
-/// Serves one request per connection, matching Hyprland 0.56.
 async fn serve_commands(
     listener: UnixListener,
     requests: Arc<Mutex<Vec<String>>>,
@@ -319,7 +318,6 @@ async fn watch_reads_first_then_refreshes_once_per_burst_and_returns_on_eof() {
     let event_listener = UnixListener::bind(&paths.event_socket).unwrap();
     let backend = HyprlandWorkspaceBackend::new(paths.clone());
     let (mut stream, _) = event_listener.accept().await.unwrap();
-    // Let the reader send `Connected` before the watch subscribes.
     tokio::time::sleep(Duration::from_millis(50)).await;
     let command_server = command_listener(&paths, requests.clone(), 8).await;
 
@@ -374,7 +372,6 @@ async fn a_failed_refresh_keeps_the_watch_running() {
     next_snapshot(&event_rx).await;
     command_server.await.unwrap();
 
-    // The command socket is gone, so this refresh fails.
     stream.write_all(b"workspacev2>>2,2\n").await.unwrap();
     stream.flush().await.unwrap();
     tokio::time::sleep(Duration::from_millis(200)).await;

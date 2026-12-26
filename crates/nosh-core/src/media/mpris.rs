@@ -1,10 +1,3 @@
-//! The MPRIS2 D-Bus backend.
-//!
-//! Every player publishes `org.mpris.MediaPlayer2.<name>`. The backend reads all
-//! of them, watches the bus for player and property changes, and sends
-//! transport commands to the player it reported. No player is not an error, so
-//! the shell starts before any music app does.
-
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::time::Duration;
@@ -27,18 +20,10 @@ pub const PLAYER_INTERFACE: &str = "org.mpris.MediaPlayer2.Player";
 pub const ROOT_INTERFACE: &str = "org.mpris.MediaPlayer2";
 pub const PROPERTIES_INTERFACE: &str = "org.freedesktop.DBus.Properties";
 
-/// How long a player may take to answer one method call. A hung player must
-/// not freeze the media service, so every call on the connection fails after
-/// this long.
 const METHOD_TIMEOUT: Duration = Duration::from_secs(2);
-/// How long reading one player may take in all, as a guard on top of the
-/// per-call timeout.
 const PLAYER_READ_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// Reads and controls MPRIS players over the session bus.
 pub struct MprisBackend {
-    /// The session bus connection, opened on first use and dropped when the
-    /// watch fails, so the next reconnect opens a fresh one.
     connection: Mutex<Option<Connection>>,
     picker: std::sync::Mutex<PlayerPicker>,
 }
@@ -65,12 +50,10 @@ impl MprisBackend {
         Ok(connection)
     }
 
-    /// Forgets a connection that failed, so the next use opens a new one.
     async fn reset_connection(&self) {
         *self.connection.lock().await = None;
     }
 
-    /// Reads every running player. `read` picks the one the shell shows.
     async fn players(&self, connection: &Connection) -> Result<Vec<MediaModel>, BackendError> {
         let dbus = zbus::fdo::DBusProxy::new(connection)
             .await
@@ -80,8 +63,6 @@ impl MprisBackend {
             .await
             .map_err(|error| BackendError::Unavailable(error.to_string()))?;
 
-        // Players are read concurrently, so one slow player delays the read
-        // by at most the timeout instead of once per player.
         let reads = names
             .iter()
             .map(|name| name.as_str())
@@ -197,8 +178,6 @@ impl MediaBackend for MprisBackend {
             }
         }
 
-        // Without a track id only a relative seek works, so read the current
-        // position. One property is enough: the full read is not needed.
         let current: i64 = proxy.get_property("Position").await.map_err(|error| {
             BackendError::Unavailable(format!("the position could not be read: {error}"))
         })?;
@@ -232,7 +211,6 @@ impl MediaBackend for MprisBackend {
     }
 }
 
-/// Reports player changes until the connection fails or `events` closes.
 async fn watch_bus(
     connection: &Connection,
     events: Sender<MediaBackendEvent>,
@@ -361,7 +339,6 @@ async fn get_all(
         .map_err(dbus_error)
 }
 
-/// Turns the MPRIS property maps into the shared model.
 pub fn model_from(
     player: &str,
     root: &HashMap<String, OwnedVariant>,

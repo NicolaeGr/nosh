@@ -1,9 +1,3 @@
-//! Battery state from UPower.
-//!
-//! The core reads the display device and normalizes the percentage to
-//! `0.0..=1.0`. The icon name and the tooltip are computed here so the UI only
-//! copies two fields.
-
 pub mod backend;
 pub mod model;
 pub mod service;

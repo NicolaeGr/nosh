@@ -24,7 +24,6 @@ use crate::session_lock::backend::{SessionLockBackend, SessionLockSignal, SleepI
 
 pub struct LogindSessionLockBackend {
     connection: OnceCell<zbus::Connection>,
-    /// The session the watch resolved, reused for `SetLockedHint`.
     session: Mutex<Option<OwnedObjectPath>>,
 }
 

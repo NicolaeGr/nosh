@@ -7,8 +7,6 @@ use gtk4 as gtk;
 const TIME_FORMAT: &str = "%H:%M";
 const DATE_FORMAT: &str = "%A, %B %e";
 
-/// The clock button and its label. The centre panel measures the label when
-/// the island grows into the clock tab.
 pub struct Clock {
     button: gtk::Button,
     label: gtk::Label,
@@ -40,7 +38,6 @@ impl Clock {
     }
 }
 
-/// The current time in the bar format, used as the collapsed clock text.
 pub fn now_text() -> String {
     glib::DateTime::now_local()
         .and_then(|now| now.format(TIME_FORMAT))
@@ -55,10 +52,6 @@ pub fn now_text() -> String {
 /// text changes, so the extra checks cost a wakeup and nothing more.
 const MAX_WAIT_MS: u64 = 5_000;
 
-/// Waits until the next minute boundary, or `MAX_WAIT_MS` if that is sooner,
-/// instead of ticking every second. The label only shows minutes, and a timer
-/// that fires while the shell is idle is the main reason an otherwise quiet
-/// desktop logs wakeups.
 fn arm(weak: glib::WeakRef<gtk::Label>) {
     let delay = glib::DateTime::now_local()
         .map(|now| delay_ms(now.second(), now.microsecond()))
@@ -72,9 +65,6 @@ fn arm(weak: glib::WeakRef<gtk::Label>) {
     });
 }
 
-/// Milliseconds from `second`.`microsecond` past the minute to just after the
-/// next minute, capped at `MAX_WAIT_MS`. The small margin makes sure the timer
-/// lands in the new minute rather than a moment before it.
 fn delay_ms(second: i32, microsecond: i32) -> u64 {
     const MARGIN_MS: u64 = 20;
     let elapsed = second.clamp(0, 59) as u64 * 1_000 + microsecond.clamp(0, 999_999) as u64 / 1_000;

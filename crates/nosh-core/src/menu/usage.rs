@@ -1,10 +1,3 @@
-//! Launch history used to order the `apps` builtin.
-//!
-//! Each app keeps a short log of launch times. The score sums an exponential
-//! decay over those times, so a handful of recent launches outweighs months of
-//! steady use. A plain frequency counter cannot do that: a new favourite would
-//! need thousands of launches to pass an old one.
-
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -13,16 +6,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-/// The number of launches kept per app. Older launches fall off the end.
 const LOG_LEN: usize = 12;
 
-/// A launch loses half its weight every three days.
 const HALF_LIFE_SECONDS: f64 = 3.0 * 86_400.0;
 
-/// Launches older than this are dropped from the file.
 const MAX_AGE_SECONDS: i64 = 90 * 86_400;
 
-/// The schema version of the usage file.
 const FILE_VERSION: u32 = 1;
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -33,9 +22,6 @@ struct UsageFile {
     apps: BTreeMap<String, Vec<i64>>,
 }
 
-/// Launch history for every app, shared by the service and the source.
-///
-/// `path` is `None` when the store is in-memory only, as in tests.
 #[derive(Debug)]
 pub struct Usage {
     path: Option<PathBuf>,
@@ -46,8 +32,6 @@ pub struct Usage {
 }
 
 impl Usage {
-    /// Loads the usage file. A missing or unreadable file starts an empty
-    /// store, because ranking is not important enough to stop the launcher.
     pub fn load(path: PathBuf, now: i64) -> Self {
         let apps = match std::fs::read_to_string(&path) {
             Ok(text) => match serde_json::from_str::<UsageFile>(&text) {
@@ -79,7 +63,6 @@ impl Usage {
         }
     }
 
-    /// An in-memory store, used by tests and when no path is known.
     pub fn empty() -> Self {
         Self {
             path: None,
@@ -88,7 +71,6 @@ impl Usage {
         }
     }
 
-    /// Records one launch in memory. [`Usage::save`] writes it to the file.
     pub fn record(&self, id: &str, now: i64) {
         if id.is_empty() {
             return;
@@ -106,7 +88,6 @@ impl Usage {
         }
     }
 
-    /// The decayed launch score. Zero means the app has no usable history.
     pub fn score(&self, id: &str, now: i64) -> f64 {
         let Ok(apps) = self.apps.read() else {
             return 0.0;
@@ -117,8 +98,6 @@ impl Usage {
         score_times(times, now)
     }
 
-    /// Writes the history back to its file and waits for the disk, so call it
-    /// on a blocking thread. An in-memory store does nothing.
     pub fn save(&self) {
         let Some(path) = self.path.as_deref() else {
             return;
@@ -192,7 +171,6 @@ fn prune(mut apps: BTreeMap<String, Vec<i64>>, now: i64) -> BTreeMap<String, Vec
     apps
 }
 
-/// Unix seconds. Clock skew backwards yields zero rather than a negative time.
 pub fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

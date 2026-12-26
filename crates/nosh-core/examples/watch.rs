@@ -1,8 +1,3 @@
-//! Prints core events until interrupted.
-//!
-//! Run with:
-//! `cargo run -p nosh-core --example watch`
-
 use nosh_core::Core;
 
 #[tokio::main]

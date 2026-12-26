@@ -67,10 +67,7 @@ type Properties = HashMap<String, OwnedVariant>;
 #[derive(Default)]
 pub struct KdeConnectDbusBackend {
     connection: OnceCell<zbus::Connection>,
-    /// Whether the last read asked for nearby devices.
     nearby: AtomicBool,
-    /// The devices the last read returned. Without nearby devices, signals
-    /// about the others cannot change the model.
     shown: Mutex<HashSet<String>>,
 }
 
@@ -86,7 +83,6 @@ impl KdeConnectDbusBackend {
             .map_err(dbus_error)
     }
 
-    /// Calls the daemon. The caller makes sure it runs.
     async fn call<B, R>(
         &self,
         path: &str,
@@ -166,7 +162,6 @@ impl KdeConnectDbusBackend {
     }
 
     async fn device_ids(&self, nearby: bool) -> Result<Vec<String>, BackendError> {
-        // Arguments: only reachable, only paired.
         let mut ids: Vec<String> = self
             .call(
                 DAEMON_PATH,
@@ -472,7 +467,6 @@ fn match_rules() -> Result<Vec<MatchRule<'static>>, zbus::Error> {
     .collect()
 }
 
-/// What a signal means for the model, if anything.
 fn classify(
     signal: &Message,
     nearby: bool,
@@ -485,8 +479,6 @@ fn classify(
 
     if interface == DAEMON_INTERFACE {
         let changed = match member {
-            // A device that asks to pair shows even while the dropdown is
-            // closed, and its pairing changes are device signals.
             "pairingRequestsChanged" => true,
             "deviceAdded" | "deviceRemoved" => body
                 .deserialize::<(String,)>()
@@ -536,7 +528,6 @@ fn device_path(id: &str) -> String {
     format!("{DEVICES_PATH}{id}")
 }
 
-/// The device id in a device or plugin object path.
 fn device_id(path: &str) -> Option<&str> {
     let rest = path.strip_prefix(DEVICES_PATH)?;
     let id = rest.split('/').next()?;
@@ -566,14 +557,12 @@ fn device_from_properties(id: &str, properties: &Properties) -> KdeConnectDevice
     }
 }
 
-/// Which plugins report values that the read fetches next.
 #[derive(Debug, PartialEq, Eq)]
 struct Reports {
     battery: bool,
     cellular: bool,
 }
 
-/// Marks what the loaded plugins offer.
 fn apply_plugins(
     device: &mut KdeConnectDevice,
     loaded: &[String],
@@ -583,7 +572,6 @@ fn apply_plugins(
     device.can_ring = has(FIND_PLUGIN);
     device.can_send_clipboard = has(CLIPBOARD_PLUGIN);
     device.can_browse = has(SFTP_PLUGIN);
-    // A plugin loads when it is on and both sides support it.
     let switch = |plugin: Plugin| {
         supported
             .iter()
@@ -654,7 +642,6 @@ async fn timed<T>(limit: Duration, call: impl Future<Output = T>) -> Result<T, B
         .map_err(|_| message(NO_ANSWER))
 }
 
-/// A device or plugin object that is not there.
 const GONE: &str = "gone";
 
 fn call_error(error: zbus::Error) -> BackendError {
@@ -690,7 +677,6 @@ fn is_gone(error: &BackendError) -> bool {
     )
 }
 
-/// An action on a device whose plugin is no longer loaded.
 fn not_connected(error: BackendError) -> BackendError {
     if is_gone(&error) {
         message(NOT_CONNECTED)

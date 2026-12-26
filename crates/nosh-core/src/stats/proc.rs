@@ -1,8 +1,3 @@
-//! Reads `/proc/stat` and `/proc/meminfo`.
-//!
-//! The parsers take text so they can be tested without a real proc tree. The
-//! source reads files under a configurable root, which defaults to `/proc`.
-
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
@@ -14,7 +9,6 @@ use crate::stats::model::{CpuTimes, MemoryInfo};
 pub const STAT_PATH: &str = "/proc/stat";
 pub const MEMINFO_PATH: &str = "/proc/meminfo";
 
-/// Reads the two proc files the stats service needs.
 pub struct ProcStatsSource {
     stat_path: PathBuf,
     meminfo_path: PathBuf,
@@ -110,10 +104,6 @@ pub fn parse_cpu_stat(text: &str) -> Result<CpuTimes, String> {
     Ok(CpuTimes { total, idle })
 }
 
-/// Parses `MemTotal` and `MemAvailable`.
-///
-/// When `MemAvailable` is missing, the available value is `MemFree + Buffers +
-/// Cached`.
 pub fn parse_meminfo(text: &str) -> Result<MemoryInfo, String> {
     let mut total = None;
     let mut available = None;
@@ -178,7 +168,6 @@ cpu0 5 2 1 35 3 0 1 1 0 0
 
     #[test]
     fn guest_time_is_not_counted_twice() {
-        // guest and guest_nice are already part of user and nice.
         let text = "cpu  60 15 3 10 2 1 1 8 50 10\n";
         assert_eq!(
             parse_cpu_stat(text),

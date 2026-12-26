@@ -18,20 +18,15 @@ use crate::brightness::model::{
 use crate::brightness::process::{command_exists, run_async};
 use crate::error::BrightnessError;
 
-/// The device root. Tests point this at a temporary directory.
 pub const SYSFS_ROOT: &str = "/sys/class/backlight";
-/// Where the kernel lists the display connectors.
 pub const DRM_ROOT: &str = "/sys/class/drm";
 
-/// The connectors with a display attached, for example `card1-DP-1`. The
-/// kernel keeps the status up to date, so reading it does not touch a display.
 pub async fn connected_outputs(root: &Path) -> BTreeSet<String> {
     let mut connected = BTreeSet::new();
     let Ok(mut entries) = tokio::fs::read_dir(root).await else {
         return connected;
     };
     while let Ok(Some(entry)) = entries.next_entry().await {
-        // The other entries, such as `card1`, have no status file.
         let status = tokio::fs::read_to_string(entry.path().join("status")).await;
         if status.is_ok_and(|status| status.trim() == "connected") {
             connected.insert(entry.file_name().to_string_lossy().into_owned());
@@ -204,8 +199,6 @@ impl BrightnessBackend for SysfsLogindBackend {
                 self.config.root.display()
             ))
         })? {
-            // Every entry under /sys/class/backlight is a symlink into the
-            // device tree, so follow it. A dangling link is skipped.
             let Ok(metadata) = tokio::fs::metadata(entry.path()).await else {
                 continue;
             };
@@ -272,8 +265,6 @@ impl BrightnessBackend for SysfsLogindBackend {
     }
 }
 
-/// Scores internal backlights. Raw devices beat platform and firmware devices.
-/// Common GPU driver names beat ACPI video devices.
 pub fn backlight_score(name: &str, kind: &str) -> i32 {
     let mut score = match kind {
         "raw" => 30,

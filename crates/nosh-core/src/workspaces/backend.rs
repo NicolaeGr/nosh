@@ -5,7 +5,6 @@ use crate::error::BackendError;
 use crate::workspaces::model::WorkspaceCapabilities;
 use crate::workspaces::state::WorkspaceState;
 
-/// A change produced by a running workspace backend.
 #[derive(Debug, Clone)]
 pub enum WorkspaceBackendEvent {
     Snapshot(WorkspaceState),
@@ -26,8 +25,6 @@ pub trait WorkspaceBackend: Send + Sync {
 
     async fn activate(&self, workspace: &str) -> Result<(), BackendError>;
 
-    /// Subscribes to changes, sends a snapshot of the current state, then
-    /// sends updates. Runs until the connection fails or the receiver closes.
     async fn watch(&self, events: Sender<WorkspaceBackendEvent>) -> Result<(), BackendError>;
 }
 

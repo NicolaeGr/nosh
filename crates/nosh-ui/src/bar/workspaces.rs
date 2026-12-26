@@ -43,9 +43,6 @@ impl Workspaces {
         &self.root
     }
 
-    /// Shows the workspaces on `connector`. `focused` marks the workspace
-    /// with keyboard focus; `active` marks the one this monitor shows, so a
-    /// bar on an unfocused monitor still highlights its workspace.
     pub fn render(&self, snapshot: &WorkspaceSnapshot, connector: &str) {
         let mut items: Vec<&WorkspaceModel> = snapshot
             .workspaces

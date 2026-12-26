@@ -1,8 +1,3 @@
-//! Window focus for tray activation.
-//!
-//! A click reads the compositor's client list instead of counting clicks. If a
-//! window matches, focus it; otherwise let the item's `Activate` call launch it.
-
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -14,14 +9,12 @@ use crate::hyprland::json::{HyprClient, HyprWorkspace};
 use crate::paths::HyprlandPaths;
 use crate::tray::model::TrayItemModel;
 
-/// The identity a tray item offers when looking for its window.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WindowHint {
     pub id: String,
     pub title: String,
     pub icon_name: Option<String>,
     pub bus_name: String,
-    /// The process that owns the item's bus name, when it can be read.
     pub pid: Option<u32>,
 }
 
@@ -37,28 +30,13 @@ impl WindowHint {
     }
 }
 
-/// Focuses an existing window for a tray item.
 #[async_trait]
 pub trait WindowFocus: Send + Sync {
-    /// Returns `true` when a window was focused. `false` means the caller falls
-    /// back to `Activate`.
     async fn focus(&self, hint: &WindowHint) -> Result<bool, BackendError>;
 }
 
 pub type WindowFocusRef = Arc<dyn WindowFocus>;
 
-/// Finds the window that belongs to an item.
-///
-/// Tiers, most reliable first. A lower tier always wins, and inside a tier the
-/// most recently focused window is chosen:
-///
-/// 1. The process id that owns the bus name.
-/// 2. The window class equals the item id.
-/// 3. The window class equals the icon name.
-/// 4. The window class equals the last segment of the well-known bus name.
-/// 5. The window title equals the item title.
-///
-/// Hidden and unmapped windows are ignored.
 pub fn pick_window<'a>(clients: &'a [HyprClient], hint: &WindowHint) -> Option<&'a HyprClient> {
     let mut best: Option<(u8, i32, &HyprClient)> = None;
 
@@ -129,7 +107,6 @@ fn on_active_workspace(client: &HyprClient, active: Option<&HyprWorkspace>) -> b
     }
 }
 
-/// Compares two application names, ignoring case and the `.desktop` suffix.
 fn same_app(left: &str, right: &str) -> bool {
     let left = strip_desktop(left.trim());
     let right = strip_desktop(right.trim());
@@ -140,7 +117,6 @@ fn strip_desktop(value: &str) -> &str {
     value.strip_suffix(".desktop").unwrap_or(value)
 }
 
-/// The last segment of a well-known bus name. `:1.42` gives `None`.
 fn bus_app_name(bus_name: &str) -> Option<&str> {
     if bus_name.starts_with(':') {
         return None;
@@ -151,13 +127,11 @@ fn bus_app_name(bus_name: &str) -> Option<&str> {
         .filter(|segment| !segment.is_empty())
 }
 
-/// Focuses a Hyprland client that matches a tray item.
 pub struct HyprlandFocus {
     hypr: Arc<Hyprland>,
 }
 
 impl HyprlandFocus {
-    /// Returns `None` when Hyprland is not the running compositor.
     pub fn detect() -> Result<Option<Self>, PathError> {
         Ok(Hyprland::detect()?.map(Self::with_connection))
     }
@@ -184,8 +158,6 @@ impl HyprlandFocus {
         match self.hypr.dispatch(Dispatch::FocusClient(address)).await {
             Ok(()) => Ok(()),
             Err(first_error) => {
-                // The provider can change after a compositor restart or a config
-                // reload. Detect again once.
                 self.hypr.invalidate_provider().await;
                 self.hypr
                     .dispatch(Dispatch::FocusClient(address))
@@ -204,8 +176,6 @@ impl WindowFocus for HyprlandFocus {
             return Ok(false);
         };
 
-        // A window on another workspace is left to `Activate`, which marks that
-        // workspace urgent. Focusing it here would switch to it.
         let active: Option<HyprWorkspace> = self.hypr.query_json("j/activeworkspace").await.ok();
         if !on_active_workspace(target, active.as_ref()) {
             return Ok(false);

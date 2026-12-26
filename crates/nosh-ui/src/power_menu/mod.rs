@@ -1,11 +1,3 @@
-//! The power menu overlay.
-//!
-//! The flow is one action, one confirmation, then the logind command. The
-//! menu hides as soon as the command is sent. When logind answers `challenge`
-//! for the action, polkit asks for the password through the shell's polkit
-//! prompt, which needs the keyboard the menu would otherwise hold. A failure
-//! of the action the menu sent brings the menu back with the message.
-
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -19,13 +11,9 @@ use nosh_core::{Command, Core, PowerAction, PowerModel};
 const ACTIONS_PAGE: &str = "actions";
 const CONFIRM_PAGE: &str = "confirm";
 
-/// What the menu knows about the logind actions.
 enum Availability {
-    /// logind has not answered yet. Every action stays clickable and logind
-    /// decides when it is sent.
     Unknown,
     Known(PowerModel),
-    /// logind or the system bus is missing. Only Log out is still tried.
     Unavailable,
 }
 
@@ -61,10 +49,7 @@ struct Inner {
     error: gtk::Label,
     confirm: gtk::Button,
     cancel: gtk::Button,
-    /// The action on the confirmation page.
     pending: Cell<Option<PowerAction>>,
-    /// The action sent to logind while the menu is hidden. Only its failure
-    /// brings the menu back; opening or closing the menu forgets it.
     sent: Cell<Option<PowerAction>>,
     availability: RefCell<Availability>,
     lock_handler: RefCell<Option<Rc<dyn Fn()>>>,
@@ -117,8 +102,6 @@ impl PowerMenuWindow {
         let stack = gtk::Stack::new();
         stack.set_transition_type(gtk::StackTransitionType::Crossfade);
         stack.set_transition_duration(180);
-        // Each page sets its own height, so the confirmation does not inherit
-        // the height of the action list and leave empty space below it.
         stack.set_vhomogeneous(false);
         stack.set_hhomogeneous(false);
         stack.add_named(&actions_page, Some(ACTIONS_PAGE));
@@ -128,8 +111,6 @@ impl PowerMenuWindow {
 
         background.append(&card);
 
-        // A vertical box lays its children out from the top. Two expanding
-        // spacers center the card on the output.
         let top = gtk::Box::new(gtk::Orientation::Vertical, 0);
         top.set_vexpand(true);
         let bottom = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -228,9 +209,6 @@ impl PowerMenuWindow {
 
         if let Some(monitor) = &monitor {
             let geometry = monitor.geometry();
-            // A layer surface with four anchors normally fills the output, but
-            // GTK still sizes the child from its own request. The explicit
-            // request keeps the dim backdrop and the vertical centering.
             self.inner
                 .background
                 .set_size_request(geometry.width(), geometry.height());
@@ -243,33 +221,25 @@ impl PowerMenuWindow {
         focus_first(&self.inner);
     }
 
-    /// Hides the menu and forgets a sent action, so a late failure of it does
-    /// not bring the menu back, for example over the lock screen.
     pub fn close(&self) {
         self.inner.sent.set(None);
         close(&self.inner);
     }
 
-    /// Applies the actions that logind accepts on this machine.
     pub fn set_power(&self, model: &PowerModel) {
         *self.inner.availability.borrow_mut() = Availability::Known(model.clone());
         self.render_actions();
     }
 
-    /// Disables the logind actions after logind turned out to be missing.
     pub fn set_unavailable(&self) {
         *self.inner.availability.borrow_mut() = Availability::Unavailable;
         self.render_actions();
     }
 
-    /// Runs when the lock entry is pressed.
     pub fn set_lock_handler(&self, handler: Rc<dyn Fn()>) {
         *self.inner.lock_handler.borrow_mut() = Some(handler);
     }
 
-    /// A logind failure of the action the menu sent reopens the menu on its
-    /// confirmation page, so the user can try again. A failure of any other
-    /// action is not shown on a page it does not belong to; the caller logs it.
     pub fn show_failure(&self, action: PowerAction, message: &str) {
         let inner = &self.inner;
         if inner.sent.get() != Some(action) {
@@ -305,8 +275,6 @@ fn build_actions() -> (gtk::Box, Vec<(PowerAction, gtk::Button)>, gtk::Button) {
     let root = gtk::Box::new(gtk::Orientation::Vertical, 4);
     root.add_css_class("PowerActions");
 
-    // Locking is a shell action, not a logind session action, so it never
-    // depends on the power model.
     let lock = gtk::Button::new();
     lock.add_css_class("PowerAction");
     let lock_row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
@@ -414,11 +382,9 @@ fn begin_confirm(inner: &Rc<Inner>, action: PowerAction) {
         return;
     }
     show_confirm(inner, action);
-    // Cancel takes the focus, so a second Enter never runs the action.
     inner.cancel.grab_focus();
 }
 
-/// Fills the confirmation page for the action and shows it.
 fn show_confirm(inner: &Rc<Inner>, action: PowerAction) {
     inner.pending.set(Some(action));
     inner.action_label.set_text(action.label());
@@ -436,8 +402,6 @@ fn submit(inner: &Rc<Inner>) {
     let Some(action) = inner.pending.get() else {
         return;
     };
-    // The menu gets out of the way so a polkit prompt for the action can take
-    // the keyboard. A failure brings it back through `show_failure`.
     close(inner);
     inner.sent.set(Some(action));
     inner.core.send(Command::Power(action));
@@ -450,7 +414,6 @@ fn show_actions(inner: &Rc<Inner>) {
     focus_first(inner);
 }
 
-/// Focuses Lock, the one entry that loses nothing when Enter is pressed.
 fn focus_first(inner: &Rc<Inner>) {
     inner.lock.grab_focus();
 }

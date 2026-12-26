@@ -1,12 +1,3 @@
-//! Prints the live Hyprland monitor layout and the placement choice for each
-//! notification corner.
-//!
-//! Run with:
-//! `cargo run -p nosh-core --example monitors`
-//!
-//! This example is read-only. It exits cleanly when Hyprland is not the
-//! running compositor.
-
 use nosh_core::hyprland::HyprlandMonitorBackend;
 use nosh_core::monitors::{score, select_monitor, Corner, MonitorBackend, MonitorPolicy};
 

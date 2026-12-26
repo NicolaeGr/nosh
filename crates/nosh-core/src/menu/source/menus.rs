@@ -1,5 +1,3 @@
-//! The `menus` builtin. It lists every menu that is not hidden.
-
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -16,7 +14,6 @@ impl MenusSource {
     pub fn new(env: Arc<SourceEnv>) -> Self {
         let mut entries: Vec<(&String, &MenuDef)> =
             env.menus.iter().filter(|(_, def)| !def.hidden).collect();
-        // The map is in id order, which settles equal titles.
         entries.sort_by_cached_key(|(_, def)| def.title.to_lowercase());
 
         let items = entries

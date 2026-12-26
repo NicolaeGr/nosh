@@ -1,5 +1,3 @@
-//! The notification list of the centre panel.
-
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -13,8 +11,6 @@ use crate::notifications::{format_time, notification_icon, set_body_markup, Noti
 
 const ICON_PIXELS: i32 = 12;
 
-/// The notifications column: a count, a scrolling list grouped by urgency,
-/// and a clear-all action.
 pub(super) struct NotificationsView {
     root: gtk::Box,
     count: gtk::Label,
@@ -83,8 +79,6 @@ impl NotificationsView {
         &self.root
     }
 
-    /// Refreshes once the pending events are handled, so a burst of them
-    /// rebuilds the list once.
     pub(super) fn queue_refresh(self: &Rc<Self>) {
         if self.refresh_queued.replace(true) {
             return;
@@ -158,8 +152,6 @@ fn notification_row(
         Urgency::Normal => {}
     }
 
-    // The icon shares the first line with the sender, so the title and body
-    // keep the full width of the card.
     let header = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     let (icon, _) = notification_icon(notification, ICON_PIXELS);
     icon.add_css_class("CenterPanelNotificationIcon");

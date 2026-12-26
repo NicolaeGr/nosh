@@ -1,18 +1,3 @@
-//! The network service.
-//!
-//! NetworkManager is optional at build time and required for any network
-//! control. A missing service reports the feature as unavailable and retries
-//! with backoff, so the rest of quick settings keeps working.
-//!
-//! Power saving rules:
-//!
-//! - No polling. State arrives from D-Bus signals.
-//! - Signal bursts are debounced into one read.
-//! - The access point list is part of the model only while the network
-//!   dropdown is open. `WifiSetDetails(false)` drops it again.
-//! - `RequestScan` runs only on an explicit `WifiScan`, sent by the dropdown
-//!   open handler and the refresh button.
-
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -30,9 +15,7 @@ use crate::service::{seed, stop_task, wait_or_closed};
 #[derive(Debug, Clone)]
 pub struct NetworkServiceConfig {
     pub retry: RetryPolicy,
-    /// A connection that lasted this long resets the backoff.
     pub stable_connection: Duration,
-    /// Signal bursts inside this window collapse into one read.
     pub debounce: Duration,
     /// How long the scanning flag stays set when NetworkManager sends no
     /// completion signal.
@@ -68,7 +51,6 @@ impl NetworkService {
         Self { backend, config }
     }
 
-    /// Runs until the command receiver closes or the event receiver is dropped.
     pub async fn run(
         self,
         commands: Receiver<NetworkCommand>,
@@ -106,7 +88,6 @@ impl NetworkService {
                 "selected network backend"
             );
 
-            // The overview always loads. Access points wait for the dropdown.
             let state = match self.backend.read(false).await {
                 Ok(model) => model,
                 Err(error) => {
@@ -187,22 +168,17 @@ impl NetworkService {
     }
 }
 
-/// Why a connected session ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Stop {
-    /// The UI is gone: stop for good.
     Closed,
-    /// NetworkManager is gone or unreadable: report and reconnect.
     Lost,
 }
 
-/// The state of one connection to the backend.
 struct Session<'a> {
     backend: &'a NetworkBackendRef,
     config: &'a NetworkServiceConfig,
     events: &'a Emitter<NetworkEvent>,
     state: NetworkModel,
-    /// Whether the model carries the access point list.
     details: bool,
     scanning: bool,
     /// The generation of the running scan. A timeout for an older one is
@@ -224,8 +200,6 @@ impl Session<'_> {
         self.emit(NetworkEvent::OperationFailed(message)).await
     }
 
-    /// Read the state again. `always` emits it even when nothing changed, for
-    /// a control the UI moved ahead of the backend.
     async fn refresh(&mut self, always: bool) -> Result<(), Stop> {
         match self.backend.read(self.details).await {
             Ok(mut model) => {
@@ -257,8 +231,6 @@ impl Session<'_> {
                 if let Err(error) = self.backend.set_wifi_enabled(enabled).await {
                     tracing::warn!(%error, "setting Wi-Fi power failed");
                     self.fail(error.to_string()).await?;
-                    // The switch moved on the click. Nothing else changed, so
-                    // no signal would move it back.
                     self.refresh(true).await?;
                 }
             }
@@ -273,7 +245,6 @@ impl Session<'_> {
                     tracing::warn!(%error, %ssid, "connecting to Wi-Fi failed");
                     self.fail(error.to_string()).await?;
                 }
-                // The connect result arrives through the watch.
             }
             NetworkCommand::WifiDeactivate => {
                 if let Err(error) = self.backend.deactivate_wifi().await {
@@ -294,7 +265,6 @@ impl Session<'_> {
                     tracing::warn!(%error, %interface, "setting a wired interface failed");
                     self.fail(error.to_string()).await?;
                 }
-                // The disable flag is backend state, so refresh now.
                 self.refresh(true).await?;
             }
             NetworkCommand::VpnActivate(uuid) => {
@@ -327,8 +297,6 @@ impl Session<'_> {
         self.scan = self.scan.wrapping_add(1);
         let result = self.backend.scan_wifi().await;
         if !loaded {
-            // Show the access points NetworkManager already knows while the
-            // new scan runs.
             match self.backend.read(true).await {
                 Ok(model) => self.state = model,
                 Err(error) => tracing::warn!(%error, "a network read before a scan failed"),
@@ -340,8 +308,6 @@ impl Session<'_> {
                 self.state.wifi.scanning = true;
                 self.emit(NetworkEvent::ScanStarted).await?;
                 self.emit_changed().await?;
-                // NetworkManager reports the end through LastScan. The timer
-                // covers a version that does not, and a scan that never ends.
                 let timeout = self.config.scan_timeout;
                 let done = self.scan_done.clone();
                 let scan = self.scan;
@@ -365,7 +331,6 @@ impl Session<'_> {
 
     async fn finish_scan(&mut self) -> Result<(), Stop> {
         self.scanning = false;
-        // A late timer for this scan is now stale.
         self.scan = self.scan.wrapping_add(1);
         self.emit(NetworkEvent::ScanFinished).await?;
         self.refresh(true).await
@@ -401,12 +366,9 @@ impl Session<'_> {
                 NetworkBackendEvent::ScanFinished if self.scanning => self.finish_scan().await?,
                 NetworkBackendEvent::ActivationFailed(failure) => {
                     self.emit(NetworkEvent::ActivationFailed(failure)).await?;
-                    // A VPN shows its failure in its row.
                     self.refresh(false).await?;
                 }
                 NetworkBackendEvent::Changed | NetworkBackendEvent::ScanFinished => {
-                    // Collapse a burst of property changes into one read. Other
-                    // events that arrive meanwhile are handled after it.
                     let Some(others) = debounce(watch, self.config.debounce).await else {
                         return Err(Stop::Lost);
                     };
@@ -431,8 +393,6 @@ impl Session<'_> {
     }
 }
 
-/// Wait for the signal burst to settle. Returns the events that are not
-/// plain changes, in order, or `None` when the watch closed.
 async fn debounce(
     events: &Receiver<NetworkBackendEvent>,
     duration: Duration,
@@ -708,7 +668,6 @@ mod tests {
         match next_network(&events).await {
             NetworkEvent::Changed(model) => {
                 assert!(model.wifi.scanning);
-                // The access points NetworkManager already knows show at once.
                 assert_eq!(model.wifi.access_points.len(), 1);
             }
             other => panic!("unexpected event: {other:?}"),
@@ -736,7 +695,6 @@ mod tests {
         ));
         let _ = next_network(&events).await;
 
-        // The scan timeout is 30 s, so only LastScan can end it here.
         backend.push_event(NetworkBackendEvent::ScanFinished).await;
         let finished = tokio::time::timeout(Duration::from_secs(1), async {
             assert!(matches!(
@@ -906,7 +864,6 @@ mod tests {
         backend.push().await;
         backend.push().await;
 
-        // One read after the burst.
         tokio::time::timeout(Duration::from_secs(1), async {
             loop {
                 if backend.details.lock().unwrap().len() > reads_before {

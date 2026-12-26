@@ -1,5 +1,3 @@
-//! Parsing and validation for `menus.toml`.
-
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -9,7 +7,6 @@ use thiserror::Error;
 use super::keys::{MenuKey, TERMINAL_ACTION};
 use super::model::{ActionDef, MenuDef, SourceKind, Template, SCHEMA_VERSION};
 
-/// The file written on first start. It is the only source of the default menus.
 const MENUS_TEMPLATE: &str = include_str!("menus_template.toml");
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -39,7 +36,6 @@ struct MenusFile {
     menu: BTreeMap<String, MenuDef>,
 }
 
-/// Loads one menu file. A missing file yields the built-in template.
 pub fn load_menus(path: &Path) -> Result<MenuConfig, MenuConfigError> {
     match std::fs::read_to_string(path) {
         Ok(text) => parse_menus(&text).map_err(|error| with_path(path, error)),
@@ -151,8 +147,6 @@ pub fn load_menu_config(config_dir: &Path) -> Result<MenuConfig, MenuConfigError
     Ok(config)
 }
 
-/// Prefixes an error with the file it came from. An I/O error already names
-/// the file.
 fn with_path(path: &Path, error: MenuConfigError) -> MenuConfigError {
     match error {
         MenuConfigError::Io { .. } => error,
@@ -207,8 +201,6 @@ pub fn parse_menus(text: &str) -> Result<MenuConfig, MenuConfigError> {
     Ok(MenuConfig { menus: file.menu })
 }
 
-/// The menus that exist without a config file. The template is the single
-/// source of truth so the file on disk and the fallback cannot drift.
 pub fn default_menus() -> MenuConfig {
     parse_menus(MENUS_TEMPLATE).expect("the built-in menu template is valid")
 }

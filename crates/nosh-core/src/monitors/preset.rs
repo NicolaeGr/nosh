@@ -1,8 +1,3 @@
-//! Pure layout presets and target resolution.
-//!
-//! These functions never touch the compositor. They produce a new
-//! [`MonitorLayout`] that the service can hand to a write backend.
-
 use std::str::FromStr;
 
 use crate::error::MonitorError;
@@ -17,7 +12,6 @@ pub enum LayoutPreset {
 }
 
 impl LayoutPreset {
-    /// The default cycle order.
     pub const CYCLE: [Self; 4] = [Self::Extend, Self::Mirror, Self::Single, Self::Panning];
 
     pub fn parse(value: &str) -> Option<Self> {
@@ -57,8 +51,6 @@ impl FromStr for LayoutPreset {
     }
 }
 
-/// Resolves a connector name or a 1-based index in the enabled list sorted by
-/// compositor id.
 pub fn resolve_target<'a>(
     layout: &'a MonitorLayout,
     target: &str,
@@ -92,8 +84,6 @@ pub fn resolve_target<'a>(
         .ok_or_else(|| MonitorError::TargetNotFound(target.to_string()))
 }
 
-/// The default layout: every monitor with a known mode enabled, left to right
-/// by logical width.
 pub fn extend(layout: &MonitorLayout) -> MonitorLayout {
     let mut next = layout.clone();
     enable_all(&mut next);
@@ -101,8 +91,6 @@ pub fn extend(layout: &MonitorLayout) -> MonitorLayout {
     next
 }
 
-/// Extend with scale fixed at 1.0. The service saves the scales it replaces
-/// and restores them on the next other preset.
 pub fn panning(layout: &MonitorLayout) -> MonitorLayout {
     let mut next = layout.clone();
     enable_all(&mut next);
@@ -113,8 +101,6 @@ pub fn panning(layout: &MonitorLayout) -> MonitorLayout {
     next
 }
 
-/// Enables every monitor that has a mode to enable it with, which undoes
-/// `Single`, and clears every mirror.
 fn enable_all(layout: &mut MonitorLayout) {
     for monitor in &mut layout.monitors {
         if monitor.width > 0 && monitor.height > 0 {
@@ -142,10 +128,6 @@ fn lay_out_horizontally(layout: &mut MonitorLayout) {
     }
 }
 
-/// Mirrors the target monitor from the primary, or from another enabled
-/// monitor when the target is the primary. A monitor that is itself a mirror is
-/// never the source, and the primary moves to the source when the target was
-/// the primary.
 pub fn mirror(layout: &MonitorLayout, target: Option<&str>) -> Result<MonitorLayout, MonitorError> {
     let mut next = layout.clone();
     let target = match target {
@@ -181,7 +163,6 @@ pub fn mirror(layout: &MonitorLayout, target: Option<&str>) -> Result<MonitorLay
 
     let source_connector = source.connector().to_string();
     let source_position = (source.x, source.y);
-    // Monitors that mirrored the target follow it to the new source.
     for monitor in &mut next.monitors {
         if monitor.mirror_of.as_deref() == Some(target_connector.as_str()) {
             monitor.mirror_of = Some(source_connector.clone());
@@ -200,7 +181,6 @@ pub fn mirror(layout: &MonitorLayout, target: Option<&str>) -> Result<MonitorLay
     Ok(next)
 }
 
-/// Disables every monitor except the target.
 pub fn single(layout: &MonitorLayout, target: Option<&str>) -> Result<MonitorLayout, MonitorError> {
     let mut next = layout.clone();
     let target_connector = match target {
@@ -232,7 +212,6 @@ pub fn single(layout: &MonitorLayout, target: Option<&str>) -> Result<MonitorLay
     Ok(next)
 }
 
-/// Applies a preset. `Extend` and `Panning` ignore the target.
 pub fn preset_layout(
     layout: &MonitorLayout,
     preset: LayoutPreset,

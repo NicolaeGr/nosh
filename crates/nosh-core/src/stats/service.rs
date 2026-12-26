@@ -23,7 +23,6 @@ use std::convert::Infallible;
 /// The sampling interval used by the Vala widget.
 pub const DEFAULT_INTERVAL: Duration = Duration::from_millis(3000);
 
-/// The wait before the second CPU sample, which gives the first percentage.
 const BASELINE_INTERVAL: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone)]
@@ -57,7 +56,6 @@ impl SystemStatsService {
         Self { source, config }
     }
 
-    /// Runs until the command receiver closes or the event receiver is dropped.
     pub async fn run(
         self,
         commands: Receiver<Infallible>,
@@ -104,12 +102,10 @@ impl Sampler {
         }
     }
 
-    /// True while the CPU has a baseline but no percentage yet.
     fn awaits_cpu_delta(&self) -> bool {
         self.previous_cpu.is_some() && self.stats.cpu_percent.is_none()
     }
 
-    /// Reads both sources and returns the stats when a value changed.
     async fn sample(&mut self) -> Option<SystemStats> {
         let mut next = self.stats;
 
@@ -289,8 +285,6 @@ mod tests {
         }
     }
 
-    /// Fails when a stats update arrives before the timeout. Other events, such
-    /// as the startup snapshot, are ignored.
     async fn expect_no_stats(events: &async_channel::Receiver<Event>, duration: Duration) {
         let deadline = tokio::time::Instant::now() + duration;
 
@@ -383,7 +377,6 @@ mod tests {
 
         assert_eq!(next_stats(&events).await.cpu_percent, None);
         assert_eq!(next_stats(&events).await.cpu_percent, Some(80));
-        // The reset sample keeps 80 and sends nothing; the next one gives 60.
         assert_eq!(next_stats(&events).await.cpu_percent, Some(60));
     }
 

@@ -1,5 +1,3 @@
-//! Workspace models, backend resolution, and the workspace service.
-
 pub mod backend;
 pub mod model;
 pub mod resolver;

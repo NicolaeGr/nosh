@@ -1,8 +1,3 @@
-//! Process helpers for the brightness backends.
-//!
-//! DDC/CI calls run on a blocking task, so this module provides a blocking
-//! runner with a timeout and the async runner used by the internal fallbacks.
-
 use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
@@ -10,7 +5,6 @@ use std::time::{Duration, Instant};
 
 use crate::error::BrightnessError;
 
-/// Whether a binary can be found on `PATH`.
 pub fn command_exists(binary: &str) -> bool {
     if binary.contains('/') {
         return std::path::Path::new(binary).is_file();
@@ -38,7 +32,6 @@ impl GroupKill {
         if let Some(pgid) = self.pgid.take() {
             if pgid > 0 {
                 // SAFETY: killpg only sends a signal; the group was created
-                // for this command by process_group(0).
                 unsafe {
                     libc::killpg(pgid, libc::SIGKILL);
                 }
@@ -127,7 +120,6 @@ pub fn run_blocking(
 
     match outcome {
         Ok(status) => {
-            // Anything left in the group would hold the pipes open.
             group.kill();
             let stdout = stdout.join().unwrap_or_default();
             let stderr = stderr.join().unwrap_or_default();
@@ -144,10 +136,6 @@ pub fn run_blocking(
     }
 }
 
-/// Async variant used by the command and brightnessctl backends.
-///
-/// The command runs in its own process group, which is killed on a timeout
-/// or when the future is dropped.
 pub async fn run_async(
     binary: &str,
     arguments: &[&str],

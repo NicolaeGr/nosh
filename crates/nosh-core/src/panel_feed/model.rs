@@ -1,45 +1,30 @@
-//! The panel feed protocol: what a feed script prints, and its config.
-
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 
-/// More cards than this are dropped. The panel shows fewer still.
 pub const MAX_CARDS: usize = 8;
-/// History points kept per card, newest first when trimming.
 pub const MAX_POINTS: usize = 4096;
-/// Characters kept from any text field.
 const MAX_TEXT_CHARS: usize = 64;
-/// The graph span when the script names none.
 pub const DEFAULT_WINDOW: Duration = Duration::from_secs(60 * 60);
 const MIN_WINDOW: Duration = Duration::from_secs(60);
 const MAX_WINDOW: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
-/// One complete state of the feed. Each line the script prints replaces the
-/// previous snapshot as a whole.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FeedSnapshot {
-    /// The section heading. `None` hides the heading.
     pub title: Option<String>,
-    /// Shown instead of the cards when there are none.
     pub message: Option<String>,
-    /// Appended to the graph's axis labels, for example `°`.
     pub unit: String,
-    /// How far back the graph reaches, ending at now.
     pub window: Duration,
     pub cards: Vec<FeedCard>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct FeedCard {
-    /// Keeps the selection across snapshots. Defaults to the label.
     pub id: String,
     pub label: String,
-    /// Already formatted by the script, for example `19.7°`.
     pub value: String,
     pub tooltip: Option<String>,
-    /// Oldest first. A card without history shows no graph.
     pub history: Vec<FeedPoint>,
 }
 
@@ -57,7 +42,6 @@ struct RawSnapshot {
     message: Option<String>,
     #[serde(default)]
     unit: Option<String>,
-    /// Seconds.
     #[serde(default)]
     window: Option<f64>,
     #[serde(default)]
@@ -72,12 +56,10 @@ struct RawCard {
     value: Scalar,
     #[serde(default)]
     tooltip: Option<String>,
-    /// `[unix seconds, value]` pairs.
     #[serde(default)]
     history: Vec<(f64, f64)>,
 }
 
-/// `jq` and friends print ids and values as numbers as often as strings.
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum Scalar {
@@ -94,8 +76,6 @@ impl Scalar {
     }
 }
 
-/// Parses one line of script output. Unknown fields are ignored, so a newer
-/// script still works with an older shell.
 pub fn parse_snapshot(line: &str) -> Result<FeedSnapshot, String> {
     let raw: RawSnapshot = serde_json::from_str(line).map_err(|error| error.to_string())?;
 
@@ -143,7 +123,6 @@ fn points(raw: Vec<(f64, f64)>) -> Vec<FeedPoint> {
         .into_iter()
         .filter(|(_, value)| value.is_finite())
         .filter_map(|(at, value)| {
-            // A point that does not fit a `SystemTime` is dropped, not a panic.
             let offset = Duration::try_from_secs_f64(at).ok()?;
             Some(FeedPoint {
                 at: UNIX_EPOCH.checked_add(offset)?,
@@ -158,7 +137,6 @@ fn points(raw: Vec<(f64, f64)>) -> Vec<FeedPoint> {
     points
 }
 
-/// Drops control characters and caps the length.
 fn clean(text: &str) -> String {
     text.trim()
         .chars()
@@ -167,12 +145,9 @@ fn clean(text: &str) -> String {
         .collect()
 }
 
-/// The `[panel_feed]` section of `config.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PanelFeedConfig {
-    /// The script and its arguments. `None` turns the feed off.
     pub command: Option<Vec<String>>,
-    /// The script runs here, and a relative program path resolves here.
     pub working_dir: Option<PathBuf>,
 }
 
@@ -188,8 +163,6 @@ struct FeedSection {
     command: Vec<String>,
 }
 
-/// Reads `[panel_feed]` from `config.toml` in `config_dir`. A missing file or
-/// section turns the feed off. Other sections are left to other readers.
 pub fn load_panel_feed_config(config_dir: &Path) -> Result<PanelFeedConfig, String> {
     let path = config_dir.join("config.toml");
     let text = match std::fs::read_to_string(&path) {
@@ -221,8 +194,6 @@ pub fn parse_panel_feed_config(text: &str, config_dir: &Path) -> Result<PanelFee
     })
 }
 
-/// `~/` expands to the home directory, a path with a slash is relative to
-/// `working_dir`, and a bare name is looked up on `PATH` when spawned.
 pub fn resolve_program(program: &str, working_dir: Option<&Path>, home: Option<&Path>) -> PathBuf {
     if let (Some(rest), Some(home)) = (program.strip_prefix("~/"), home) {
         return home.join(rest);
@@ -234,8 +205,6 @@ pub fn resolve_program(program: &str, working_dir: Option<&Path>, home: Option<&
     }
 }
 
-/// A command for the panel feed. Forwarded to the script as `open` and
-/// `close`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PanelFeedCommand {
     Opened,
@@ -244,9 +213,7 @@ pub enum PanelFeedCommand {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum PanelFeedEvent {
-    /// The script's latest output.
     Snapshot(FeedSnapshot),
-    /// The script is not running. Sent only when a feed is configured.
     Unavailable,
 }
 
@@ -301,7 +268,6 @@ mod tests {
     fn bad_input_is_an_error() {
         assert!(parse_snapshot("not json").is_err());
         assert!(parse_snapshot(r#"{"cards":[{"value":"1"}]}"#).is_err());
-        // serde_json refuses numbers outside f64 instead of making infinity.
         assert!(
             parse_snapshot(r#"{"cards":[{"label":"a","value":1,"history":[[1,1e400]]}]}"#).is_err()
         );
@@ -335,7 +301,6 @@ mod tests {
         assert_eq!(snapshot.cards[0].label.chars().count(), MAX_TEXT_CHARS);
         assert!(!snapshot.cards[0].label.contains('\u{7}'));
         assert_eq!(snapshot.window, MAX_WINDOW);
-        // A negative time is dropped.
         assert_eq!(
             snapshot.cards[0].history,
             vec![FeedPoint {

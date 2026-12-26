@@ -1,9 +1,3 @@
-//! User-configured command backends.
-//!
-//! A command device covers a monitor DDC cannot reach or a compositor-specific
-//! brightness tool. Only an integer percentage is substituted into the set
-//! command.
-
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -15,7 +9,6 @@ use crate::brightness::model::{
 use crate::brightness::process::{command_exists, run_async};
 use crate::error::BrightnessError;
 
-/// One `[[brightness.device]]` entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandDeviceConfig {
     pub name: String,
@@ -144,14 +137,11 @@ impl BrightnessBackend for CommandBackend {
     }
 }
 
-/// Replaces `{value}` with a rounded integer percentage.
 pub fn substitute_percent(template: &str, percent: f64) -> String {
     let value = clamp_percent(percent).round() as i64;
     template.replace("{value}", &value.to_string())
 }
 
-/// Reads the first number in command output. `light -G` prints `50.00`, and
-/// some scripts print `50%`.
 pub fn parse_percent_output(output: &str) -> Option<f64> {
     for token in output.split_whitespace() {
         let token = token.trim_end_matches('%');

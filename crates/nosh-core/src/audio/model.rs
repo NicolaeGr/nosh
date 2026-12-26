@@ -1,19 +1,12 @@
-//! Audio endpoints and volume rules.
-
 use crate::origin::ChangeOrigin;
 
-/// The maximum output volume, including amplification.
 pub const MAX_VOLUME: f64 = 1.5;
-/// The maximum input volume. Microphones are not amplified.
 pub const MAX_SOURCE_VOLUME: f64 = 1.0;
-/// One keyboard or scroll step.
 pub const VOLUME_STEP: f64 = 0.05;
 /// The bar stops scrolling up here. The slider and command line can go higher.
 pub const BAR_MAX_VOLUME: f64 = 1.0;
-/// A difference smaller than this is not reported as a change.
 pub const VOLUME_EPSILON: f64 = 0.0005;
 
-/// Which device list an endpoint belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EndpointKind {
     Sink,
@@ -41,14 +34,12 @@ pub struct AudioEndpoint {
     pub id: u32,
     pub name: String,
     pub description: String,
-    /// `0.0..=1.5` for output, `0.0..=1.0` for input.
     pub volume: f64,
     pub muted: bool,
     pub icon_name: String,
     pub is_default: bool,
 }
 
-/// The complete audio state the UI renders.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct AudioModel {
     pub default_sink: Option<AudioEndpoint>,
@@ -92,14 +83,11 @@ impl AudioModel {
         }
     }
 
-    /// Clamps a requested value for the endpoint kind and rounds it so repeated
-    /// steps do not drift.
     pub fn clamped_volume(kind: EndpointKind, volume: f64) -> f64 {
         round_volume(volume.clamp(0.0, kind.max_volume()))
     }
 }
 
-/// The icon for a volume level.
 pub fn volume_icon(kind: EndpointKind, volume: f64, muted: bool) -> &'static str {
     let step = if muted || volume <= 0.0 {
         0
@@ -127,8 +115,6 @@ pub fn volume_icon(kind: EndpointKind, volume: f64, muted: bool) -> &'static str
     }
 }
 
-/// Returns the next volume for a bar scroll, or `None` when scrolling up would
-/// pass the bar limit.
 pub fn bar_step_volume(current: f64, delta: f64) -> Option<f64> {
     if delta > 0.0 {
         if current >= BAR_MAX_VOLUME {
@@ -145,7 +131,6 @@ pub fn round_volume(volume: f64) -> f64 {
     (volume * 1000.0).round() / 1000.0
 }
 
-/// A command for the audio service.
 #[derive(Debug, Clone, PartialEq)]
 pub enum AudioCommand {
     SetVolume(f64),
@@ -173,7 +158,6 @@ pub enum AudioCommand {
 
 #[derive(Debug, Clone)]
 pub enum AudioEvent {
-    /// Fresh state after startup or a backend reconnect.
     Snapshot(AudioModel),
     VolumeChanged {
         kind: EndpointKind,
@@ -192,9 +176,7 @@ pub enum AudioEvent {
         kind: EndpointKind,
         endpoint: AudioEndpoint,
     },
-    /// A write was rejected or could not be delivered.
     WriteFailed(String),
-    /// A read failed after a change notification.
     ReadFailed(String),
     BackendChanged {
         backend: &'static str,

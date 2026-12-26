@@ -1,12 +1,3 @@
-//! Action argument expansion and process launching.
-//!
-//! Actions are argv lists, never shell strings. When a shell is genuinely
-//! needed, write the shell out explicitly: `["sh", "-c", "script \"$1\"", "sh",
-//! "{item.path}"]`.
-//!
-//! `spawn_action` tries UWSM, then a systemd user scope, then a direct detached
-//! spawn. A wrapper that cannot start falls through to the next step.
-
 use std::io;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -61,7 +52,6 @@ fn push_token(output: &mut String, token: &str, item: &MenuItem, query: &str) {
     output.push('}');
 }
 
-/// A wrapper that starts the action inside the session manager.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Launcher {
     Uwsm,
@@ -69,7 +59,6 @@ enum Launcher {
 }
 
 impl Launcher {
-    /// The wrapper program and its leading arguments. The action argv follows.
     fn wrapper(self) -> (&'static str, &'static [&'static str]) {
         match self {
             Self::Uwsm => ("uwsm", &["app", "-t", "service", "--"]),
@@ -147,16 +136,12 @@ fn session_launchers(mode: LaunchMode) -> Vec<Launcher> {
     launchers
 }
 
-/// UWSM exports these variables for the compositor plugins. Their presence means
-/// the graphical session runs under UWSM.
 fn uwsm_session() -> bool {
     ["UWSM_WAIT_VARNAMES", "UWSM_FINALIZE_VARNAMES"]
         .iter()
         .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
 }
 
-/// A reachable systemd user manager has a private socket in the runtime
-/// directory. Without it, `systemd-run --user` fails immediately.
 fn systemd_user_manager() -> bool {
     std::env::var_os("XDG_RUNTIME_DIR")
         .map(|dir| Path::new(&dir).join("systemd/private").exists())

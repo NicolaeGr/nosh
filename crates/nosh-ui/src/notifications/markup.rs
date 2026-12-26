@@ -20,8 +20,6 @@ pub(crate) fn set_body_markup(label: &gtk::Label, body: &str) {
     }
 }
 
-/// Pango itself does not know `<a>`; only `GtkLabel` does. This removes the
-/// links for the check above.
 fn strip_links(markup: &str) -> String {
     let mut out = String::with_capacity(markup.len());
     let mut rest = markup;
@@ -40,11 +38,9 @@ struct Tag<'a> {
     name: String,
     closing: bool,
     attributes: &'a str,
-    /// The bytes the tag takes, with both angle brackets.
     len: usize,
 }
 
-/// Converts a body to markup with balanced, known tags and escaped text.
 fn to_pango(body: &str) -> String {
     let mut out = String::with_capacity(body.len());
     let mut open: Vec<&'static str> = Vec::new();
@@ -104,12 +100,10 @@ fn apply_tag(tag: &Tag, open: &mut Vec<&'static str>, out: &mut String) {
             }
             return;
         }
-        // An unknown tag goes, and its text stays.
         _ => return,
     };
 
     if tag.closing {
-        // Closes what was opened inside it too, so tags never overlap.
         if let Some(position) = open.iter().rposition(|item| *item == name) {
             for name in open.drain(position..).rev() {
                 close_tag(name, out);
@@ -144,8 +138,6 @@ fn is_safe_link(target: &str) -> bool {
     LINK_SCHEMES.iter().any(|scheme| lower.starts_with(scheme))
 }
 
-/// Reads the tag at the start of `input`, which begins with `<`. `None` means
-/// the bracket is plain text.
 fn parse_tag(input: &str) -> Option<Tag<'_>> {
     let end = tag_end(input)?;
     let inner = &input[1..end];
@@ -168,7 +160,6 @@ fn parse_tag(input: &str) -> Option<Tag<'_>> {
     })
 }
 
-/// The position of the `>` that ends the tag, outside of quotes.
 fn tag_end(input: &str) -> Option<usize> {
     let mut quote = None;
     for (index, ch) in input.char_indices().skip(1) {
@@ -184,7 +175,6 @@ fn tag_end(input: &str) -> Option<usize> {
     None
 }
 
-/// The value of a quoted attribute.
 fn attribute<'a>(attributes: &'a str, name: &str) -> Option<&'a str> {
     let mut rest = attributes;
     loop {
@@ -200,7 +190,6 @@ fn attribute<'a>(attributes: &'a str, name: &str) -> Option<&'a str> {
     }
 }
 
-/// The length of the entity at the start of `input`, or 1 for a bare `&`.
 fn entity_len(input: &str) -> usize {
     const NAMED: [&str; 6] = ["&amp;", "&lt;", "&gt;", "&quot;", "&apos;", "&nbsp;"];
     if let Some(entity) = NAMED.iter().find(|entity| input.starts_with(**entity)) {
@@ -230,7 +219,6 @@ fn escape(text: &str) -> String {
     glib::markup_escape_text(text).to_string()
 }
 
-/// Escapes a value that may already hold entities.
 fn escape_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;

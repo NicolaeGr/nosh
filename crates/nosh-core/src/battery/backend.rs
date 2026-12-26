@@ -1,8 +1,3 @@
-//! One implementation of battery reading and watching.
-//!
-//! UPower is the only backend. The trait and candidate list keep the service
-//! testable without a system bus.
-
 use std::sync::Arc;
 
 use async_channel::Sender;
@@ -11,21 +6,16 @@ use async_trait::async_trait;
 use crate::battery::model::BatteryProperties;
 use crate::error::BackendError;
 
-/// A change reported by a running backend.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BatteryBackendEvent {
     /// The watch is subscribed to changes. Sent once, before any other event,
     /// so the service reads its first snapshot without a gap in which a change
     /// could be lost.
     Ready,
-    /// One of the display device properties changed.
     Changed,
-    /// The service that owns the device came back. The next read is a fresh
-    /// snapshot, not an incremental change.
     Reconnected,
 }
 
-/// Reads the display device and reports changes.
 #[async_trait]
 pub trait BatteryBackend: Send + Sync {
     fn name(&self) -> &'static str;
@@ -35,8 +25,6 @@ pub trait BatteryBackend: Send + Sync {
 
     async fn read(&self) -> Result<BatteryProperties, BackendError>;
 
-    /// Subscribes, sends [`BatteryBackendEvent::Ready`], then runs until the
-    /// properties stream ends or the receiver closes.
     async fn watch(&self, events: Sender<BatteryBackendEvent>) -> Result<(), BackendError>;
 }
 
@@ -71,7 +59,6 @@ pub struct ResolvedBattery {
     pub name: &'static str,
 }
 
-/// Tries battery candidates in order and returns the first that probes.
 pub async fn resolve_battery(
     feature: &'static str,
     candidates: Vec<BatteryCandidate>,

@@ -1,5 +1,3 @@
-//! The menu service. It owns menu definitions, sources, and request state.
-
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::sync::Arc;
@@ -17,10 +15,8 @@ use crate::menu::source::{menu_source, MenuSource, SourceEnv, SourceError};
 use crate::menu::MenuCommand;
 use crate::paths::NoshPaths;
 
-/// Events the menu service publishes.
 #[derive(Debug, Clone)]
 pub enum MenuEvent {
-    /// The menu exists and its definition is complete.
     Opened {
         id: String,
         menu: Box<MenuDef>,
@@ -33,7 +29,6 @@ pub enum MenuEvent {
         generation: u64,
         items: Vec<MenuItem>,
     },
-    /// The source failed. Previous results remain valid.
     Failed {
         id: String,
         message: String,
@@ -53,18 +48,12 @@ pub enum MenuEvent {
 
 #[derive(Debug, Clone, Default)]
 pub struct MenuServiceConfig {
-    /// The loaded menus. `None` uses the built-in ones. An empty map is a
-    /// config that defines no menus.
     pub menus: Option<BTreeMap<String, MenuDef>>,
-    /// Where the config and the launch history live. `None` touches no files
-    /// of either.
     pub paths: Option<NoshPaths>,
 }
 
 pub struct MenuService {
     menus: BTreeMap<String, MenuDef>,
-    /// The config directory to re-read on every open. `None` keeps the menus
-    /// handed to `new`, which tests and embedders rely on.
     config_dir: Option<std::path::PathBuf>,
     env: Arc<SourceEnv>,
     sessions: HashMap<String, Session>,
@@ -73,18 +62,13 @@ pub struct MenuService {
 struct Session {
     def: MenuDef,
     source: Arc<dyn MenuSource>,
-    client_cache: Option<SearchIndex>,
-    /// The generation of the running client-search load, if one runs.
+    client_cache: Option<Arc<SearchIndex>>,
     loading: Option<u64>,
-    /// The list last sent to the UI and its generation.
     last_results: Vec<MenuItem>,
     shown_generation: u64,
     query: String,
-    /// The newest request.
     generation: u64,
-    /// The newest request that was answered, with results or a failure.
     settled_generation: u64,
-    /// An activation of the top item that waits for the newest results.
     pending: Option<PendingActivation>,
     task: Option<JoinHandle<()>>,
 }
@@ -94,7 +78,6 @@ impl Session {
         self.settled_generation == self.generation
     }
 
-    /// Records a list as shown and answers the newest request with it.
     fn show(&mut self, id: String, items: Vec<MenuItem>, events: &Emitter<MenuEvent>) {
         self.last_results = items.clone();
         self.shown_generation = self.generation;
@@ -118,11 +101,23 @@ struct PendingActivation {
 struct Completion {
     id: String,
     generation: u64,
-    result: Result<Vec<MenuItem>, SourceError>,
+    result: Result<Loaded, SourceError>,
 }
 
-/// The outcome of a launch, sent back from the thread that ran it. The launch
-/// blocks while a wrapper reports a setup error, so it stays off the run loop.
+enum Loaded {
+    Items(Vec<MenuItem>),
+    Index(Arc<SearchIndex>),
+}
+
+enum QueryRequest {
+    LoadAll,
+    Query {
+        query: String,
+        limit: usize,
+        debounce_ms: Option<u64>,
+    },
+}
+
 struct Activation {
     id: String,
     after: After,
@@ -274,13 +269,22 @@ impl MenuService {
         };
 
         let generation = 1;
-        let loading = (def.source.resolved_search() == SearchMode::Client).then_some(generation);
+        let client = def.source.resolved_search() == SearchMode::Client;
+        let loading = client.then_some(generation);
+        let request = if client {
+            QueryRequest::LoadAll
+        } else {
+            QueryRequest::Query {
+                query: String::new(),
+                limit: def.source.resolved_limit(),
+                debounce_ms: None,
+            }
+        };
         let task = spawn_task(
             &id,
             generation,
-            String::new(),
+            request,
             Arc::clone(&source),
-            None,
             completions.clone(),
         );
 
@@ -325,6 +329,7 @@ impl MenuService {
         session.generation += 1;
         let generation = session.generation;
 
+        let limit = session.def.source.resolved_limit();
         match session.def.source.resolved_search() {
             SearchMode::Client => {
                 let Some(cache) = session.client_cache.as_ref() else {
@@ -332,7 +337,6 @@ impl MenuService {
                     // against the newest query.
                     return;
                 };
-                let limit = session.def.source.resolved_limit();
                 let items = cache.search(&query, limit);
                 session.show(id, items, events);
             }
@@ -343,9 +347,12 @@ impl MenuService {
                 session.task = Some(spawn_task(
                     &id,
                     generation,
-                    query,
+                    QueryRequest::Query {
+                        query,
+                        limit,
+                        debounce_ms: Some(session.def.source.resolved_debounce_ms()),
+                    },
                     Arc::clone(&session.source),
-                    Some(session.def.source.resolved_debounce_ms()),
                     completions.clone(),
                 ));
             }
@@ -377,25 +384,34 @@ impl MenuService {
 
         let id = completion.id;
         match completion.result {
-            Ok(mut items) => {
+            Ok(loaded) => {
                 let limit = session.def.source.resolved_limit();
-                dedupe_ids(&mut items);
                 let items = if client {
+                    let index = match loaded {
+                        Loaded::Index(index) => index,
+                        Loaded::Items(mut items) => {
+                            dedupe_ids(&mut items);
+                            Arc::new(SearchIndex::new(items))
+                        }
+                    };
                     // The cache keeps every item so a search can reach past
                     // the limit. Only the filtered list sent to the UI is
                     // capped.
-                    let index = SearchIndex::new(items);
                     let found = index.search(&session.query, limit);
                     session.client_cache = Some(index);
                     found
                 } else {
+                    let mut items = match loaded {
+                        Loaded::Items(items) => items,
+                        Loaded::Index(index) => index.items().to_vec(),
+                    };
+                    dedupe_ids(&mut items);
                     items.truncate(limit);
                     items
                 };
                 session.show(id.clone(), items, events);
             }
             Err(error) => {
-                // The previous results stay on screen and stay valid.
                 session.settled_generation = session.generation;
                 emit(
                     events,
@@ -405,7 +421,6 @@ impl MenuService {
                     },
                 );
                 if session.last_results.is_empty() {
-                    // Nothing to launch. The failure already told the UI.
                     session.pending = None;
                 }
             }
@@ -434,19 +449,22 @@ impl MenuService {
         session.source.reset();
 
         let generation = session.generation;
-        let query = match session.def.source.resolved_search() {
+        let request = match session.def.source.resolved_search() {
             SearchMode::Client => {
                 session.loading = Some(generation);
-                String::new()
+                QueryRequest::LoadAll
             }
-            SearchMode::Source => session.query.clone(),
+            SearchMode::Source => QueryRequest::Query {
+                query: session.query.clone(),
+                limit: session.def.source.resolved_limit(),
+                debounce_ms: None,
+            },
         };
         session.task = Some(spawn_task(
             &id,
             generation,
-            query,
+            request,
             Arc::clone(&session.source),
-            None,
             completions.clone(),
         ));
     }
@@ -613,17 +631,29 @@ impl MenuService {
 fn spawn_task(
     id: &str,
     generation: u64,
-    query: String,
+    request: QueryRequest,
     source: Arc<dyn MenuSource>,
-    debounce_ms: Option<u64>,
     completions: Sender<Completion>,
 ) -> JoinHandle<()> {
     let id = id.to_string();
     tokio::spawn(async move {
-        if let Some(debounce_ms) = debounce_ms {
-            tokio::time::sleep(Duration::from_millis(debounce_ms)).await;
-        }
-        let result = source.query(&query).await;
+        let result = match request {
+            QueryRequest::LoadAll => match source.shared_index().await {
+                Ok(Some(index)) => Ok(Loaded::Index(index)),
+                Ok(None) => source.query("").await.map(Loaded::Items),
+                Err(error) => Err(error),
+            },
+            QueryRequest::Query {
+                query,
+                limit,
+                debounce_ms,
+            } => {
+                if let Some(debounce_ms) = debounce_ms {
+                    tokio::time::sleep(Duration::from_millis(debounce_ms)).await;
+                }
+                source.query_limited(&query, limit).await.map(Loaded::Items)
+            }
+        };
         let _ = completions
             .send(Completion {
                 id,
@@ -634,8 +664,6 @@ fn spawn_task(
     })
 }
 
-/// Expands the action argv and prepends the menu terminal when the action asks
-/// for one.
 fn action_argv(
     def: &MenuDef,
     action: &crate::menu::model::ActionDef,
@@ -1009,7 +1037,6 @@ name = "static"
             .unwrap();
         let _ = event_receiver.recv().await.unwrap();
 
-        // Generation 1 is the unfiltered list, which the UI no longer shows.
         command_sender
             .send(MenuCommand::Activate {
                 id: "power".to_string(),

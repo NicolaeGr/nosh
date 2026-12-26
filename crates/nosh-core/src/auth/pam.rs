@@ -69,23 +69,17 @@ struct PamApi {
     strerror: StrError,
 }
 
-// The function pointers are immutable and PAM keeps state per handle, so one
-// loaded library is shared by every caller.
 unsafe impl Send for PamApi {}
 unsafe impl Sync for PamApi {}
 
-/// The conversation state. PAM receives a pointer to this for the duration of
-/// one authentication.
 struct ConversationData {
     username: CString,
-    /// NUL terminated, so PAM can be handed a C string, and zeroed on drop.
     password: Zeroizing<Vec<u8>>,
     /// A stack can ask more than once. The first prompt of each kind gets the
     /// credential, so a second module cannot read the password by asking for it
     /// again as an OTP or as a second password.
     password_answered: Cell<bool>,
     username_answered: Cell<bool>,
-    /// The PAM_TEXT_INFO and PAM_ERROR_MSG texts, in order.
     messages: RefCell<Vec<String>>,
 }
 
@@ -99,13 +93,11 @@ fn nul_terminated(password: &[u8]) -> Zeroizing<Vec<u8>> {
     buffer
 }
 
-/// Loads the library once. A `None` value means PAM is not installed.
 fn api() -> Option<&'static PamApi> {
     static API: OnceLock<Option<PamApi>> = OnceLock::new();
     API.get_or_init(load).as_ref()
 }
 
-/// Whether PAM can be loaded.
 pub fn available() -> bool {
     api().is_some()
 }
@@ -154,41 +146,27 @@ unsafe fn symbol<T: Copy>(handle: *mut c_void, name: &str) -> Option<T> {
     Some(std::mem::transmute_copy::<*mut c_void, T>(&pointer))
 }
 
-/// The libraries to try, in order. The plain soname covers every distribution
-/// and LD_LIBRARY_PATH, because dlopen searches that itself. The Nix store is
-/// only read when nothing before it loads.
 fn candidates() -> impl Iterator<Item = PathBuf> {
     [
         PathBuf::from("libpam.so.0"),
-        // NixOS keeps libraries outside the loader search path, and the
-        // package does not link PAM. The system profile has it when the
-        // NixOS PAM module is on, which nosh-auth needs anyway.
         PathBuf::from("/run/current-system/sw/lib/libpam.so.0"),
     ]
     .into_iter()
-    .chain(std::iter::once_with(store_candidates).flatten())
+    .chain(store_candidates())
 }
 
-/// The libpam builds in the Nix store, newest release first, so the choice
-/// does not depend on the store hashes.
-fn store_candidates() -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir("/nix/store") else {
-        return Vec::new();
-    };
+fn store_candidates() -> Option<PathBuf> {
+    let entries = std::fs::read_dir("/nix/store").ok()?;
     let names = entries
         .filter_map(|entry| entry.ok())
         .filter_map(|entry| entry.file_name().into_string().ok());
-    store_releases(names)
-        .into_iter()
-        .map(|name| Path::new("/nix/store").join(name).join("lib/libpam.so.0"))
-        .filter(|library| library.is_file())
-        .collect()
+    let name = store_release(names)?;
+    let library = Path::new("/nix/store").join(name).join("lib/libpam.so.0");
+    library.is_file().then_some(library)
 }
 
-/// The `<hash>-linux-pam-<version>` store paths, newest version first. Other
-/// outputs such as `-doc` or `-man` are skipped.
-fn store_releases(names: impl Iterator<Item = String>) -> Vec<String> {
-    let mut releases: Vec<(Vec<u64>, String)> = names
+fn store_release(names: impl Iterator<Item = String>) -> Option<String> {
+    names
         .filter_map(|name| {
             let (_, version) = name.split_once("-linux-pam-")?;
             let parts = version
@@ -197,17 +175,12 @@ fn store_releases(names: impl Iterator<Item = String>) -> Vec<String> {
                 .collect::<Option<Vec<_>>>()?;
             Some((parts, name))
         })
-        .collect();
-    releases.sort_by(|left, right| right.cmp(left));
-    releases.into_iter().map(|(_, name)| name).collect()
+        .max_by(|left, right| left.0.cmp(&right.0).then(left.1.cmp(&right.1)))
+        .map(|(_, name)| name)
 }
 
-/// Where Linux-PAM looks for service files: the admin's directory first, then
-/// the vendor directories of distributions that ship their stacks in /usr.
 const SERVICE_DIRECTORIES: [&str; 3] = ["/etc/pam.d", "/usr/lib/pam.d", "/usr/etc/pam.d"];
 
-/// Whether a PAM service file exists. PAM itself reports a missing service as
-/// a start error, but the UI needs to know ahead of time.
 pub fn service_exists(service: &str) -> bool {
     service_exists_in(service, SERVICE_DIRECTORIES.iter().map(Path::new))
 }
@@ -222,8 +195,6 @@ fn service_exists_in<'a>(service: &str, directories: impl IntoIterator<Item = &'
         .any(|directory| directory.join(service).is_file())
 }
 
-/// Checks a password against a PAM service. The informational and error
-/// texts PAM sent during the check are appended to `messages`.
 pub fn authenticate(
     service: &str,
     username: &str,
@@ -284,8 +255,6 @@ pub fn authenticate(
     result
 }
 
-/// A failed PAM call. Wrong credentials are told apart from everything else,
-/// so only guesses count toward the lockout.
 fn failure(api: &PamApi, handle: *mut c_void, code: c_int) -> AuthFailure {
     let text = message(api, handle, code);
     if is_rejection(code) {
@@ -295,7 +264,6 @@ fn failure(api: &PamApi, handle: *mut c_void, code: c_int) -> AuthFailure {
     }
 }
 
-/// Whether a PAM status means the credentials were wrong.
 fn is_rejection(code: c_int) -> bool {
     matches!(code, PAM_AUTH_ERR | PAM_USER_UNKNOWN | PAM_MAXTRIES)
 }
@@ -346,9 +314,6 @@ unsafe extern "C" fn conversation(
                 data.password.as_ptr().cast()
             }
             PAM_PROMPT_ECHO_ON => {
-                // The user is passed to pam_start, so only a module that asks
-                // again for the login name gets it. Any other visible prompt
-                // (an OTP, a security question) has no answer here.
                 if !asks_for_login((*message).msg) {
                     tracing::warn!("a PAM stack asked a question the shell cannot answer");
                     free_answers(&mut answers);
@@ -371,7 +336,6 @@ unsafe extern "C" fn conversation(
             }
         };
 
-        // PAM takes ownership of the response and frees it with `free`.
         let response = if source.is_null() {
             std::ptr::null_mut()
         } else {
@@ -400,8 +364,6 @@ unsafe extern "C" fn conversation(
     PAM_SUCCESS
 }
 
-/// Logs a PAM_TEXT_INFO or PAM_ERROR_MSG text, such as fprintd's "Place your
-/// finger on the reader", and keeps it for the result.
 unsafe fn record(data: &ConversationData, style: c_int, text: *const c_char) {
     if text.is_null() {
         return;
@@ -418,8 +380,6 @@ unsafe fn record(data: &ConversationData, style: c_int, text: *const c_char) {
     data.messages.borrow_mut().push(text);
 }
 
-/// Whether a visible prompt asks for the login name, like the `login:` prompt
-/// of pam_get_user. A missing prompt text is not a login prompt.
 unsafe fn asks_for_login(prompt: *const c_char) -> bool {
     if prompt.is_null() {
         return false;
@@ -455,14 +415,13 @@ mod tests {
         assert!(is_rejection(PAM_AUTH_ERR));
         assert!(is_rejection(PAM_USER_UNKNOWN));
         assert!(is_rejection(PAM_MAXTRIES));
-        // PAM_ACCT_EXPIRED, PAM_SYSTEM_ERR and a conversation error are not.
         assert!(!is_rejection(13));
         assert!(!is_rejection(4));
         assert!(!is_rejection(PAM_CONV_ERR));
     }
 
     #[test]
-    fn store_releases_are_newest_first_and_skip_other_outputs() {
+    fn the_newest_release_is_chosen_and_other_outputs_are_skipped() {
         let names = [
             "bbbb-linux-pam-1.5.3",
             "aaaa-linux-pam-1.6.1",
@@ -473,12 +432,8 @@ mod tests {
         .map(String::from);
 
         assert_eq!(
-            store_releases(names.into_iter()),
-            [
-                "dddd-linux-pam-1.10.0",
-                "aaaa-linux-pam-1.6.1",
-                "bbbb-linux-pam-1.5.3"
-            ]
+            store_release(names.into_iter()),
+            Some("dddd-linux-pam-1.10.0".to_string())
         );
     }
 
@@ -542,7 +497,6 @@ mod tests {
         let answer = unsafe { CStr::from_ptr(answers[0].resp) };
         assert_eq!(answer.to_bytes(), b"hunter2");
 
-        // PAM frees the response array with `free` too, so the test does the same.
         unsafe { libc::free(answers[0].resp.cast()) };
         unsafe { libc::free(responses.cast()) };
         unsafe { drop(Box::from_raw(data)) };

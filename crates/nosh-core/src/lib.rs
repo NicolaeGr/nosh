@@ -1,9 +1,3 @@
-//! System state for the nosh shell.
-//!
-//! The crate has no GTK or display server dependency. It reads compositor
-//! state, resolves backends, and publishes typed events over a channel. The UI
-//! renders snapshots and sends commands.
-
 pub mod audio;
 pub mod auth;
 pub mod backoff;
@@ -28,12 +22,15 @@ pub mod paths;
 pub mod polkit;
 pub mod power;
 pub mod power_profiles;
+mod properties;
 mod service;
 pub mod session_lock;
 pub mod stats;
 pub mod tray;
 pub mod workspaces;
 
+pub use audio::AudioCommand;
+pub use audio::AudioEvent;
 #[cfg(feature = "audio-pulse")]
 pub use audio::PulseBackend;
 pub use audio::{
@@ -41,10 +38,13 @@ pub use audio::{
     AudioCapabilities, AudioEndpoint, AudioModel, AudioService, AudioServiceConfig, EndpointKind,
     StaticAudioBackend, WpctlBackend, BAR_MAX_VOLUME, MAX_SOURCE_VOLUME, MAX_VOLUME, VOLUME_STEP,
 };
+pub use auth::AuthCommand;
+pub use auth::AuthEvent;
 pub use auth::{
     AuthBackend, AuthBackendRef, AuthRequest, AuthResult, AuthService, AuthServiceConfig,
     PamBackend, Secret,
 };
+pub use battery::BatteryEvent;
 pub use battery::{
     icon_name, normalize_percentage, tooltip, BatteryBackend, BatteryBackendEvent,
     BatteryBackendRef, BatteryCandidate, BatteryModel, BatteryProperties, BatteryService,
@@ -57,6 +57,8 @@ pub use bluetooth::{
     PairingRequest,
 };
 pub use bridge::{Core, CoreSettings};
+pub use brightness::BrightnessCommand;
+pub use brightness::BrightnessEvent;
 pub use brightness::{
     clamp_percent, percent_from_raw, raw_from_percent, BrightnessBackend, BrightnessCandidate,
     BrightnessDevice, BrightnessDeviceId, BrightnessDeviceInfo, BrightnessKind, BrightnessReading,
@@ -65,30 +67,21 @@ pub use brightness::{
     SysfsLogindBackend, BRIGHTNESS_STEP, DIM_PERCENT, GAMMA,
 };
 pub use command::Command;
-pub use kdeconnect::{
-    KdeConnectBackend, KdeConnectBackendEvent, KdeConnectBackendRef, KdeConnectCommand,
-    KdeConnectDbusBackend, KdeConnectDevice, KdeConnectEvent, KdeConnectModel, KdeConnectService,
-    KdeConnectServiceConfig,
-};
-// Each service's commands, which convert into [`Command`].
-pub use audio::AudioCommand;
-pub use auth::AuthCommand;
-pub use brightness::BrightnessCommand;
 pub use error::{
     BackendError, BrightnessError, CoreError, EventParseError, MonitorError, NotificationError,
     PathError, StatsError,
 };
 pub use event::{Emitter, Event, EventsClosed};
-// Each service's events, which convert into [`Event`].
-pub use audio::AudioEvent;
-pub use auth::AuthEvent;
-pub use battery::BatteryEvent;
-pub use brightness::BrightnessEvent;
 pub use idle_inhibit::IdleInhibitCommand;
 pub use idle_inhibit::IdleInhibitEvent;
 pub use idle_inhibit::{
     IdleInhibitBackend, IdleInhibitService, IdleInhibitServiceConfig, IdleInhibitState,
     InhibitBackendEvent, InhibitCommand, InhibitSession, WaylandBackend,
+};
+pub use kdeconnect::{
+    KdeConnectBackend, KdeConnectBackendEvent, KdeConnectBackendRef, KdeConnectCommand,
+    KdeConnectDbusBackend, KdeConnectDevice, KdeConnectEvent, KdeConnectModel, KdeConnectService,
+    KdeConnectServiceConfig,
 };
 pub use media::MediaCommand;
 pub use media::MediaEvent;
@@ -125,8 +118,8 @@ pub use notifications::NotificationCommand;
 pub use notifications::NotificationEvent;
 pub use notifications::{
     ClosedReason, Notification, NotificationAction, NotificationBackend, NotificationBackendRef,
-    NotificationCandidate, NotificationModel, NotificationService, NotificationServiceConfig,
-    NotificationSettings, Urgency,
+    NotificationCandidate, NotificationHints, NotificationModel, NotificationService,
+    NotificationServiceConfig, NotificationSettings, Urgency,
 };
 pub use origin::ChangeOrigin;
 pub use panel_feed::PanelFeedCommand;

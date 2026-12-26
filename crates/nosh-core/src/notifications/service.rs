@@ -1,10 +1,6 @@
-//! The notification service.
-//!
-//! Owns the daemon role, the store, the history, DND, every timeout, and
-//! persistence. The UI receives typed events and never sees D-Bus.
-
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_channel::Receiver;
@@ -19,10 +15,10 @@ use crate::notifications::backend::{
     default_candidates, DaemonRole, IncomingRequest, NotificationBackendRef, NotificationCandidate,
     NotificationSession, NotifyRequest, NOTIFICATION_INTERFACE, NOTIFICATION_PATH,
 };
-use crate::notifications::image::{normalize_image_hints, prune_cache};
+use crate::notifications::image::prune_cache;
 use crate::notifications::model::{
     parse_actions, sanitize_body, sanitize_label, ClosedReason, Notification, NotificationModel,
-    NotificationSettings, ACTION_DISMISS, ACTION_EXPIRE, HINT_ICON_DATA, STORED_HINTS,
+    NotificationSettings, ACTION_DISMISS, ACTION_EXPIRE,
 };
 use crate::notifications::persistence;
 use crate::notifications::store::NotificationStore;
@@ -31,22 +27,16 @@ use crate::notifications::NotificationEvent;
 use crate::paths::NoshPaths;
 use crate::service::{seed, wait_or_closed};
 
-/// The debounce for state writes.
 pub const FLUSH_DELAY: Duration = Duration::from_millis(500);
-/// A popup the pointer has left stays at least this long.
 const MIN_RESUME: Duration = Duration::from_secs(1);
 const SIGNAL_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone)]
 pub struct NotificationServiceConfig {
     pub retry: RetryPolicy,
-    /// A session that lasted this long resets the backoff.
     pub stable_connection: Duration,
-    /// How long to wait after a change before writing the state file.
     pub flush_delay: Duration,
     pub settings: NotificationSettings,
-    /// Resolved config and state paths. `None` disables persistence and the
-    /// image cache.
     pub paths: Option<NoshPaths>,
 }
 
@@ -86,14 +76,13 @@ impl NotificationService {
         Self { candidates, config }
     }
 
-    /// Runs until the command receiver closes or the event receiver is dropped.
     pub async fn run(
         self,
         commands: Receiver<NotificationCommand>,
         events: impl Into<Emitter<NotificationEvent>>,
     ) {
         let events = events.into();
-        let mut store = self.load_store();
+        let mut store = Arc::new(self.load_store());
         let mut settings = self.config.settings.clone();
         let mut backoff = Backoff::new(self.config.retry, seed());
 
@@ -133,7 +122,7 @@ impl NotificationService {
             settings = outcome.settings;
             // The IDs belonged to the role that ended, so nobody can close
             // these any more.
-            store.archive_live();
+            Arc::make_mut(&mut store).archive_live();
 
             if outcome.shutdown {
                 return;
@@ -210,13 +199,11 @@ impl NotificationService {
 }
 
 struct SessionOutcome {
-    store: NotificationStore,
+    store: Arc<NotificationStore>,
     settings: NotificationSettings,
     shutdown: bool,
 }
 
-/// How far the timeout of a live notification has come. One without an entry
-/// has not started, or never expires.
 #[derive(Debug, Clone, Copy)]
 enum Timeout {
     Running { deadline: Instant },
@@ -228,7 +215,7 @@ struct SessionRunner {
     role: DaemonRole,
     events: Emitter<NotificationEvent>,
     settings: NotificationSettings,
-    store: NotificationStore,
+    store: Arc<NotificationStore>,
     cache_dir: Option<PathBuf>,
     store_path: Option<PathBuf>,
     timeouts: HashMap<u32, Timeout>,
@@ -281,7 +268,7 @@ impl SessionRunner {
                 for id in open {
                     self.close(id, ClosedReason::DismissedByUser).await;
                 }
-                self.store.clear_history();
+                Arc::make_mut(&mut self.store).clear_history();
                 self.dirty = true;
                 self.emit(NotificationEvent::HistoryCleared).await;
             }
@@ -295,27 +282,25 @@ impl SessionRunner {
     }
 
     async fn notify(&mut self, request: NotifyRequest) {
-        let mut hints = request.hints;
-        if !request.app_icon.is_empty() {
-            // The icon name outranks the deprecated raw icon.
-            hints.remove(HINT_ICON_DATA);
-        }
-        if let Some(cache_dir) = self.cache_dir.clone() {
-            hints = tokio::task::spawn_blocking(move || {
-                normalize_image_hints(&mut hints, &cache_dir);
-                hints
+        let app_icon_present = !request.app_icon.is_empty();
+        let hints = if let Some(cache_dir) = self.cache_dir.clone() {
+            let incoming = request.hints;
+            tokio::task::spawn_blocking(move || {
+                // The icon name outranks the deprecated raw icon.
+                incoming.normalize(app_icon_present, Some(&cache_dir))
             })
             .await
-            .unwrap_or_default();
-        }
-        hints.retain(|key, _| STORED_HINTS.contains(&key.as_str()));
+            .unwrap_or_default()
+        } else {
+            request.hints.normalize(app_icon_present, None)
+        };
 
         // The specification returns `replaces_id` unchanged, also when that
         // notification has already expired or was closed.
         let id = if request.replaces_id != 0 {
             request.replaces_id
         } else {
-            self.store.allocate_id()
+            Arc::make_mut(&mut self.store).allocate_id()
         };
         self.forget(id).await;
         let notification = Notification {
@@ -331,7 +316,7 @@ impl SessionRunner {
         };
 
         self.timeouts.remove(&id);
-        let replaced = self.store.insert(notification.clone());
+        let replaced = Arc::make_mut(&mut self.store).insert(notification.clone());
         self.dirty = true;
         // The text stays out of the log, because it can be private.
         tracing::info!(id, app = %notification.app_name, replaced, "notification received");
@@ -349,10 +334,8 @@ impl SessionRunner {
         }
     }
 
-    /// Ends a live notification and returns whether there was one. An expired
-    /// one goes into the history unless it is transient.
     async fn close(&mut self, id: u32, reason: ClosedReason) -> bool {
-        let Some(notification) = self.store.remove(id) else {
+        let Some(notification) = Arc::make_mut(&mut self.store).remove(id) else {
             return false;
         };
         self.timeouts.remove(&id);
@@ -363,16 +346,15 @@ impl SessionRunner {
                 .await;
         }
         if reason == ClosedReason::Expired && !notification.is_transient() {
-            self.store.archive(notification.clone());
+            Arc::make_mut(&mut self.store).archive(notification.clone());
             self.emit(NotificationEvent::Archived(notification)).await;
         }
         self.emit(NotificationEvent::Closed { id, reason }).await;
         true
     }
 
-    /// Removes a history entry and returns whether there was one.
     async fn forget(&mut self, id: u32) -> bool {
-        let found = self.store.forget(id);
+        let found = Arc::make_mut(&mut self.store).forget(id);
         if found {
             self.dirty = true;
             self.emit(NotificationEvent::Forgotten(id)).await;
@@ -434,7 +416,6 @@ impl SessionRunner {
         }
     }
 
-    /// The running timeout that ends first.
     fn next_deadline(&self) -> Option<(Instant, u32)> {
         self.timeouts
             .iter()
@@ -495,7 +476,7 @@ impl SessionRunner {
         self.dirty = false;
         let path = self.store_path.clone()?;
         let cache_dir = self.cache_dir.clone();
-        let store = self.store.clone();
+        let store = Arc::clone(&self.store);
         Some(tokio::task::spawn_blocking(move || {
             if let Err(error) = persistence::save(&path, &store) {
                 tracing::warn!(%error, "the notification state could not be saved");
@@ -513,7 +494,6 @@ impl SessionRunner {
     }
 }
 
-/// Sleeps until the instant, or forever without one.
 async fn sleep_until(instant: Option<Instant>) {
     match instant {
         Some(instant) => tokio::time::sleep_until(instant).await,
@@ -535,7 +515,7 @@ async fn finish_save(saving: &mut Option<JoinHandle<()>>) {
 
 async fn run_session(
     session: NotificationSession,
-    store: NotificationStore,
+    store: Arc<NotificationStore>,
     settings: NotificationSettings,
     commands: &Receiver<NotificationCommand>,
     events: &Emitter<NotificationEvent>,
@@ -658,6 +638,7 @@ mod tests {
 
     use crate::error::BackendError;
     use crate::notifications::backend::{NotificationBackend, NotificationBackendRef};
+    use crate::notifications::hints::NotificationHints;
     use crate::notifications::model::Urgency;
 
     struct Harness {
@@ -714,7 +695,7 @@ mod tests {
                     summary: summary.to_string(),
                     body: "<b>body</b>".to_string(),
                     actions: vec!["default".to_string(), "Open".to_string()],
-                    hints: HashMap::new(),
+                    hints: NotificationHints::default(),
                     expire_timeout: timeout,
                     reply,
                 }))
@@ -1087,11 +1068,12 @@ mod tests {
         let _ = harness.next_notification().await;
 
         let (reply, response) = oneshot::channel();
-        let mut hints = HashMap::new();
-        hints.insert(
+        let mut stored = HashMap::new();
+        stored.insert(
             crate::notifications::model::HINT_RESIDENT.to_string(),
             zbus::OwnedVariant::from(true),
         );
+        let hints = NotificationHints::from_stored(stored);
         harness
             .requests
             .send(IncomingRequest::Notify(NotifyRequest {

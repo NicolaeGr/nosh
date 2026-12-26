@@ -1,8 +1,3 @@
-//! End-to-end daemon test on a private session bus.
-//!
-//! The test starts its own `dbus-daemon`, so it never meets the daemon of the
-//! session it runs in. Without that program it is skipped.
-
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
@@ -14,9 +9,8 @@ use nosh_core::{
     Event, NoshPaths, NotificationCommand, NotificationEvent, NotificationService,
     NotificationServiceConfig,
 };
-use zbus::OwnedVariant;
+use zbus::{OwnedVariant, Variant};
 
-/// A private session bus that stops with the test.
 struct PrivateBus(Child);
 
 impl PrivateBus {
@@ -33,7 +27,6 @@ impl PrivateBus {
         if address.trim().is_empty() {
             return None;
         }
-        // This file holds a single test, so nothing else reads the variable.
         std::env::set_var("DBUS_SESSION_BUS_ADDRESS", address.trim());
         Some(bus)
     }
@@ -102,6 +95,11 @@ async fn the_daemon_answers_the_freedesktop_interface() {
 
     let mut closed = proxy.receive_signal("NotificationClosed").await.unwrap();
 
+    let image: (i32, i32, i32, bool, i32, i32, Vec<u8>) = (1, 1, 3, false, 8, 3, vec![255, 0, 0]);
+    let hints = HashMap::from([(
+        "image-data".to_string(),
+        OwnedVariant::try_from(Variant::from(image)).unwrap(),
+    )]);
     let id = proxy
         .call_method(
             "Notify",
@@ -112,7 +110,7 @@ async fn the_daemon_answers_the_freedesktop_interface() {
                 "hello from the daemon test",
                 "<b>body</b>",
                 vec!["default".to_string(), "Open".to_string()],
-                HashMap::<String, OwnedVariant>::new(),
+                hints,
                 0i32,
             ),
         )
@@ -135,6 +133,13 @@ async fn the_daemon_answers_the_freedesktop_interface() {
             assert_eq!(notification.body, "<b>body</b>");
             assert_eq!(notification.actions.len(), 1);
             assert_eq!(notification.actions[0].id, "default");
+            assert!(!notification.hints.contains_key("image-data"));
+            let image_path = notification
+                .hints
+                .get("image-path")
+                .and_then(|value| String::try_from(value.clone()).ok())
+                .expect("the raw image should become a cached path");
+            assert!(std::path::Path::new(&image_path).exists());
             assert!(!replaced);
             assert!(!suppress_popup);
         }

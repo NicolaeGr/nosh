@@ -1,80 +1,167 @@
-//! Image hint normalization.
-//!
-//! `image-data` is a raw `(iiibiiay)` structure. The whole hint is replaced by
-//! an `image-path` pointing at a cached PNG. Unsupported formats are dropped
-//! with a debug log, not converted.
-
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use serde::de::{self, Deserialize, Deserializer, SeqAccess, Visitor};
 use sha2::{Digest, Sha256};
-use zbus::{OwnedVariant, Variant};
+use zbus::{OwnedVariant, Signature};
 
-use crate::notifications::model::{
-    HINT_ICON_DATA, HINT_IMAGE_DATA, HINT_IMAGE_DATA_LEGACY, HINT_IMAGE_PATH,
-    HINT_IMAGE_PATH_LEGACY,
-};
-
-/// The largest accepted source image, in pixels per side.
 pub const MAX_DIMENSION: u32 = 4096;
-/// The largest accepted raw pixel payload.
 pub const MAX_RAW_BYTES: usize = 32 * 1024 * 1024;
 /// An unreferenced image this new is kept, because the notification it belongs
 /// to may not be in the store yet.
 const PRUNE_AGE: Duration = Duration::from_secs(300);
 
-type RawImageData = (i32, i32, i32, bool, i32, i32, Vec<u8>);
+type RawImageTuple = (i32, i32, i32, bool, i32, i32, Vec<u8>);
 
-/// Replaces the raw image hints with an `image-path`, in the order the
-/// specification ranks them: `image-data`, a given path, then `icon_data`.
-/// Returns the cached path when one was written.
-pub fn normalize_image_hints(
-    hints: &mut HashMap<String, OwnedVariant>,
-    cache_dir: &Path,
-) -> Option<PathBuf> {
-    let raw = hints
-        .remove(HINT_IMAGE_DATA)
-        .or_else(|| hints.remove(HINT_IMAGE_DATA_LEGACY));
-    hints.remove(HINT_IMAGE_DATA_LEGACY);
-    let icon = hints.remove(HINT_ICON_DATA);
-    if let Some(path) = hints.remove(HINT_IMAGE_PATH_LEGACY) {
-        hints.entry(HINT_IMAGE_PATH.to_string()).or_insert(path);
-    }
+#[derive(Debug)]
+pub struct RawImageData {
+    pub width: i32,
+    pub height: i32,
+    pub rowstride: i32,
+    pub has_alpha: bool,
+    pub bits_per_sample: i32,
+    pub channels: i32,
+    pub data: Vec<u8>,
+}
 
-    let raw = match raw {
-        Some(raw) => raw,
-        None if hints.contains_key(HINT_IMAGE_PATH) => return None,
-        None => icon?,
-    };
-    match cache_image_value(&raw, cache_dir) {
-        Ok(Some(path)) => {
-            hints.insert(
-                HINT_IMAGE_PATH.to_string(),
-                OwnedVariant::try_from(Variant::from(path.to_string_lossy().into_owned()))
-                    .unwrap_or_else(|_| {
-                        OwnedVariant::try_from(Variant::from(String::new()))
-                            .expect("a string is valid")
-                    }),
-            );
-            Some(path)
+impl zbus::Type for RawImageData {
+    const SIGNATURE: &'static Signature = RawImageTuple::SIGNATURE;
+}
+
+impl<'de> Deserialize<'de> for RawImageData {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct ImageVisitor;
+
+        impl<'de> Visitor<'de> for ImageVisitor {
+            type Value = RawImageData;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a notification image structure")
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                let width: i32 = seq
+                    .next_element()?
+                    .ok_or_else(|| de::Error::invalid_length(0, &self))?;
+                let height: i32 = seq
+                    .next_element()?
+                    .ok_or_else(|| de::Error::invalid_length(1, &self))?;
+                let rowstride: i32 = seq
+                    .next_element()?
+                    .ok_or_else(|| de::Error::invalid_length(2, &self))?;
+                let has_alpha: bool = seq
+                    .next_element()?
+                    .ok_or_else(|| de::Error::invalid_length(3, &self))?;
+                let bits_per_sample: i32 = seq
+                    .next_element()?
+                    .ok_or_else(|| de::Error::invalid_length(4, &self))?;
+                let channels: i32 = seq
+                    .next_element()?
+                    .ok_or_else(|| de::Error::invalid_length(5, &self))?;
+                let data: ImageBytes = seq
+                    .next_element()?
+                    .ok_or_else(|| de::Error::invalid_length(6, &self))?;
+                Ok(RawImageData {
+                    width,
+                    height,
+                    rowstride,
+                    has_alpha,
+                    bits_per_sample,
+                    channels,
+                    data: data.0,
+                })
+            }
         }
-        Ok(None) => None,
-        Err(error) => {
-            tracing::debug!(%error, "dropping an unsupported notification image");
-            None
-        }
+
+        deserializer.deserialize_tuple(7, ImageVisitor)
     }
 }
 
-/// Converts one `image-data` value to a cached PNG. Returns `Ok(None)` when the
-/// value is not a well-formed image structure.
+struct ImageBytes(Vec<u8>);
+
+impl<'de> Deserialize<'de> for ImageBytes {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct BytesVisitor;
+
+        impl<'de> Visitor<'de> for BytesVisitor {
+            type Value = ImageBytes;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a byte array")
+            }
+
+            fn visit_bytes<E>(self, bytes: &[u8]) -> Result<Self::Value, E> {
+                Ok(ImageBytes(bytes.to_vec()))
+            }
+
+            fn visit_byte_buf<E>(self, bytes: Vec<u8>) -> Result<Self::Value, E> {
+                Ok(ImageBytes(bytes))
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                let mut bytes = Vec::new();
+                while let Some(byte) = seq.next_element::<u8>()? {
+                    bytes.push(byte);
+                }
+                Ok(ImageBytes(bytes))
+            }
+        }
+
+        deserializer.deserialize_byte_buf(BytesVisitor)
+    }
+}
+
+impl TryFrom<OwnedVariant> for RawImageData {
+    type Error = String;
+
+    fn try_from(value: OwnedVariant) -> Result<Self, Self::Error> {
+        let (width, height, rowstride, has_alpha, bits_per_sample, channels, data) =
+            RawImageTuple::try_from(value).map_err(|error| error.to_string())?;
+        Ok(RawImageData {
+            width,
+            height,
+            rowstride,
+            has_alpha,
+            bits_per_sample,
+            channels,
+            data,
+        })
+    }
+}
+
 pub fn cache_image_value(
     value: &OwnedVariant,
     cache_dir: &Path,
 ) -> Result<Option<PathBuf>, String> {
-    let (width, height, rowstride, _has_alpha, bits_per_sample, channels, data) =
-        RawImageData::try_from(value.clone()).map_err(|error| error.to_string())?;
+    let value = value.try_clone().map_err(|error| error.to_string())?;
+    let raw = RawImageData::try_from(value)?;
+    cache_image(raw, cache_dir)
+}
+
+pub fn cache_image(raw: RawImageData, cache_dir: &Path) -> Result<Option<PathBuf>, String> {
+    let RawImageData {
+        width,
+        height,
+        rowstride,
+        has_alpha: _,
+        bits_per_sample,
+        channels,
+        data,
+    } = raw;
 
     if width <= 0 || height <= 0 {
         return Err("the image has no area".to_string());
@@ -112,11 +199,16 @@ pub fn cache_image_value(
         return Err("the image data is too large".to_string());
     }
 
-    let mut pixels = Vec::with_capacity(row_bytes * height as usize);
-    for row in 0..height as usize {
-        let start = row * stride;
-        pixels.extend_from_slice(&data[start..start + row_bytes]);
-    }
+    let pixels: std::borrow::Cow<'_, [u8]> = if stride == row_bytes {
+        std::borrow::Cow::Borrowed(&data[..row_bytes * height as usize])
+    } else {
+        let mut pixels = Vec::with_capacity(row_bytes * height as usize);
+        for row in 0..height as usize {
+            let start = row * stride;
+            pixels.extend_from_slice(&data[start..start + row_bytes]);
+        }
+        std::borrow::Cow::Owned(pixels)
+    };
 
     let png = encode_png(width, height, channels, &pixels)?;
     let digest = Sha256::digest(&png);
@@ -147,7 +239,6 @@ pub fn cache_image_value(
     Ok(Some(path))
 }
 
-/// Deletes the cached images that no stored notification uses.
 pub fn prune_cache(cache_dir: &Path, used: &HashSet<PathBuf>) {
     prune_older_than(cache_dir, used, PRUNE_AGE);
 }
@@ -197,6 +288,7 @@ fn encode_png(width: u32, height: u32, channels: usize, pixels: &[u8]) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zbus::Variant;
 
     fn image_value(
         width: i32,
@@ -219,35 +311,18 @@ mod tests {
     }
 
     #[test]
-    fn rgb_data_becomes_a_cached_png() {
+    fn raw_image_data_decodes_from_the_wire() {
+        use zbus::wire::{serialized::Context, to_bytes, LE};
+
+        let structure: RawImageTuple = (2, 2, 6, false, 8, 3, vec![255; 2 * 6]);
+        let bytes = to_bytes(Context::new(LE, 0), &structure).unwrap();
+        let (raw, _): (RawImageData, usize) = bytes.deserialize().unwrap();
+        assert_eq!(raw.width, 2);
+        assert_eq!(raw.height, 2);
+        assert_eq!(raw.data.len(), 12);
+
         let directory = tempfile::tempdir().unwrap();
-        let mut hints = HashMap::new();
-        hints.insert(
-            HINT_IMAGE_DATA.to_string(),
-            image_value(2, 2, 6, 8, 3, vec![255; 2 * 6]),
-        );
-
-        let path = normalize_image_hints(&mut hints, directory.path()).unwrap();
-
-        assert!(path.exists());
-        assert!(!hints.contains_key(HINT_IMAGE_DATA));
-        let cached = hints
-            .get(HINT_IMAGE_PATH)
-            .and_then(|value| String::try_from(value.clone()).ok())
-            .unwrap();
-        assert_eq!(cached, path.to_string_lossy());
-    }
-
-    #[test]
-    fn rows_with_padding_are_unpadded() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut hints = HashMap::new();
-        hints.insert(
-            HINT_IMAGE_DATA.to_string(),
-            image_value(2, 2, 8, 8, 3, vec![0; 2 * 8]),
-        );
-
-        assert!(normalize_image_hints(&mut hints, directory.path()).is_some());
+        assert!(cache_image(raw, directory.path()).unwrap().is_some());
     }
 
     #[test]
@@ -260,24 +335,6 @@ mod tests {
 
         let value = image_value(2, 2, 8, 8, 3, vec![0; 8 + 5]);
         assert!(cache_image_value(&value, directory.path()).is_err());
-    }
-
-    #[test]
-    fn icon_data_is_used_only_without_a_path() {
-        let directory = tempfile::tempdir().unwrap();
-        let icon = || image_value(1, 1, 3, 8, 3, vec![1, 2, 3]);
-
-        let mut hints = HashMap::from([(HINT_ICON_DATA.to_string(), icon())]);
-        assert!(normalize_image_hints(&mut hints, directory.path()).is_some());
-
-        let given = OwnedVariant::try_from(Variant::from("/given.png".to_string())).unwrap();
-        let mut hints = HashMap::from([
-            (HINT_ICON_DATA.to_string(), icon()),
-            (HINT_IMAGE_PATH_LEGACY.to_string(), given),
-        ]);
-        assert!(normalize_image_hints(&mut hints, directory.path()).is_none());
-        let path = String::try_from(hints[HINT_IMAGE_PATH].clone()).unwrap();
-        assert_eq!(path, "/given.png");
     }
 
     #[test]
@@ -300,64 +357,6 @@ mod tests {
         prune_older_than(directory.path(), &keep, Duration::ZERO);
         assert!(used.exists());
         assert!(!unused.exists());
-    }
-
-    #[test]
-    fn rgba_data_is_accepted() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut hints = HashMap::new();
-        hints.insert(
-            HINT_IMAGE_DATA.to_string(),
-            image_value(1, 1, 4, 8, 4, vec![1, 2, 3, 4]),
-        );
-
-        assert!(normalize_image_hints(&mut hints, directory.path()).is_some());
-    }
-
-    #[test]
-    fn unsupported_formats_are_dropped() {
-        let directory = tempfile::tempdir().unwrap();
-
-        for (bits, channels) in [(16, 3), (8, 2), (8, 5)] {
-            let mut hints = HashMap::new();
-            hints.insert(
-                HINT_IMAGE_DATA.to_string(),
-                image_value(1, 1, 3, bits, channels, vec![0; 8]),
-            );
-
-            assert!(normalize_image_hints(&mut hints, directory.path()).is_none());
-            assert!(!hints.contains_key(HINT_IMAGE_DATA));
-        }
-    }
-
-    #[test]
-    fn short_or_oversized_images_are_rejected() {
-        let directory = tempfile::tempdir().unwrap();
-
-        let mut hints = HashMap::new();
-        hints.insert(
-            HINT_IMAGE_DATA.to_string(),
-            image_value(10, 10, 30, 8, 3, vec![0; 10]),
-        );
-        assert!(normalize_image_hints(&mut hints, directory.path()).is_none());
-
-        let mut hints = HashMap::new();
-        hints.insert(
-            HINT_IMAGE_DATA.to_string(),
-            image_value(MAX_DIMENSION as i32 + 1, 1, 3, 8, 3, vec![0; 3]),
-        );
-        assert!(normalize_image_hints(&mut hints, directory.path()).is_none());
-    }
-
-    #[test]
-    fn the_deprecated_hints_are_removed() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut hints = HashMap::new();
-        hints.insert("image_data".to_string(), OwnedVariant::from(1u8));
-        hints.insert("icon_data".to_string(), OwnedVariant::from(2u8));
-
-        assert!(normalize_image_hints(&mut hints, directory.path()).is_none());
-        assert!(hints.is_empty());
     }
 
     #[test]

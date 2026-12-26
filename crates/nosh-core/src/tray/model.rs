@@ -1,14 +1,8 @@
-//! Tray state as the UI renders it.
-//!
-//! The core owns every D-Bus object and every menu tree. The UI receives these
-//! values and creates widgets, but it never calls D-Bus or parses a menu.
-
 use std::collections::HashMap;
 use std::path::PathBuf;
 
 use zbus::OwnedVariant;
 
-/// The `Status` property of a StatusNotifierItem.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum TrayStatus {
     #[default]
@@ -27,7 +21,6 @@ impl TrayStatus {
     }
 }
 
-/// The `Category` property of a StatusNotifierItem.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum TrayCategory {
     #[default]
@@ -48,16 +41,13 @@ impl TrayCategory {
     }
 }
 
-/// A decoded icon pixmap in RGBA order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IconPixmap {
     pub width: u32,
     pub height: u32,
-    /// `width * height * 4` bytes in RGBA order.
     pub rgba: Vec<u8>,
 }
 
-/// The icon the UI should render for an item.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrayIcon {
     File(PathBuf),
@@ -65,10 +55,8 @@ pub enum TrayIcon {
     Named(String),
 }
 
-/// One status notifier item.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrayItemModel {
-    /// `bus_name + object_path`.
     pub item_id: String,
     pub bus_name: String,
     pub object_path: String,
@@ -81,15 +69,12 @@ pub struct TrayItemModel {
     pub icon_name: Option<String>,
     pub icon_theme_path: Option<PathBuf>,
     pub icon_pixmap: Option<IconPixmap>,
-    /// A file resolved from an absolute icon name or from the theme path.
     pub icon_file: Option<PathBuf>,
     pub menu_path: Option<String>,
     pub is_menu: bool,
 }
 
 impl TrayItemModel {
-    /// The icon to render. A resolved file wins over a theme name, and a name
-    /// wins over a pixmap.
     pub fn icon(&self) -> Option<TrayIcon> {
         if let Some(file) = &self.icon_file {
             return Some(TrayIcon::File(file.clone()));
@@ -100,7 +85,6 @@ impl TrayItemModel {
         self.icon_pixmap.clone().map(TrayIcon::Pixmap)
     }
 
-    /// Escaped tooltip markup. Title and description are joined by a newline.
     pub fn tooltip_markup(&self) -> String {
         let title = escape_markup(&self.tooltip_title);
         let description = escape_markup(&self.tooltip_description);
@@ -128,7 +112,6 @@ fn escape_markup(value: &str) -> String {
     escaped
 }
 
-/// The `type` property of an item. The other value is `standard`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum TrayMenuItemKind {
     #[default]
@@ -136,14 +119,12 @@ pub enum TrayMenuItemKind {
     Separator,
 }
 
-/// The `toggle-type` property of an item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayToggleType {
     Checkmark,
     Radio,
 }
 
-/// The `toggle-state` property of an item.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum TrayToggleState {
     #[default]
@@ -162,7 +143,6 @@ impl TrayToggleState {
     }
 }
 
-/// One DBusMenu entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrayMenuItem {
     pub id: i32,
@@ -183,7 +163,6 @@ impl TrayMenuItem {
     }
 }
 
-/// The complete menu of one item.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TrayMenu {
     pub revision: u32,
@@ -199,8 +178,6 @@ impl TrayMenu {
         find_item_mut(&mut self.items, id)
     }
 
-    /// Applies an `ItemsPropertiesUpdated` payload and reports whether a
-    /// rendered field changed.
     pub fn apply_updates(&mut self, updates: &[(i32, HashMap<String, OwnedVariant>)]) -> bool {
         let mut changed = false;
         for (id, properties) in updates {
@@ -211,8 +188,6 @@ impl TrayMenu {
         changed
     }
 
-    /// Applies the removed-properties half of `ItemsPropertiesUpdated`. The
-    /// return value matches [`Self::apply_updates`].
     pub fn apply_removed(&mut self, removals: &[(i32, Vec<String>)]) -> bool {
         let mut changed = false;
         for (id, properties) in removals {
@@ -248,7 +223,6 @@ fn find_item_mut(items: &mut [TrayMenuItem], id: i32) -> Option<&mut TrayMenuIte
     None
 }
 
-/// Builds one menu entry from the raw DBusMenu property map.
 pub(crate) fn item_from_properties(
     id: i32,
     properties: &HashMap<String, OwnedVariant>,
@@ -270,48 +244,74 @@ pub(crate) fn item_from_properties(
     item
 }
 
-/// Applies a property map to an existing entry. Returns whether a rendered
-/// field changed.
 pub(crate) fn apply_properties(
     item: &mut TrayMenuItem,
     properties: &HashMap<String, OwnedVariant>,
 ) -> bool {
-    let before = item.clone();
+    let mut changed = false;
 
     if let Some(label) = get_string(properties, "label") {
-        item.label = label;
+        if item.label != label {
+            item.label = label;
+            changed = true;
+        }
     }
     if let Some(enabled) = get_bool(properties, "enabled") {
-        item.enabled = enabled;
+        if item.enabled != enabled {
+            item.enabled = enabled;
+            changed = true;
+        }
     }
     if let Some(visible) = get_bool(properties, "visible") {
-        item.visible = visible;
+        if item.visible != visible {
+            item.visible = visible;
+            changed = true;
+        }
     }
     if let Some(kind) = get_string(properties, "type") {
-        item.kind = if kind == "separator" {
+        let kind = if kind == "separator" {
             TrayMenuItemKind::Separator
         } else {
             TrayMenuItemKind::Standard
         };
+        if item.kind != kind {
+            item.kind = kind;
+            changed = true;
+        }
     }
     if let Some(toggle) = get_string(properties, "toggle-type") {
-        item.toggle_type = match toggle.as_str() {
+        let toggle = match toggle.as_str() {
             "checkmark" => Some(TrayToggleType::Checkmark),
             "radio" => Some(TrayToggleType::Radio),
             _ => None,
         };
+        if item.toggle_type != toggle {
+            item.toggle_type = toggle;
+            changed = true;
+        }
     }
     if let Some(state) = get_i32(properties, "toggle-state") {
-        item.toggle_state = TrayToggleState::from_raw(state);
+        let state = TrayToggleState::from_raw(state);
+        if item.toggle_state != state {
+            item.toggle_state = state;
+            changed = true;
+        }
     }
     if let Some(icon) = get_string(properties, "icon-name") {
-        item.icon_name = Some(icon).filter(|icon| !icon.is_empty());
+        let icon = Some(icon).filter(|icon| !icon.is_empty());
+        if item.icon_name != icon {
+            item.icon_name = icon;
+            changed = true;
+        }
     }
     if let Some(shortcut) = get_strings(properties, "shortcut") {
-        item.shortcut = shortcut;
+        if item.shortcut != shortcut {
+            item.shortcut = shortcut;
+            changed = true;
+        }
     }
 
-    *item != before
+    changed
 }
 
 fn get_string(values: &HashMap<String, OwnedVariant>, key: &str) -> Option<String> {
@@ -330,26 +330,63 @@ fn get_strings(values: &HashMap<String, OwnedVariant>, key: &str) -> Option<Vec<
     get::<Vec<String>>(values, key)
 }
 
-/// Clears the properties an item reported as removed, so they fall back to the
-/// defaults a menu entry starts with.
 fn remove_properties(item: &mut TrayMenuItem, properties: &[String]) -> bool {
-    let before = item.clone();
+    let mut changed = false;
 
     for property in properties {
         match property.as_str() {
-            "label" => item.label.clear(),
-            "enabled" => item.enabled = true,
-            "visible" => item.visible = true,
-            "type" => item.kind = TrayMenuItemKind::Standard,
-            "toggle-type" => item.toggle_type = None,
-            "toggle-state" => item.toggle_state = TrayToggleState::Off,
-            "icon-name" => item.icon_name = None,
-            "shortcut" => item.shortcut.clear(),
+            "label" => {
+                if !item.label.is_empty() {
+                    item.label.clear();
+                    changed = true;
+                }
+            }
+            "enabled" => {
+                if !item.enabled {
+                    item.enabled = true;
+                    changed = true;
+                }
+            }
+            "visible" => {
+                if !item.visible {
+                    item.visible = true;
+                    changed = true;
+                }
+            }
+            "type" => {
+                if item.kind != TrayMenuItemKind::Standard {
+                    item.kind = TrayMenuItemKind::Standard;
+                    changed = true;
+                }
+            }
+            "toggle-type" => {
+                if item.toggle_type.is_some() {
+                    item.toggle_type = None;
+                    changed = true;
+                }
+            }
+            "toggle-state" => {
+                if item.toggle_state != TrayToggleState::Off {
+                    item.toggle_state = TrayToggleState::Off;
+                    changed = true;
+                }
+            }
+            "icon-name" => {
+                if item.icon_name.take().is_some() {
+                    changed = true;
+                }
+            }
+            "shortcut" => {
+                if !item.shortcut.is_empty() {
+                    item.shortcut.clear();
+                    changed = true;
+                }
+            }
             _ => {}
         }
     }
 
-    *item != before
+    changed
 }
 
 pub(crate) fn get<T>(values: &HashMap<String, OwnedVariant>, key: &str) -> Option<T>
@@ -360,7 +397,6 @@ where
     T::try_from(value).ok()
 }
 
-/// A command for the tray service.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrayCommand {
     Activate {
@@ -373,8 +409,6 @@ pub enum TrayCommand {
         x: i32,
         y: i32,
     },
-    /// Asks the item to show its own context menu. For an item without a
-    /// DBusMenu.
     ContextMenu {
         item_id: String,
         x: i32,
@@ -397,22 +431,17 @@ pub enum TrayCommand {
 
 #[derive(Debug, Clone)]
 pub enum TrayEvent {
-    /// The complete item list after startup or a reconnect.
     Snapshot(Vec<TrayItemModel>),
-    /// A new item was read. The service sends its menu afterwards in
-    /// [`TrayEvent::MenuUpdated`], so a slow menu does not delay the icon.
     ItemAdded {
         item: TrayItemModel,
         menu: Option<TrayMenu>,
     },
-    /// An existing item changed one of its properties.
     ItemUpdated {
         item: TrayItemModel,
     },
     ItemRemoved {
         item_id: String,
     },
-    /// The DBusMenu tree changed. `None` means the item has no usable menu.
     MenuUpdated {
         item_id: String,
         menu: Option<TrayMenu>,

@@ -1,11 +1,5 @@
-//! Notification state persistence.
-//!
-//! Only non-transient notifications are written. The file is replaced
-//! atomically: a temporary file in the same directory is synced and renamed
-//! over the destination.
-
 use std::collections::HashMap;
-use std::io::Write;
+use std::io::{BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -78,10 +72,46 @@ impl From<&Notification> for PersistedNotification {
     }
 }
 
-/// Reads the state file. A missing file is an empty state.
+#[derive(Serialize)]
+struct PersistedStateRef<'a> {
+    next_id: u32,
+    notifications: Vec<PersistedNotificationRef<'a>>,
+}
+
+#[derive(Serialize)]
+struct PersistedNotificationRef<'a> {
+    id: u32,
+    app_name: &'a str,
+    app_icon: &'a str,
+    summary: &'a str,
+    body: &'a str,
+    actions: &'a [NotificationAction],
+    hints: HashMap<String, Json>,
+    expire_timeout: i32,
+    time: i64,
+    transient: bool,
+}
+
+impl<'a> From<&'a Notification> for PersistedNotificationRef<'a> {
+    fn from(notification: &'a Notification) -> Self {
+        Self {
+            id: notification.id,
+            app_name: &notification.app_name,
+            app_icon: &notification.app_icon,
+            summary: &notification.summary,
+            body: &notification.body,
+            actions: &notification.actions,
+            hints: hints_to_json(&notification.hints),
+            expire_timeout: notification.expire_timeout,
+            time: notification.time,
+            transient: notification.is_transient(),
+        }
+    }
+}
+
 pub fn load(path: &Path) -> Result<PersistedState, NotificationError> {
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Ok(PersistedState::default())
         }
@@ -93,28 +123,23 @@ pub fn load(path: &Path) -> Result<PersistedState, NotificationError> {
         }
     };
 
-    serde_json::from_slice(&bytes).map_err(|error| NotificationError::Parse {
+    serde_json::from_reader(BufReader::new(file)).map_err(|error| NotificationError::Parse {
         path: path.display().to_string(),
         message: error.to_string(),
     })
 }
 
-/// Writes the non-transient notifications and the next ID atomically.
 pub fn save(path: &Path, store: &NotificationStore) -> Result<(), NotificationError> {
-    let state = PersistedState {
+    let state = PersistedStateRef {
         next_id: store.next_id(),
         notifications: store
             .history()
             .iter()
             .chain(store.live())
             .filter(|notification| !notification.is_transient())
-            .map(PersistedNotification::from)
+            .map(PersistedNotificationRef::from)
             .collect(),
     };
-    let bytes = serde_json::to_vec(&state).map_err(|error| NotificationError::Parse {
-        path: path.display().to_string(),
-        message: error.to_string(),
-    })?;
 
     let parent = path
         .parent()
@@ -129,7 +154,7 @@ pub fn save(path: &Path, store: &NotificationStore) -> Result<(), NotificationEr
     }
 
     let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
-    if let Err(error) = write_synced(&tmp, &bytes) {
+    if let Err(error) = write_synced(&tmp, &state) {
         let _ = std::fs::remove_file(&tmp);
         return Err(NotificationError::Write {
             path: path.display().to_string(),
@@ -147,12 +172,14 @@ pub fn save(path: &Path, store: &NotificationStore) -> Result<(), NotificationEr
     Ok(())
 }
 
-/// Writes the bytes and waits for the disk. Without the sync, a power loss
-/// after the rename could leave an empty file.
-fn write_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let mut file = std::fs::File::create(path)?;
-    file.write_all(bytes)?;
-    file.sync_all()
+/// Streams the state to the file and waits for the disk. Without the sync, a
+/// power loss after the rename could leave an empty file.
+fn write_synced<T: Serialize>(path: &Path, state: &T) -> std::io::Result<()> {
+    let file = std::fs::File::create(path)?;
+    let mut writer = BufWriter::new(file);
+    serde_json::to_writer(&mut writer, state).map_err(std::io::Error::other)?;
+    writer.flush()?;
+    writer.get_ref().sync_all()
 }
 
 /// Moves an unreadable state file aside, so the next save does not overwrite
@@ -259,7 +286,6 @@ fn owned_string(value: String) -> Option<OwnedVariant> {
     OwnedVariant::try_from(Variant::from(value)).ok()
 }
 
-/// Restores a store from persisted state. Transient entries are skipped.
 pub fn restore(store: &mut NotificationStore, state: PersistedState) {
     let notifications: Vec<Notification> = state
         .notifications

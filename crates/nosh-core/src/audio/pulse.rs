@@ -38,7 +38,6 @@ const READ_TIMEOUT: Duration = Duration::from_secs(2);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// The Pulse backend connects lazily on the first probe.
 pub struct PulseBackend {
     connection: Mutex<Option<Arc<PulseConnection>>>,
 }
@@ -227,7 +226,6 @@ enum PulseCommand {
 
 struct PulseConnection {
     commands: tokio::sync::mpsc::UnboundedSender<PulseCommand>,
-    /// Written whenever a command is queued, so the worker's `poll` wakes up.
     wake: UnixStream,
     changes: Mutex<Option<async_channel::Receiver<()>>>,
     alive: Arc<AtomicBool>,
@@ -237,7 +235,7 @@ struct PulseConnection {
 impl PulseConnection {
     fn connect() -> Result<Self, BackendError> {
         let (commands, command_receiver) = tokio::sync::mpsc::unbounded_channel();
-        let (change_sender, changes) = async_channel::unbounded();
+        let (change_sender, changes) = async_channel::bounded(8);
         let (ready_sender, ready) = std_mpsc::sync_channel(1);
         let alive = Arc::new(AtomicBool::new(false));
         let worker_alive = alive.clone();
@@ -280,7 +278,6 @@ impl PulseConnection {
         }
     }
 
-    /// Queues a command and wakes the worker. Returns false when it is gone.
     fn send(&self, command: PulseCommand) -> bool {
         if self.commands.send(command).is_err() {
             return false;
@@ -290,7 +287,6 @@ impl PulseConnection {
     }
 
     fn wake_command(&self) {
-        // A full pipe already wakes the worker, so a failed write is fine.
         let _ = (&self.wake).write(&[1]);
     }
 }
@@ -315,7 +311,6 @@ impl Drop for PulseConnection {
 struct WakeFd {
     fd: RawFd,
     enabled: Cell<bool>,
-    /// Reused for every poll, so waiting does not allocate.
     fds: RefCell<Vec<libc::pollfd>>,
 }
 
@@ -336,7 +331,6 @@ extern "C" fn poll_with_wake(
     userdata: *mut c_void,
 ) -> c_int {
     // Safety: `userdata` points at the `WakeFd` that outlives the main loop,
-    // and libpulse calls this on the worker thread that owns it.
     let wake = unsafe { &*(userdata as *const WakeFd) };
     if !wake.enabled.get() {
         return poll_retrying(fds, count as libc::nfds_t, timeout);
@@ -357,8 +351,6 @@ extern "C" fn poll_with_wake(
 
     let result = poll_retrying(all.as_mut_ptr(), all.len() as libc::nfds_t, timeout);
     if result >= 0 {
-        // Only libpulse's entries are written back; ours is drained by the
-        // worker.
         unsafe {
             std::ptr::copy_nonoverlapping(all.as_ptr(), fds, len);
         }
@@ -517,14 +509,12 @@ fn pulse_worker(
     alive.store(false, Ordering::SeqCst);
 }
 
-/// Blocks until the server has work or `deadline` passes, then dispatches.
 fn wait_until(mainloop: &mut Mainloop, context: &Context, deadline: Instant) -> Result<(), String> {
     let remaining = deadline.saturating_duration_since(Instant::now());
     let timeout = MicroSeconds(u64::try_from(remaining.as_micros()).unwrap_or(u64::MAX));
     run_once(mainloop, context, Some(timeout))
 }
 
-/// Blocks until the server or the command wake pipe has work, then dispatches.
 fn pump(mainloop: &mut Mainloop, context: &Context) -> Result<(), String> {
     run_once(mainloop, context, None)
 }
@@ -554,7 +544,6 @@ fn run_once(
 #[derive(Debug, Default)]
 struct PulseCache {
     names: HashMap<(EndpointKind, u32), String>,
-    /// The per-channel volumes from the last read, so a write keeps balance.
     channels: HashMap<(EndpointKind, u32), ChannelVolumes>,
 }
 
@@ -914,8 +903,6 @@ fn finish<C: ?Sized>(
     }
 }
 
-/// Scales the current channel volumes so their average is `volume`, keeping
-/// the balance between channels. Each channel stays at or below `max`.
 fn scaled_volumes(current: Option<ChannelVolumes>, volume: f64, max: f64) -> ChannelVolumes {
     let target = normalized_to_volume(volume);
     let mut volumes = match current {
@@ -1007,7 +994,6 @@ mod tests {
         let scaled = scaled_volumes(Some(current), 0.3, 1.5);
         let values: Vec<u32> = scaled.get().iter().map(|volume| volume.0).collect();
 
-        // Integer volumes round, so allow one unit either way.
         for (value, expected) in values.iter().zip([normal(0.4), normal(0.2)]) {
             assert!(value.abs_diff(expected) <= 1, "{values:?}");
         }

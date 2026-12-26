@@ -1,5 +1,3 @@
-//! Source resolution and the external NDJSON runner.
-
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -14,6 +12,7 @@ use super::model::{
     dedupe_ids, ActionDef, After, ItemState, LaunchMode, MenuDef, MenuIcon, MenuItem, MenuValue,
     SourceDef, SourceKind, Template, MAX_LINE_BYTES, MAX_OUTPUT_BYTES,
 };
+use super::query::SearchIndex;
 use super::usage::{self, Usage};
 use crate::paths::NoshPaths;
 
@@ -22,12 +21,8 @@ pub mod files;
 pub mod menus;
 pub mod static_source;
 
-/// Used for a launcher entry whose menu does not set an icon.
 pub(crate) const MENU_ICON: &str = "view-app-grid-symbolic";
 
-/// Builds the item that opens a menu by id. The `menus` builtin and the
-/// `apps` builtin share it, so a menu looks and opens the same from both. Only
-/// `apps` ranks by usage and records the launch.
 pub(crate) fn menu_entry_item(id: &str, def: &MenuDef) -> MenuItem {
     let mut item = MenuItem::new(format!("menu-{id}"), def.title.clone());
     item.description = def.description.clone().or_else(|| Some(id.to_string()));
@@ -42,8 +37,6 @@ pub(crate) fn menu_entry_item(id: &str, def: &MenuDef) -> MenuItem {
         command: vec![executable(), "menu".to_string(), id.to_string()],
         keep_open: false,
         after: After::Close,
-        // The helper only forwards a command to the running instance, so a
-        // session-manager wrapper would add a hop for nothing.
         launch: LaunchMode::Detached,
         terminal: false,
     });
@@ -56,7 +49,6 @@ fn executable() -> String {
         .unwrap_or_else(|_| "nosh".to_string())
 }
 
-/// The environment a builtin source reads.
 #[derive(Debug, Clone)]
 pub struct SourceEnv {
     pub home: PathBuf,
@@ -67,9 +59,6 @@ pub struct SourceEnv {
 }
 
 impl SourceEnv {
-    /// Reads the directories from the process environment. The launch history
-    /// is in memory only, so nothing touches the user's file unless the caller
-    /// loads it: see [`SourceEnv::with_paths`].
     pub fn from_env() -> Self {
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
@@ -105,7 +94,6 @@ impl SourceEnv {
         }
     }
 
-    /// Reads the config and the launch history from `paths`.
     pub fn with_paths(mut self, paths: &NoshPaths) -> Self {
         self.config_dir = paths.config_dir.clone();
         self.usage = Arc::new(Usage::load(paths.app_usage(), usage::now()));
@@ -129,22 +117,28 @@ pub enum SourceError {
     Exit { status: String },
 }
 
-/// A function from a query to a list of items.
 #[async_trait]
 pub trait MenuSource: Send + Sync {
     async fn query(&self, query: &str) -> Result<Vec<MenuItem>, SourceError>;
+
+    async fn shared_index(&self) -> Result<Option<Arc<SearchIndex>>, SourceError> {
+        Ok(None)
+    }
+
+    async fn query_limited(&self, query: &str, limit: usize) -> Result<Vec<MenuItem>, SourceError> {
+        let mut items = self.query(query).await?;
+        items.truncate(limit);
+        Ok(items)
+    }
 
     /// Called after an item from this source launches. Sources that rank by
     /// usage record the launch here. It runs on the service loop, so file IO
     /// belongs on a blocking thread. The default does nothing.
     fn record_use(&self, _item: &MenuItem) {}
 
-    /// Drops anything the source cached, so the next query reads afresh.
-    /// The service calls it on a reload. The default does nothing.
     fn reset(&self) {}
 }
 
-/// Resolves a source definition into a runnable source.
 pub fn menu_source(
     def: &SourceDef,
     template: Template,
@@ -194,13 +188,6 @@ impl MenuSource for ExternalSource {
     }
 }
 
-/// Runs an external source and parses its NDJSON output.
-///
-/// The query is appended as the final argument after the configured command
-/// words, so `["python", "list.py"]` becomes `python list.py <query>`.
-///
-/// An item that has no action of its own stays enabled when the menu defines a
-/// default action, and is marked disabled otherwise.
 pub async fn run_external(
     def: &SourceDef,
     query: &str,

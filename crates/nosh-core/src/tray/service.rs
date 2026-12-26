@@ -1,10 +1,5 @@
-//! The tray service.
-//!
-//! Resolves the watcher role, keeps one proxy per item, and owns every
-//! DBusMenu call. Every blocking risk is bounded: menu calls have a timeout and
-//! property refreshes are debounced.
-
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -12,18 +7,21 @@ use std::time::{Duration, Instant};
 use async_channel::{Receiver, Sender};
 use futures_util::stream::{select_all, SelectAll};
 use futures_util::StreamExt;
+use serde::de::{self, Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use zbus::proxy::OwnerChangedStream;
 use zbus::proxy::SignalStream;
-use zbus::{Connection, OwnedObjectPath, OwnedVariant, Proxy};
+use zbus::{Connection, OwnedObjectPath, OwnedVariant, Proxy, Signature};
 
 use crate::backoff::{Backoff, RetryPolicy};
 use crate::error::BackendError;
 use crate::event::Emitter;
+use crate::properties::PropertyValue;
 use crate::service::{seed, stop_task, wait_or_closed};
 use crate::tray::focus::{HyprlandFocus, WindowFocus, WindowFocusRef, WindowHint};
 use crate::tray::icon::{pick_pixmap, IconCache, PIXMAP_TARGET_SIZE};
 use crate::tray::menu::{DbusMenuClient, MENU_TIMEOUT};
-use crate::tray::model::{get, TrayCategory, TrayItemModel, TrayMenu, TrayStatus};
+use crate::tray::model::IconPixmap;
+use crate::tray::model::{TrayCategory, TrayItemModel, TrayMenu, TrayStatus};
 use crate::tray::registration::Registration;
 use crate::tray::watcher::bus_name_has_owner;
 use crate::tray::watcher::{
@@ -35,21 +33,15 @@ use crate::tray::TrayEvent;
 pub const ITEM_INTERFACE: &str = "org.kde.StatusNotifierItem";
 pub const PROPERTIES_INTERFACE: &str = "org.freedesktop.DBus.Properties";
 
-/// The number of item commands that may wait before new ones are dropped.
 const COMMAND_CAPACITY: usize = 32;
 
-/// The longest a focus lookup may take before the click falls back to
-/// `Activate`.
 const FOCUS_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone)]
 pub struct TrayServiceConfig {
     pub retry: RetryPolicy,
-    /// A session that lasted this long resets the backoff.
     pub stable_connection: Duration,
-    /// How long to wait after a `New*` signal before re-reading properties.
     pub debounce: Duration,
-    /// The longest one item property read or activation call may take.
     pub item_timeout: Duration,
     pub menu_timeout: Duration,
 }
@@ -91,14 +83,11 @@ impl TrayService {
         }
     }
 
-    /// Replaces the window focus backend. `None` disables focus resolution and
-    /// makes every activation go straight to the item.
     pub fn with_focus(mut self, focus: Option<WindowFocusRef>) -> Self {
         self.focus = focus;
         self
     }
 
-    /// Runs until the command receiver closes or the event receiver is dropped.
     pub async fn run(self, commands: Receiver<TrayCommand>, events: impl Into<Emitter<TrayEvent>>) {
         let events = events.into();
         let mut backoff = Backoff::new(self.config.retry, seed());
@@ -196,8 +185,7 @@ async fn run_session(
     let (item_events_tx, item_events) = async_channel::unbounded();
     let icons = Arc::new(IconCache::default());
     let mut items: BTreeMap<String, ItemRuntime> = BTreeMap::new();
-    let mut models: Vec<TrayItemModel> = Vec::new();
-    let mut menus: HashMap<String, TrayMenu> = HashMap::new();
+    let mut visible: HashSet<String> = HashSet::new();
     // Tags each item task, so events a stopped task queued before it was
     // removed cannot bring its item back.
     let mut next_generation: u64 = 0;
@@ -255,14 +243,7 @@ async fn run_session(
                         );
                     }
                     Ok(WatcherChange::Unregistered(item_id)) => {
-                        remove_item(
-                            &item_id,
-                            &mut items,
-                            &mut models,
-                            &mut menus,
-                            events,
-                        )
-                        .await?;
+                        remove_item(&item_id, &mut items, &mut visible, events).await?;
                     }
                     Err(_) => break,
                 }
@@ -276,17 +257,9 @@ async fn run_session(
             event = item_events.recv() => {
                 let Ok((generation, event)) = event else { break };
                 if !is_current(&items, generation, &event) {
-                    // A task that was already replaced or removed.
                     continue;
                 }
-                apply_item_event(
-                    event,
-                    &mut items,
-                    &mut models,
-                    &mut menus,
-                    events,
-                )
-                .await?;
+                apply_item_event(event, &mut items, &mut visible, events).await?;
             }
             _ = &mut task => {
                 tracing::debug!(backend, "the tray watcher session ended");
@@ -302,7 +275,6 @@ async fn run_session(
     Ok(())
 }
 
-/// Whether `event` comes from the task that currently runs its item.
 fn is_current(
     items: &BTreeMap<String, ItemRuntime>,
     generation: u64,
@@ -316,22 +288,12 @@ fn is_current(
 async fn apply_item_event(
     event: TrayItemEvent,
     items: &mut BTreeMap<String, ItemRuntime>,
-    models: &mut Vec<TrayItemModel>,
-    menus: &mut HashMap<String, TrayMenu>,
+    visible: &mut HashSet<String>,
     events: &Emitter<TrayEvent>,
 ) -> Result<(), ()> {
     match event {
         TrayItemEvent::Added { item, menu } => {
-            let item_id = item.item_id.clone();
-            upsert_model(models, item.clone());
-            match menu.clone() {
-                Some(menu) => {
-                    menus.insert(item_id, menu);
-                }
-                None => {
-                    menus.remove(&item_id);
-                }
-            }
+            visible.insert(item.item_id.clone());
             if events
                 .send(TrayEvent::ItemAdded { item, menu })
                 .await
@@ -341,20 +303,12 @@ async fn apply_item_event(
             }
         }
         TrayItemEvent::Updated(item) => {
-            upsert_model(models, item.clone());
+            visible.insert(item.item_id.clone());
             if events.send(TrayEvent::ItemUpdated { item }).await.is_err() {
                 return Err(());
             }
         }
         TrayItemEvent::Menu { item_id, menu } => {
-            match menu.clone() {
-                Some(menu) => {
-                    menus.insert(item_id.clone(), menu);
-                }
-                None => {
-                    menus.remove(&item_id);
-                }
-            }
             if events
                 .send(TrayEvent::MenuUpdated { item_id, menu })
                 .await
@@ -364,7 +318,7 @@ async fn apply_item_event(
             }
         }
         TrayItemEvent::Removed(item_id) => {
-            remove_item(&item_id, items, models, menus, events).await?;
+            remove_item(&item_id, items, visible, events).await?;
         }
     }
 
@@ -374,19 +328,14 @@ async fn apply_item_event(
 async fn remove_item(
     item_id: &str,
     items: &mut BTreeMap<String, ItemRuntime>,
-    models: &mut Vec<TrayItemModel>,
-    menus: &mut HashMap<String, TrayMenu>,
+    visible: &mut HashSet<String>,
     events: &Emitter<TrayEvent>,
 ) -> Result<(), ()> {
     if let Some(mut runtime) = items.remove(item_id) {
         stop_task(&mut runtime.task).await;
     }
 
-    let was_visible = models.iter().any(|model| model.item_id == item_id);
-    models.retain(|model| model.item_id != item_id);
-    menus.remove(item_id);
-
-    if was_visible
+    if visible.remove(item_id)
         && events
             .send(TrayEvent::ItemRemoved {
                 item_id: item_id.to_string(),
@@ -431,17 +380,6 @@ fn route_command(command: TrayCommand, items: &BTreeMap<String, ItemRuntime>) {
     }
 }
 
-fn upsert_model(models: &mut Vec<TrayItemModel>, item: TrayItemModel) {
-    if let Some(existing) = models
-        .iter_mut()
-        .find(|existing| existing.item_id == item.item_id)
-    {
-        *existing = item;
-    } else {
-        models.push(item);
-    }
-}
-
 async fn announce_session(events: &Emitter<TrayEvent>, backend: &'static str) -> Result<(), ()> {
     if events
         .send(TrayEvent::BackendChanged { backend })
@@ -465,15 +403,12 @@ async fn report_unavailable(events: &Emitter<TrayEvent>) -> Result<(), ()> {
 }
 
 struct ItemRuntime {
-    /// Matches the generation on every event this item's task sends.
     generation: u64,
-    /// The unique owner plus object path. Equivalent registrations share it.
     dedupe_key: String,
     command_tx: Sender<TrayItemCommand>,
     task: tokio::task::JoinHandle<()>,
 }
 
-/// Resolves a registration to its unique bus owner and object path.
 async fn registration_key(connection: &Connection, registration: &Registration) -> String {
     let owner = match zbus::fdo::DBusProxy::new(connection).await {
         Ok(dbus) => match zbus::names::BusName::try_from(registration.bus_name.clone()) {
@@ -531,8 +466,6 @@ impl TrayItemEvent {
     }
 }
 
-/// The sending half an item task uses. Every event carries the task's
-/// generation.
 #[derive(Clone)]
 struct ItemEvents {
     generation: u64,
@@ -637,7 +570,6 @@ async fn run_item(
         None => None,
     };
 
-    // Show the item first: a slow menu should not hold back its icon.
     if events
         .send(TrayItemEvent::Added {
             item: model.clone(),
@@ -668,10 +600,7 @@ async fn run_item(
         return;
     }
 
-    // When the item's properties are read next. Set by a change signal or a
-    // failed read.
     let mut refresh_at: Option<Instant> = None;
-    // When the menu layout is read next. Set by a layout change signal.
     let mut menu_refresh_at: Option<Instant> = None;
 
     loop {
@@ -719,7 +648,6 @@ async fn run_item(
                         }
                     }
                     Err(error) => {
-                        // Keep showing the last model and try again later.
                         let delay = backoff.next_delay();
                         tracing::debug!(item_id, %error, ?delay, "a tray item read failed, retrying");
                         refresh_at = Some(Instant::now() + delay);
@@ -788,8 +716,6 @@ async fn handle_item_command(command: TrayItemCommand, context: ItemContext<'_>)
 
     match command {
         TrayItemCommand::Activate { x, y } => {
-            // Focus an existing window; otherwise `Activate` launches the
-            // application.
             if let Some(focus) = focus {
                 if focus_window(focus, proxy.connection(), model, timeout).await {
                     return;
@@ -819,8 +745,6 @@ async fn handle_item_command(command: TrayItemCommand, context: ItemContext<'_>)
         TrayItemCommand::MenuAboutToShow => {
             if let Some(client) = menu_client {
                 client.about_to_show().await;
-                // An unchanged menu is not sent again, so the open popover is
-                // left alone.
                 if let Some(fresh) = client
                     .layout()
                     .await
@@ -844,7 +768,6 @@ async fn handle_item_command(command: TrayItemCommand, context: ItemContext<'_>)
     }
 }
 
-/// Calls one of the item's `(x, y)` methods. Failures are logged and dropped.
 async fn call_item(
     proxy: &Proxy<'static>,
     item_id: &str,
@@ -860,8 +783,6 @@ async fn call_item(
     }
 }
 
-/// Applies one DBusMenu signal. Returns whether the layout must be read
-/// again.
 async fn handle_menu_message(
     message: &zbus::Message,
     menu: &mut Option<TrayMenu>,
@@ -892,7 +813,6 @@ async fn handle_menu_message(
             };
 
             let Some(current) = menu.as_mut() else {
-                // Nothing to apply the change to, so read the whole menu.
                 return true;
             };
             let changed = current.apply_updates(&updated) | current.apply_removed(&removed);
@@ -937,7 +857,7 @@ async fn read_model(
         .await
         .map_err(unavailable)?;
 
-        let values: HashMap<String, OwnedVariant> = properties
+        let values: TrayProperties = properties
             .call("GetAll", &(ITEM_INTERFACE,))
             .await
             .map_err(unavailable)?;
@@ -949,11 +869,157 @@ async fn read_model(
         .await
         .map_err(|_| BackendError::Unavailable("a tray item property read timed out".into()))??;
 
-    Ok(model_from_properties(registration, &values, icons))
+    Ok(model_from_properties(registration, values, icons))
 }
 
-/// Focuses a window for an item. A failure returns `false`, so the caller
-/// falls back to `Activate`.
+type PixmapSource = (i32, i32, Vec<u8>);
+type RawToolTipTuple = (String, Vec<PixmapSource>, String, String);
+
+/// The StatusNotifierItem properties `model_from_properties` reads.
+///
+/// Deserializing the whole `GetAll` reply as `HashMap<String, OwnedVariant>`
+/// makes zbus store every byte of an icon pixmap as a separate variant, which
+/// turns a 64 KiB icon into several megabytes of allocations. This type reads
+/// each wanted property directly into its concrete type and skips the rest
+/// without allocating, while still accepting missing or mistyped properties.
+#[derive(Debug, Default)]
+struct TrayProperties {
+    id: Option<String>,
+    title: Option<String>,
+    status: Option<String>,
+    category: Option<String>,
+    tooltip: Option<RawToolTip>,
+    icon_theme_path: Option<String>,
+    icon_name: Option<String>,
+    icon_pixmap: Option<Vec<PixmapSource>>,
+    attention_icon_name: Option<String>,
+    attention_icon_pixmap: Option<Vec<PixmapSource>>,
+    menu: Option<OwnedObjectPath>,
+    is_item_menu: Option<bool>,
+}
+
+#[derive(Debug)]
+struct RawToolTip {
+    title: String,
+    description: String,
+}
+
+impl zbus::Type for RawToolTip {
+    const SIGNATURE: &'static Signature = RawToolTipTuple::SIGNATURE;
+}
+
+impl<'de> Deserialize<'de> for RawToolTip {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct ToolTipVisitor;
+
+        impl<'de> Visitor<'de> for ToolTipVisitor {
+            type Value = RawToolTip;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a StatusNotifierItem tooltip")
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                let _: IgnoredAny = seq
+                    .next_element()?
+                    .ok_or_else(|| de::Error::invalid_length(0, &self))?;
+                let _: IgnoredAny = seq
+                    .next_element()?
+                    .ok_or_else(|| de::Error::invalid_length(1, &self))?;
+                let title: String = seq
+                    .next_element()?
+                    .ok_or_else(|| de::Error::invalid_length(2, &self))?;
+                let description: String = seq
+                    .next_element()?
+                    .ok_or_else(|| de::Error::invalid_length(3, &self))?;
+                Ok(RawToolTip { title, description })
+            }
+        }
+
+        deserializer.deserialize_tuple(4, ToolTipVisitor)
+    }
+}
+
+impl zbus::Type for TrayProperties {
+    const SIGNATURE: &'static Signature = <HashMap<String, OwnedVariant>>::SIGNATURE;
+}
+
+impl<'de> Deserialize<'de> for TrayProperties {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct PropertiesVisitor;
+
+        impl<'de> Visitor<'de> for PropertiesVisitor {
+            type Value = TrayProperties;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a StatusNotifierItem property map")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut properties = TrayProperties::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "Id" => properties.id = map.next_value::<PropertyValue<String>>()?.0,
+                        "Title" => properties.title = map.next_value::<PropertyValue<String>>()?.0,
+                        "Status" => {
+                            properties.status = map.next_value::<PropertyValue<String>>()?.0
+                        }
+                        "Category" => {
+                            properties.category = map.next_value::<PropertyValue<String>>()?.0
+                        }
+                        "ToolTip" => {
+                            properties.tooltip = map.next_value::<PropertyValue<RawToolTip>>()?.0
+                        }
+                        "IconThemePath" => {
+                            properties.icon_theme_path =
+                                map.next_value::<PropertyValue<String>>()?.0
+                        }
+                        "IconName" => {
+                            properties.icon_name = map.next_value::<PropertyValue<String>>()?.0
+                        }
+                        "IconPixmap" => {
+                            properties.icon_pixmap =
+                                map.next_value::<PropertyValue<Vec<PixmapSource>>>()?.0
+                        }
+                        "AttentionIconName" => {
+                            properties.attention_icon_name =
+                                map.next_value::<PropertyValue<String>>()?.0
+                        }
+                        "AttentionIconPixmap" => {
+                            properties.attention_icon_pixmap =
+                                map.next_value::<PropertyValue<Vec<PixmapSource>>>()?.0
+                        }
+                        "Menu" => {
+                            properties.menu = map.next_value::<PropertyValue<OwnedObjectPath>>()?.0
+                        }
+                        "ItemIsMenu" => {
+                            properties.is_item_menu = map.next_value::<PropertyValue<bool>>()?.0
+                        }
+                        _ => {
+                            let _: IgnoredAny = map.next_value()?;
+                        }
+                    }
+                }
+                Ok(properties)
+            }
+        }
+
+        deserializer.deserialize_map(PropertiesVisitor)
+    }
+}
+
 async fn focus_window(
     focus: &dyn WindowFocus,
     connection: &Connection,
@@ -977,8 +1043,6 @@ async fn focus_window(
     }
 }
 
-/// The process that owns the item's bus name, used to match a window that has
-/// no recognizable name.
 async fn connection_pid(connection: &Connection, bus_name: &str, timeout: Duration) -> Option<u32> {
     let name = zbus::names::BusName::try_from(bus_name.to_string()).ok()?;
     let proxy = tokio::time::timeout(timeout, zbus::fdo::DBusProxy::new(connection))
@@ -993,61 +1057,70 @@ async fn connection_pid(connection: &Connection, bus_name: &str, timeout: Durati
 
 fn model_from_properties(
     registration: &Registration,
-    values: &HashMap<String, OwnedVariant>,
+    values: TrayProperties,
     icons: &IconCache,
 ) -> TrayItemModel {
-    let id = get::<String>(values, "Id").unwrap_or_default();
-    let title = get::<String>(values, "Title").unwrap_or_default();
-    let status = TrayStatus::parse(&get::<String>(values, "Status").unwrap_or_default());
-    let category = TrayCategory::parse(&get::<String>(values, "Category").unwrap_or_default());
+    let TrayProperties {
+        id,
+        title,
+        status,
+        category,
+        tooltip,
+        icon_theme_path,
+        icon_name,
+        icon_pixmap,
+        attention_icon_name,
+        attention_icon_pixmap,
+        menu,
+        is_item_menu,
+    } = values;
 
-    let tooltip = get::<(String, Vec<(i32, i32, Vec<u8>)>, String, String)>(values, "ToolTip");
+    let id = id.unwrap_or_default();
+    let title = title.unwrap_or_default();
+    let status = TrayStatus::parse(status.as_deref().unwrap_or_default());
+    let category = TrayCategory::parse(category.as_deref().unwrap_or_default());
+
     let (tooltip_title, tooltip_description) = match tooltip {
-        Some((_, _, tooltip_title, description)) => (
-            if tooltip_title.is_empty() {
+        Some(tooltip) => (
+            if tooltip.title.is_empty() {
                 title.clone()
             } else {
-                tooltip_title
+                tooltip.title
             },
-            description,
+            tooltip.description,
         ),
         None => (title.clone(), String::new()),
     };
 
-    let icon_theme_path = get::<String>(values, "IconThemePath")
+    let icon_theme_path = icon_theme_path
         .filter(|path| !path.is_empty())
         .map(PathBuf::from);
 
-    let normal_name = get::<String>(values, "IconName").filter(|name| !name.is_empty());
-    let normal_pixmap = pick_pixmap(
-        &get::<Vec<(i32, i32, Vec<u8>)>>(values, "IconPixmap").unwrap_or_default(),
-        PIXMAP_TARGET_SIZE,
-    );
-
+    let normal_name = icon_name.filter(|name| !name.is_empty());
     let (icon_name, icon_pixmap) = if status == TrayStatus::NeedsAttention {
-        let attention_name =
-            get::<String>(values, "AttentionIconName").filter(|name| !name.is_empty());
-        let attention_pixmap = pick_pixmap(
-            &get::<Vec<(i32, i32, Vec<u8>)>>(values, "AttentionIconPixmap").unwrap_or_default(),
-            PIXMAP_TARGET_SIZE,
-        );
-        if attention_name.is_some() || attention_pixmap.is_some() {
-            (attention_name, attention_pixmap)
+        let attention_name = attention_icon_name.filter(|name| !name.is_empty());
+        if let Some(name) = attention_name {
+            (Some(name), None)
+        } else if let Some(pixmap) = attention_icon_pixmap
+            .as_deref()
+            .and_then(|pixmaps| pick_pixmap(pixmaps, PIXMAP_TARGET_SIZE))
+        {
+            (None, Some(pixmap))
         } else {
-            (normal_name, normal_pixmap)
+            decode_icon(normal_name, icon_pixmap.as_deref())
         }
     } else {
-        (normal_name, normal_pixmap)
+        decode_icon(normal_name, icon_pixmap.as_deref())
     };
 
     let icon_file = icon_name
         .as_deref()
         .and_then(|name| resolve_icon_file(name, icon_theme_path.as_deref(), icons));
 
-    let menu_path = get::<OwnedObjectPath>(values, "Menu")
+    let menu_path = menu
         .map(|path| path.as_str().to_string())
         .filter(|path| !path.is_empty() && path != "/");
-    let is_menu = get::<bool>(values, "ItemIsMenu").unwrap_or(false);
+    let is_menu = is_item_menu.unwrap_or(false);
 
     TrayItemModel {
         item_id: registration.item_id(),
@@ -1066,6 +1139,17 @@ fn model_from_properties(
         menu_path,
         is_menu,
     }
+}
+
+fn decode_icon(
+    name: Option<String>,
+    pixmaps: Option<&[PixmapSource]>,
+) -> (Option<String>, Option<IconPixmap>) {
+    if name.is_some() {
+        return (name, None);
+    }
+    let pixmap = pixmaps.and_then(|pixmaps| pick_pixmap(pixmaps, PIXMAP_TARGET_SIZE));
+    (None, pixmap)
 }
 
 fn resolve_icon_file(name: &str, theme_path: Option<&Path>, icons: &IconCache) -> Option<PathBuf> {
@@ -1114,7 +1198,6 @@ async fn next_owner(stream: &mut Option<OwnerChangedStream<'static>>) -> Option<
     }
 }
 
-/// Waits until `deadline`, or forever when there is none.
 async fn sleep_until(deadline: Option<Instant>) {
     match deadline {
         Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
@@ -1151,17 +1234,22 @@ mod tests {
         OwnedVariant::try_from(value.into()).unwrap()
     }
 
-    fn values(entries: &[(&str, OwnedVariant)]) -> HashMap<String, OwnedVariant> {
-        entries
+    fn properties(entries: &[(&str, OwnedVariant)]) -> TrayProperties {
+        use zbus::wire::{serialized::Context, to_bytes, LE};
+
+        let map: HashMap<String, OwnedVariant> = entries
             .iter()
             .map(|(key, value)| (key.to_string(), value.clone()))
-            .collect()
+            .collect();
+        let bytes = to_bytes(Context::new(LE, 0), &map).unwrap();
+        let (properties, _): (TrayProperties, usize) = bytes.deserialize().unwrap();
+        properties
     }
 
     #[test]
     fn item_properties_map_to_the_model() {
         let cache = IconCache::default();
-        let map = values(&[
+        let map = properties(&[
             ("Id", value("discord")),
             ("Title", value("Discord")),
             ("Status", value("Active")),
@@ -1183,7 +1271,7 @@ mod tests {
             ("ItemIsMenu", value(false)),
         ]);
 
-        let model = model_from_properties(&registration(), &map, &cache);
+        let model = model_from_properties(&registration(), map, &cache);
         assert_eq!(model.item_id, ":1.42/StatusNotifierItem");
         assert_eq!(model.id, "discord");
         assert_eq!(model.title, "Discord");
@@ -1199,15 +1287,15 @@ mod tests {
     #[test]
     fn a_root_menu_path_is_not_a_menu() {
         let cache = IconCache::default();
-        let map = values(&[("Menu", value(OwnedObjectPath::try_from("/").unwrap()))]);
-        let model = model_from_properties(&registration(), &map, &cache);
+        let map = properties(&[("Menu", value(OwnedObjectPath::try_from("/").unwrap()))]);
+        let model = model_from_properties(&registration(), map, &cache);
         assert_eq!(model.menu_path, None);
     }
 
     #[test]
     fn the_tooltip_falls_back_to_the_item_title() {
         let cache = IconCache::default();
-        let map = values(&[
+        let map = properties(&[
             ("Title", value("Item")),
             (
                 "ToolTip",
@@ -1220,7 +1308,7 @@ mod tests {
             ),
         ]);
 
-        let model = model_from_properties(&registration(), &map, &cache);
+        let model = model_from_properties(&registration(), map, &cache);
         assert_eq!(model.tooltip_title, "Item");
         assert_eq!(model.tooltip_description, "Description");
     }
@@ -1228,37 +1316,37 @@ mod tests {
     #[test]
     fn a_needs_attention_item_prefers_the_attention_icon() {
         let cache = IconCache::default();
-        let map = values(&[
+        let map = properties(&[
             ("Status", value("NeedsAttention")),
             ("IconName", value("normal")),
             ("AttentionIconName", value("attention")),
         ]);
 
-        let model = model_from_properties(&registration(), &map, &cache);
+        let model = model_from_properties(&registration(), map, &cache);
         assert_eq!(model.icon_name.as_deref(), Some("attention"));
     }
 
     #[test]
     fn a_needs_attention_item_without_an_attention_icon_uses_the_normal_one() {
         let cache = IconCache::default();
-        let map = values(&[
+        let map = properties(&[
             ("Status", value("NeedsAttention")),
             ("IconName", value("normal")),
         ]);
 
-        let model = model_from_properties(&registration(), &map, &cache);
+        let model = model_from_properties(&registration(), map, &cache);
         assert_eq!(model.icon_name.as_deref(), Some("normal"));
     }
 
     #[test]
     fn a_zero_sized_pixmap_is_ignored() {
         let cache = IconCache::default();
-        let map = values(&[
+        let map = properties(&[
             ("IconName", value("fallback")),
             ("IconPixmap", value(vec![(0i32, 0i32, Vec::<u8>::new())])),
         ]);
 
-        let model = model_from_properties(&registration(), &map, &cache);
+        let model = model_from_properties(&registration(), map, &cache);
         assert_eq!(model.icon_name.as_deref(), Some("fallback"));
         assert!(model.icon_pixmap.is_none());
         assert_eq!(
@@ -1270,10 +1358,57 @@ mod tests {
     #[test]
     fn a_missing_pixmap_property_does_not_break_the_model() {
         let cache = IconCache::default();
-        let map = values(&[("Title", value("Only a title"))]);
-        let model = model_from_properties(&registration(), &map, &cache);
+        let map = properties(&[("Title", value("Only a title"))]);
+        let model = model_from_properties(&registration(), map, &cache);
         assert!(model.icon_pixmap.is_none());
         assert_eq!(model.icon(), None);
+    }
+
+    #[test]
+    fn a_named_icon_drops_the_pixmap() {
+        let cache = IconCache::default();
+        let map = properties(&[
+            ("IconName", value("named")),
+            ("IconPixmap", value(vec![(1i32, 1i32, vec![0u8; 4])])),
+        ]);
+
+        let model = model_from_properties(&registration(), map, &cache);
+        assert_eq!(model.icon_name.as_deref(), Some("named"));
+        assert!(model.icon_pixmap.is_none());
+    }
+
+    #[test]
+    fn a_tooltip_pixmap_and_unknown_properties_are_skipped() {
+        let cache = IconCache::default();
+        let map = properties(&[
+            (
+                "ToolTip",
+                value((
+                    "tooltip-icon".to_string(),
+                    vec![(2i32, 2i32, vec![7u8; 16])],
+                    "Title".to_string(),
+                    "Description".to_string(),
+                )),
+            ),
+            (
+                "OverlayIconPixmap",
+                value(vec![(4i32, 4i32, vec![1u8; 64])]),
+            ),
+        ]);
+
+        let model = model_from_properties(&registration(), map, &cache);
+        assert_eq!(model.tooltip_title, "Title");
+        assert_eq!(model.tooltip_description, "Description");
+    }
+
+    #[test]
+    fn a_mistyped_property_is_ignored() {
+        let cache = IconCache::default();
+        let map = properties(&[("Id", value(42i32)), ("Title", value("Title"))]);
+
+        let model = model_from_properties(&registration(), map, &cache);
+        assert!(model.id.is_empty());
+        assert_eq!(model.title, "Title");
     }
 
     fn item(id: &str) -> TrayItemModel {
@@ -1332,15 +1467,6 @@ mod tests {
         assert!(layout_is_stale(Some(&menu), Some(0)));
         assert!(layout_is_stale(Some(&menu), None));
         assert!(layout_is_stale(None, Some(3)));
-    }
-
-    #[test]
-    fn upsert_replaces_an_existing_item_in_place() {
-        let mut models = vec![item("a"), item("b")];
-        upsert_model(&mut models, item("a"));
-        assert_eq!(models.len(), 2);
-        assert_eq!(models[0].item_id, "a");
-        assert_eq!(models[1].item_id, "b");
     }
 
     #[test]

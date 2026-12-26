@@ -1,5 +1,3 @@
-//! The `files` builtin. It lists files in one directory, optionally recursing.
-
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -13,9 +11,7 @@ use crate::menu::query::SearchIndex;
 
 const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "gif", "avif", "bmp"];
 
-/// How many directory levels below the root a recursive scan enters.
 const MAX_DEPTH: usize = 32;
-/// How many files a scan lists at most.
 const MAX_ITEMS: usize = 50_000;
 
 #[derive(Debug, Deserialize)]
@@ -39,13 +35,11 @@ pub struct FilesSource {
 struct Shared {
     scan: Scan,
     cache: Mutex<Option<Arc<SearchIndex>>>,
-    /// Held for a whole walk, so overlapping searches share one.
     walking: Mutex<()>,
     /// Bumped by `reset`, so a walk that started before it is not cached.
     epoch: AtomicU64,
 }
 
-/// What to scan.
 struct Scan {
     root: PathBuf,
     extensions: Vec<String>,
@@ -106,9 +100,6 @@ impl FilesSource {
         })
     }
 
-    /// Returns the scanned items, walking the tree only on the first call
-    /// after creation or [`MenuSource::reset`]. A search per keystroke then
-    /// filters the same list.
     async fn items(&self) -> Result<Arc<SearchIndex>, SourceError> {
         if let Some(items) = lock(&self.shared.cache).clone() {
             return Ok(items);
@@ -144,10 +135,6 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Scan {
-    /// Walks the tree on a blocking thread. Symlinks are followed, a
-    /// directory reached twice is walked once, and the walk stops at
-    /// [`MAX_DEPTH`] levels and [`MAX_ITEMS`] items. An unreadable entry or
-    /// subdirectory is skipped; only an unreadable root is an error.
     fn run(&self) -> Result<Vec<MenuItem>, SourceError> {
         use std::os::unix::fs::MetadataExt;
 
@@ -177,7 +164,6 @@ impl Scan {
 
             for entry in entries {
                 let Ok(entry) = entry else {
-                    // One bad entry does not hide the rest of the directory.
                     continue;
                 };
 
@@ -294,6 +280,14 @@ impl Scan {
 impl MenuSource for FilesSource {
     async fn query(&self, query: &str) -> Result<Vec<MenuItem>, SourceError> {
         Ok(self.items().await?.search(query, usize::MAX))
+    }
+
+    async fn shared_index(&self) -> Result<Option<Arc<SearchIndex>>, SourceError> {
+        Ok(Some(self.items().await?))
+    }
+
+    async fn query_limited(&self, query: &str, limit: usize) -> Result<Vec<MenuItem>, SourceError> {
+        Ok(self.items().await?.search(query, limit))
     }
 
     fn reset(&self) {
@@ -440,6 +434,23 @@ mod tests {
             .collect();
         names.sort();
         assert_eq!(names, vec!["deep", "wall"]);
+    }
+
+    #[tokio::test]
+    async fn the_shared_index_is_reused_and_a_query_can_be_limited() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("a.png"), b"x").unwrap();
+        std::fs::write(directory.path().join("b.png"), b"x").unwrap();
+        let source = FilesSource::from_options(
+            Some(&options(&format!("path = {:?}", directory.path()))),
+            env(directory.path()),
+        )
+        .unwrap();
+
+        let first = source.shared_index().await.unwrap().unwrap();
+        let second = source.shared_index().await.unwrap().unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(source.query_limited("", 1).await.unwrap().len(), 1);
     }
 
     #[tokio::test]

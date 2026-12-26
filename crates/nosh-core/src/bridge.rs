@@ -74,17 +74,8 @@ pub struct CoreSettings {
     pub power: PowerServiceConfig,
 }
 
-/// Capacity of each service's command queue.
-///
-/// Commands are user actions, so a small bound is plenty. When a service falls
-/// behind, its queue fills and further commands for it are dropped and logged;
-/// the other services are not held up.
 const COMMAND_CAPACITY: usize = 64;
-/// How long the services get to finish when the shell quits. It covers the
-/// grace period of the panel feed script and the last state writes.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(4);
-/// How long blocking work, such as a password check, may still hold the
-/// runtime after the services have returned.
 const BLOCKING_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Handle to the core thread.
@@ -94,7 +85,6 @@ const BLOCKING_TIMEOUT: Duration = Duration::from_millis(500);
 pub struct Core {
     commands: ServiceSenders,
     events: Receiver<Event>,
-    /// Reports that the core thread is done. `None` after the shutdown.
     done: Mutex<Option<mpsc::Receiver<()>>>,
 }
 
@@ -126,9 +116,11 @@ impl Core {
     pub fn start_with(settings: CoreSettings) -> Result<Self, CoreError> {
         let menu_map = settings.menu.menus.clone().unwrap_or_default();
 
-        let runtime = tokio::runtime::Builder::new_multi_thread()
+        // One runtime thread is enough for the services. Blocking work runs on
+        // the blocking pool, and each extra worker thread costs a stack and a
+        // glibc malloc arena that stays mapped for the life of the process.
+        let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
-            .thread_name("nosh-core")
             .build()?;
 
         // Events stay unbounded because several services use `try_send` for
@@ -181,7 +173,6 @@ impl Core {
         thread::Builder::new()
             .name("nosh-core".to_string())
             .spawn(move || {
-                // Dropped when the thread ends, also by a panic.
                 let _done = done_tx;
                 runtime.block_on(async move {
                     let bind_sync = Hyprland::detect()
@@ -290,8 +281,6 @@ impl Core {
                                 .run(session_lock_receiver, events.clone()),
                         ),
                     ];
-                    // The services own a clone. Dropping the original closes the
-                    // channel when every service returns.
                     drop(service_events);
 
                     for (name, service) in services {
@@ -318,11 +307,6 @@ impl Core {
         self.events.clone()
     }
 
-    /// Queues a command for its service without blocking.
-    ///
-    /// Each service has its own bounded queue, so a command is dropped (and
-    /// logged) when that service is overwhelmed or has stopped, and no other
-    /// service is affected.
     pub fn send(&self, command: impl Into<Command>) {
         if let Err(error) = self.commands.route(command.into()) {
             tracing::warn!(
@@ -350,11 +334,9 @@ impl Core {
             return;
         };
 
-        // A closed queue is how a service learns the shell is shutting down.
         self.commands.close();
         self.events.close();
 
-        // Nothing is ever sent: the channel closes when the thread ends.
         if done.recv_timeout(SHUTDOWN_TIMEOUT) == Err(mpsc::RecvTimeoutError::Timeout) {
             tracing::warn!("the core did not stop in time");
         }
@@ -371,8 +353,6 @@ fn queue<T>() -> (Sender<T>, Receiver<T>) {
     async_channel::bounded(COMMAND_CAPACITY)
 }
 
-/// Runs one service as its own task, so the services run in parallel and a
-/// panic stops only the service that panicked.
 fn spawn_service(
     name: &'static str,
     service: impl Future<Output = ()> + Send + 'static,
@@ -405,7 +385,6 @@ struct ServiceSenders {
     passive: [Sender<Infallible>; 2],
 }
 
-/// Why [`ServiceSenders::route`] could not queue a command.
 #[derive(Debug, PartialEq, Eq)]
 struct RouteError {
     service: &'static str,
@@ -424,7 +403,6 @@ fn enqueue<T>(sender: &Sender<T>, service: &'static str, command: T) -> Result<(
 }
 
 impl ServiceSenders {
-    /// Queues the command for its service, without waiting.
     fn route(&self, command: Command) -> Result<(), RouteError> {
         match command {
             Command::Workspaces(command) => enqueue(&self.workspaces, "workspaces", command),
@@ -452,7 +430,6 @@ impl ServiceSenders {
         }
     }
 
-    /// Closes every queue, which stops the services.
     fn close(&self) {
         self.workspaces.close();
         self.monitors.close();
@@ -482,8 +459,6 @@ impl ServiceSenders {
 mod tests {
     use super::*;
 
-    /// Every queue holds one command; the receivers are returned so the
-    /// queues stay open.
     #[allow(clippy::type_complexity)]
     fn senders() -> (
         ServiceSenders,
@@ -555,7 +530,6 @@ mod tests {
                 reason: "the service is busy",
             })
         );
-        // Another service still takes commands while audio is full.
         senders
             .route(WorkspaceCommand::Activate("2".to_string()).into())
             .unwrap();

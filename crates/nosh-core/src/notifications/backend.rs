@@ -1,10 +1,3 @@
-//! The daemon-role try tree.
-//!
-//! Own the freedesktop notification name, proxy another daemon, or fall back to
-//! a null role that logs and displays nothing. The service receives the same
-//! request enum in the first two cases.
-
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,9 +8,10 @@ use tokio::sync::oneshot;
 use zbus::fdo::{DBusProxy, RequestNameFlags, RequestNameReply};
 use zbus::names::WellKnownName;
 use zbus::object_server::SignalEmitter;
-use zbus::{interface, Connection, OwnedVariant, Proxy};
+use zbus::{interface, Connection, Proxy};
 
 use crate::error::BackendError;
+use crate::notifications::hints::NotificationHints;
 use crate::notifications::model::{
     CAPABILITIES, SERVER_NAME, SERVER_VENDOR, SERVER_VERSION, SPEC_VERSION,
 };
@@ -26,12 +20,9 @@ pub const NOTIFICATION_SERVICE: &str = "org.freedesktop.Notifications";
 pub const NOTIFICATION_PATH: &str = "/org/freedesktop/Notifications";
 pub const NOTIFICATION_INTERFACE: &str = "org.freedesktop.Notifications";
 
-/// The longest a probe or a proxy call may take.
 const CALL_TIMEOUT: Duration = Duration::from_secs(2);
-/// How long the null role lasts before the other roles are tried again.
 const NULL_ROLE_RETRY: Duration = Duration::from_secs(30);
 
-/// A `Notify` call waiting for an ID from the service.
 pub struct NotifyRequest {
     pub app_name: String,
     pub replaces_id: u32,
@@ -39,40 +30,33 @@ pub struct NotifyRequest {
     pub summary: String,
     pub body: String,
     pub actions: Vec<String>,
-    pub hints: HashMap<String, OwnedVariant>,
+    pub hints: NotificationHints,
     pub expire_timeout: i32,
     pub reply: oneshot::Sender<u32>,
 }
 
-/// A request entering the service from the daemon role.
 pub enum IncomingRequest {
     Notify(NotifyRequest),
-    /// A client called `CloseNotification`. The reply says whether the
-    /// notification was there.
     Close {
         id: u32,
         reply: oneshot::Sender<bool>,
     },
-    /// A proxied daemon reported a close.
     ExternalClosed {
         id: u32,
         reason: u32,
     },
-    /// A proxied daemon reported an action.
     ExternalAction {
         id: u32,
         action: String,
     },
 }
 
-/// Who answers `org.freedesktop.Notifications`.
 pub enum DaemonRole {
     Owner,
     Proxy(Proxy<'static>),
     Null,
 }
 
-/// A running daemon role.
 pub struct NotificationSession {
     pub name: &'static str,
     pub connection: Option<Connection>,
@@ -85,10 +69,8 @@ pub struct NotificationSession {
 pub trait NotificationBackend: Send + Sync {
     fn name(&self) -> &'static str;
 
-    /// Checks whether the role can start. No bus name is claimed here.
     async fn probe(&self) -> Result<(), BackendError>;
 
-    /// Claims the role. A failure lets the resolver try the next candidate.
     async fn start(&self) -> Result<NotificationSession, BackendError>;
 }
 
@@ -96,7 +78,6 @@ pub type NotificationBackendRef = Arc<dyn NotificationBackend>;
 
 type BackendFactory = Arc<dyn Fn() -> NotificationBackendRef + Send + Sync>;
 
-/// A candidate in the daemon try tree.
 #[derive(Clone)]
 pub struct NotificationCandidate {
     pub name: &'static str,
@@ -119,7 +100,6 @@ impl NotificationCandidate {
     }
 }
 
-/// The default candidate list, most specific first.
 pub fn default_candidates() -> Vec<NotificationCandidate> {
     vec![
         NotificationCandidate::new("own-daemon", || Arc::new(OwnDaemonBackend)),
@@ -132,7 +112,6 @@ pub fn default_candidates() -> Vec<NotificationCandidate> {
     ]
 }
 
-/// Owns the notification name and implements the freedesktop daemon.
 pub struct OwnDaemonBackend;
 
 #[async_trait]
@@ -303,8 +282,6 @@ impl NotificationBackend for ExistingDaemonProxyBackend {
     }
 }
 
-/// Stands in while no daemon role is available. Requests cannot arrive because
-/// no name is owned. The role ends by itself so the others are retried.
 pub struct NullNotificationBackend {
     pub retry: Duration,
 }
@@ -361,7 +338,7 @@ impl NotificationsInterface {
         summary: String,
         body: String,
         actions: Vec<String>,
-        hints: HashMap<String, OwnedVariant>,
+        hints: NotificationHints,
         expire_timeout: i32,
     ) -> u32 {
         let (reply, response) = oneshot::channel();

@@ -212,6 +212,12 @@ impl BrightnessService {
                     if std::mem::take(&mut state.discover_again) {
                         self.request_external_discovery(&mut state, &discovery_tx);
                     }
+                    if retry_leftover_restore(&mut state, &self.config, &events)
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
                 }
                 _ = ticker.tick() => {
                     if self.poll(&mut state, &events, false).await.is_err() {
@@ -234,6 +240,12 @@ impl BrightnessService {
                     });
                     if retry {
                         self.request_external_discovery(&mut state, &discovery_tx);
+                    }
+                    if retry_leftover_restore(&mut state, &self.config, &events)
+                        .await
+                        .is_err()
+                    {
+                        return;
                     }
                 }
             }
@@ -621,6 +633,7 @@ struct BrightnessState {
     backlog: VecDeque<BrightnessCommand>,
     capture_tx: Sender<Vec<(BrightnessDeviceId, BrightnessReading)>>,
     capture_rx: Receiver<Vec<(BrightnessDeviceId, BrightnessReading)>>,
+    retry_restore: bool,
 }
 
 impl Default for BrightnessState {
@@ -644,6 +657,7 @@ impl Default for BrightnessState {
             backlog: VecDeque::new(),
             capture_tx,
             capture_rx,
+            retry_restore: false,
         }
     }
 }
@@ -667,6 +681,7 @@ impl BrightnessState {
     fn drop_leftover_levels(&mut self) {
         if self.dim.is_empty() && self.saved == SavedLevels::Leftover {
             self.saved = SavedLevels::None;
+            self.retry_restore = false;
         }
     }
 
@@ -1131,9 +1146,13 @@ async fn complete_restore(
 ) -> Result<(), ()> {
     if batch.missing || !batch.all_ok {
         state.saved = SavedLevels::Leftover;
-    } else if !batch.keep_snapshot {
-        if let Err(error) = snapshot::remove(&batch.path).await {
-            tracing::warn!(%error, "cannot remove the brightness snapshot");
+        state.retry_restore = true;
+    } else {
+        state.retry_restore = false;
+        if !batch.keep_snapshot {
+            if let Err(error) = snapshot::remove(&batch.path).await {
+                tracing::warn!(%error, "cannot remove the brightness snapshot");
+            }
         }
     }
     events.send(BrightnessEvent::Restored).await.map_err(|_| ())
@@ -1291,6 +1310,7 @@ async fn restore(
         return Ok(());
     };
     state.saved = SavedLevels::None;
+    state.retry_restore = false;
     let file = match snapshot::load(path).await {
         Ok(Some(file)) => file,
         Ok(None) => {
@@ -1345,6 +1365,55 @@ async fn restore(
     }
     state.restore = Some(batch);
     Ok(())
+}
+
+/// Applies a snapshot whose restore failed while a display was still waking.
+/// The snapshot stays on disk until every display takes its level, so a write
+/// sent before the display answered is applied again once it is available.
+async fn retry_leftover_restore(
+    state: &mut BrightnessState,
+    config: &BrightnessServiceConfig,
+    events: &Emitter<BrightnessEvent>,
+) -> Result<(), ()> {
+    if !state.retry_restore || !state.dim.is_empty() || state.saved != SavedLevels::Leftover {
+        return Ok(());
+    }
+    let Some(path) = &config.snapshot_path else {
+        return Ok(());
+    };
+    let file = match snapshot::load(path).await {
+        Ok(Some(file)) => file,
+        Ok(None) => {
+            state.retry_restore = false;
+            return Ok(());
+        }
+        Err(error) => {
+            tracing::warn!(%error, "cannot read the brightness snapshot");
+            return Ok(());
+        }
+    };
+
+    let mut differs = false;
+    let mut all_available = !file.devices.is_empty();
+    for entry in &file.devices {
+        let Some(index) = find_entry(state, entry) else {
+            all_available = false;
+            continue;
+        };
+        let device = &state.devices[index].device;
+        if !device.available {
+            all_available = false;
+            continue;
+        }
+        if (device.percent - clamp_percent(entry.percent)).abs() >= PERCENT_EPSILON {
+            differs = true;
+        }
+    }
+    if !differs && !all_available {
+        return Ok(());
+    }
+
+    restore(state, config, DimReason::Idle, events).await
 }
 
 /// Finds the device a snapshot entry belongs to. An I2C bus number alone is not
@@ -2375,6 +2444,101 @@ mod tests {
         };
         dim(&mut state, &config, DimReason::Idle, 10.0).await;
         assert!(state.capture.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_restore_that_fails_is_retried_once_the_display_answers() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("snapshot.json");
+        let mut config = config();
+        config.snapshot_path = Some(path.clone());
+        config.ddc_retry_interval = Duration::from_millis(80);
+
+        let id = BrightnessDeviceId::Ddc {
+            bus: 7,
+            display: "DP-1".into(),
+        };
+        let info = BrightnessDeviceInfo {
+            id: id.clone(),
+            kind: BrightnessKind::ExternalDdc,
+            name: "DP-1".into(),
+            connector: Some("DP-1".into()),
+            ddc_bus: Some(7),
+        };
+        let backend = FakeBrightnessBackend::new("ddcutil", vec![info]).arc();
+        backend.set_value(&id, 66.0).await;
+
+        let service = BrightnessService::with_candidates(
+            Vec::new(),
+            vec![fake_candidate(backend.clone())],
+            Vec::new(),
+            config,
+        );
+        let (commands, command_rx) = async_channel::unbounded();
+        let (event_tx, event_rx) = async_channel::unbounded();
+        let task = tokio::spawn(service.run(command_rx, event_tx));
+
+        wait_for(&event_rx, |event| {
+            matches!(
+                event,
+                Event::Brightness(BrightnessEvent::Snapshot(devices))
+                    if devices.iter().any(|device| device.id == id)
+            )
+        })
+        .await;
+
+        commands
+            .send(BrightnessCommand::Dim {
+                value: 10.0,
+                reason: DimReason::Idle,
+            })
+            .await
+            .unwrap();
+        wait_for(&event_rx, |event| {
+            matches!(
+                event,
+                Event::Brightness(BrightnessEvent::DeviceChanged {
+                    origin: ChangeOrigin::Automatic,
+                    percent: 10.0,
+                    ..
+                })
+            )
+        })
+        .await;
+
+        backend.failing.lock().await.insert(id.clone());
+        commands
+            .send(BrightnessCommand::Restore {
+                reason: DimReason::Idle,
+            })
+            .await
+            .unwrap();
+        wait_for(&event_rx, |event| {
+            matches!(event, Event::Brightness(BrightnessEvent::Restored))
+        })
+        .await;
+        assert!(snapshot::load(&path).await.unwrap().is_some());
+
+        backend.failing.lock().await.remove(&id);
+        wait_for(&event_rx, |event| {
+            matches!(
+                event,
+                Event::Brightness(BrightnessEvent::DeviceChanged {
+                    origin: ChangeOrigin::Restore,
+                    percent: 66.0,
+                    ..
+                })
+            )
+        })
+        .await;
+        wait_for(&event_rx, |event| {
+            matches!(event, Event::Brightness(BrightnessEvent::Restored))
+        })
+        .await;
+        assert_eq!(snapshot::load(&path).await.unwrap(), None);
+
+        drop(commands);
+        task.await.unwrap();
     }
 
     #[tokio::test]

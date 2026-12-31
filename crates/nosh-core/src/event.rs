@@ -15,12 +15,12 @@ use crate::menu::MenuEvent;
 use crate::monitors::MonitorEvent;
 use crate::network::NetworkEvent;
 use crate::notifications::NotificationEvent;
-use crate::panel_feed::PanelFeedEvent;
 use crate::polkit::PolkitEvent;
 use crate::power::PowerEvent;
 use crate::power_profiles::PowerProfilesEvent;
 use crate::session_lock::SessionLockEvent;
 use crate::stats::SystemStatsEvent;
+use crate::temps::TempsEvent;
 use crate::tray::TrayEvent;
 use crate::workspaces::WorkspaceEvent;
 
@@ -33,7 +33,7 @@ pub enum Event {
     Brightness(BrightnessEvent),
     Battery(BatteryEvent),
     SystemStats(SystemStatsEvent),
-    PanelFeed(PanelFeedEvent),
+    Temps(TempsEvent),
     IdleInhibit(IdleInhibitEvent),
     PowerProfiles(PowerProfilesEvent),
     Network(NetworkEvent),
@@ -68,7 +68,7 @@ from_service_event!(
     Brightness(BrightnessEvent),
     Battery(BatteryEvent),
     SystemStats(SystemStatsEvent),
-    PanelFeed(PanelFeedEvent),
+    Temps(TempsEvent),
     IdleInhibit(IdleInhibitEvent),
     PowerProfiles(PowerProfilesEvent),
     Network(NetworkEvent),

@@ -325,11 +325,11 @@ window.CenterPanel {
 }
 
 /* Room temperatures under the calendar */
-.FeedRow {
+.TempsRow {
     margin-top: 0.25em;
 }
 
-.FeedCard {
+.TempsCard {
     min-width: 0;
     min-height: 0;
     padding: 0.375em 0.25em;
@@ -340,50 +340,50 @@ window.CenterPanel {
     box-shadow: none;
 }
 
-.FeedCard:hover {
+.TempsCard:hover {
     background-color: @bar_row_active;
 }
 
 /* An inset ring, so selecting a card does not change its size */
-.FeedCard.selected {
+.TempsCard.selected {
     background-color: @bar_accent_soft;
     box-shadow: inset 0 0 0 0.0625em alpha(@accent_bg_color, 0.55);
 }
 
-.FeedCard.selected .FeedName {
+.TempsCard.selected .TempsName {
     color: @accent_bg_color;
 }
 
-/* History of the selected feed card, filling the rest of the column */
-.FeedGraph {
+/* History of the selected temperature card, filling the rest of the column */
+.TempsGraph {
     margin-top: 0.125em;
     padding: 0.25em 0.375em;
     background-color: @bar_row;
     border-radius: 0.5em 0 0.5em 0;
 }
 
-.FeedGraphLine {
+.TempsGraphLine {
     color: @accent_bg_color;
 }
 
-.FeedGraphLabel {
+.TempsGraphLabel {
     color: @bar_muted;
     font-size: 0.625em;
     font-weight: 600;
 }
 
-.FeedName {
+.TempsName {
     color: @bar_muted;
     font-size: 0.6875em;
     font-weight: 600;
 }
 
-.FeedValue {
+.TempsValue {
     font-size: 1.0625em;
     font-weight: 700;
 }
 
-.FeedEmpty {
+.TempsEmpty {
     color: @bar_muted;
     font-size: 0.8125em;
 }

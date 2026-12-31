@@ -83,7 +83,7 @@ Centre panel:
 - `.CenterPanelClock`, `.CenterPanelDate`
 - `.CenterPanelMedia`, `.CenterPanelNotificationList`
 - `.CalendarGrid`, `.CalendarDay`
-- `.FeedSection`, `.FeedCard`, `.FeedGraph`, and the rest of the [panel feed](panel-feed.md#styling) classes
+- `.TempsSection`, `.TempsCard`, `.TempsName`, `.TempsValue`, `.TempsGraph`, and `.TempsEmpty`
 
 Lock screen:
 

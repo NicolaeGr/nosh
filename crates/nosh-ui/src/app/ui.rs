@@ -7,8 +7,8 @@ use gtk::{gdk, glib};
 use gtk4 as gtk;
 use nosh_core::{
     AuthEvent, BluetoothEvent, Core, Event, KdeConnectEvent, MediaEvent, MenuEvent, MonitorEvent,
-    NetworkEvent, NotificationEvent, PanelFeedEvent, PolkitEvent, PowerEvent, SessionLockCommand,
-    SessionLockEvent,
+    NetworkEvent, NotificationEvent, PolkitEvent, PowerEvent, SessionLockCommand, SessionLockEvent,
+    TempsEvent,
 };
 
 use super::cli::StartupAction;
@@ -281,10 +281,9 @@ impl Ui {
                 tracing::warn!(%message, "a media command failed");
             }
             Event::Media(event) => self.update(|state| state.apply_media(event)),
-            Event::PanelFeed(PanelFeedEvent::Snapshot(snapshot)) => {
-                self.center_panel.set_feed(Some(&snapshot));
+            Event::Temps(TempsEvent::Snapshot(snapshot)) => {
+                self.center_panel.set_temps(Some(&snapshot));
             }
-            Event::PanelFeed(PanelFeedEvent::Unavailable) => self.center_panel.set_feed(None),
             Event::Auth(AuthEvent::Finished(result)) => {
                 self.lock_screen.handle_auth(&result);
             }

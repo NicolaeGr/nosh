@@ -17,7 +17,6 @@ pub mod monitors;
 pub mod network;
 pub mod notifications;
 pub mod origin;
-pub mod panel_feed;
 pub mod paths;
 pub mod polkit;
 pub mod power;
@@ -26,6 +25,7 @@ mod properties;
 mod service;
 pub mod session_lock;
 pub mod stats;
+pub mod temps;
 pub mod tray;
 pub mod workspaces;
 
@@ -122,11 +122,6 @@ pub use notifications::{
     NotificationServiceConfig, NotificationSettings, Urgency,
 };
 pub use origin::ChangeOrigin;
-pub use panel_feed::PanelFeedCommand;
-pub use panel_feed::{
-    load_panel_feed_config, FeedCard, FeedPoint, FeedSnapshot, PanelFeedConfig, PanelFeedEvent,
-    PanelFeedService,
-};
 pub use paths::{HyprlandPaths, NoshPaths};
 pub use polkit::PolkitCommand;
 pub use polkit::{
@@ -159,6 +154,10 @@ pub use stats::{
     cpu_percent, parse_cpu_stat, parse_meminfo, CpuTimes, MemoryInfo, ProcStatsSource, StatsSource,
     StatsSourceRef, SystemStats, SystemStatsService, SystemStatsServiceConfig, DEFAULT_INTERVAL,
     MEMINFO_PATH, STAT_PATH,
+};
+pub use temps::{
+    load_temps_config, TemperatureCard, TemperaturePoint, TemperatureSnapshot, TempsCommand,
+    TempsConfig, TempsEvent, TempsService, TEMPERATURE_WINDOW,
 };
 pub use tray::TrayCommand;
 pub use tray::TrayEvent;

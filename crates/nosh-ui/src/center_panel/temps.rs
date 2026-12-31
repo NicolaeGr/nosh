@@ -5,7 +5,7 @@ use std::time::{Duration, SystemTime};
 
 use gtk::prelude::*;
 use gtk4 as gtk;
-use nosh_core::{FeedCard, FeedPoint, FeedSnapshot};
+use nosh_core::{TemperatureCard, TemperaturePoint, TemperatureSnapshot};
 
 use super::calendar::CalendarView;
 
@@ -19,32 +19,30 @@ const GRAPH_PAD_Y: f64 = 3.0;
 
 const GRAPH_MIN_SPAN: f64 = 0.5;
 
-/// One feed card button. Its click handler reads the card it shows from
-/// `card`, so the button outlives the snapshot that created it.
-pub(super) struct FeedCardWidgets {
+pub(super) struct TempCard {
     pub(super) button: gtk::Button,
     name: gtk::Label,
     value: gtk::Label,
     card: Rc<RefCell<(String, String)>>,
 }
 
-impl FeedCardWidgets {
+impl TempCard {
     pub(super) fn new(view: &Rc<CalendarView>) -> Self {
         let button = gtk::Button::new();
-        button.add_css_class("FeedCard");
+        button.add_css_class("TempsCard");
         button.set_focus_on_click(false);
 
         let body = gtk::Box::new(gtk::Orientation::Vertical, 1);
 
         let name = gtk::Label::new(None);
-        name.add_css_class("FeedName");
+        name.add_css_class("TempsName");
         name.set_ellipsize(gtk::pango::EllipsizeMode::End);
         name.set_max_width_chars(1);
         name.set_hexpand(true);
         body.append(&name);
 
         let value = gtk::Label::new(None);
-        value.add_css_class("FeedValue");
+        value.add_css_class("TempsValue");
         value.set_ellipsize(gtk::pango::EllipsizeMode::End);
         body.append(&value);
         button.set_child(Some(&body));
@@ -73,7 +71,7 @@ impl FeedCardWidgets {
         }
     }
 
-    pub(super) fn show(&self, card: &FeedCard) {
+    pub(super) fn show(&self, card: &TemperatureCard) {
         let tooltip = card
             .tooltip
             .clone()
@@ -85,7 +83,7 @@ impl FeedCardWidgets {
     }
 }
 
-pub(super) struct FeedGraph {
+pub(super) struct TempGraph {
     root: gtk::Overlay,
     area: gtk::DrawingArea,
     max: gtk::Label,
@@ -95,7 +93,7 @@ pub(super) struct FeedGraph {
 }
 
 struct GraphData {
-    history: HashMap<String, Vec<FeedPoint>>,
+    history: HashMap<String, Vec<TemperaturePoint>>,
     selected: Option<(String, String)>,
     window: Duration,
     unit: String,
@@ -106,7 +104,7 @@ impl Default for GraphData {
         Self {
             history: HashMap::new(),
             selected: None,
-            window: nosh_core::panel_feed::DEFAULT_WINDOW,
+            window: nosh_core::TEMPERATURE_WINDOW,
             unit: String::new(),
         }
     }
@@ -124,8 +122,7 @@ impl GraphData {
         else {
             return Vec::new();
         };
-        // A point a little after now (the script's clock may run ahead) sits
-        // on the right edge; one further ahead would draw past the plot.
+        // Tolerate slight sensor clock skew at the right edge.
         let latest = self.window + FUTURE_TOLERANCE;
         points
             .iter()
@@ -137,10 +134,10 @@ impl GraphData {
     }
 }
 
-impl FeedGraph {
+impl TempGraph {
     pub(super) fn new() -> Rc<Self> {
         let area = gtk::DrawingArea::new();
-        area.add_css_class("FeedGraphLine");
+        area.add_css_class("TempsGraphLine");
         area.set_size_request(-1, GRAPH_MIN_HEIGHT);
         area.set_vexpand(true);
 
@@ -152,13 +149,13 @@ impl FeedGraph {
             label.set_can_target(false);
             label
         };
-        let max = label("FeedGraphLabel", gtk::Align::Start);
-        let min = label("FeedGraphLabel", gtk::Align::End);
-        let empty = label("FeedEmpty", gtk::Align::Center);
+        let max = label("TempsGraphLabel", gtk::Align::Start);
+        let min = label("TempsGraphLabel", gtk::Align::End);
+        let empty = label("TempsEmpty", gtk::Align::Center);
         empty.set_halign(gtk::Align::Center);
 
         let root = gtk::Overlay::new();
-        root.add_css_class("FeedGraph");
+        root.add_css_class("TempsGraph");
         root.set_vexpand(true);
         root.set_child(Some(&area));
         root.add_overlay(&max);
@@ -210,7 +207,7 @@ impl FeedGraph {
         self.refresh();
     }
 
-    pub(super) fn set_snapshot(&self, snapshot: &FeedSnapshot, shown: &[FeedCard]) {
+    pub(super) fn set_snapshot(&self, snapshot: &TemperatureSnapshot, shown: &[TemperatureCard]) {
         {
             let mut data = self.data.borrow_mut();
             data.history = shown
@@ -347,7 +344,7 @@ mod tests {
     #[test]
     fn graph_points_stay_inside_the_window() {
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(10_000);
-        let at = |offset: i64| FeedPoint {
+        let at = |offset: i64| TemperaturePoint {
             at: SystemTime::UNIX_EPOCH
                 + Duration::from_secs(10_000_u64.saturating_add_signed(offset)),
             value: offset as f64,

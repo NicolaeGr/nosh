@@ -4,14 +4,14 @@ use std::rc::Rc;
 use gtk::glib;
 use gtk::prelude::*;
 use gtk4 as gtk;
-use nosh_core::FeedSnapshot;
+use nosh_core::TemperatureSnapshot;
 
-use super::feed::{FeedCardWidgets, FeedGraph};
 use super::section_title;
+use super::temps::{TempCard, TempGraph};
 
 const DAY_CELL: i32 = 21;
 
-const FEED_CARDS: usize = 3;
+const TEMP_CARDS: usize = 3;
 
 pub(super) struct CalendarView {
     root: gtk::Box,
@@ -20,12 +20,12 @@ pub(super) struct CalendarView {
     date: gtk::Label,
     month_label: gtk::Label,
     grid_slot: gtk::Box,
-    feed: gtk::Box,
-    feed_title: gtk::Label,
+    temps: gtk::Box,
+    temps_title: gtk::Label,
     cards: gtk::Box,
-    pub(super) card_widgets: RefCell<Vec<FeedCardWidgets>>,
+    pub(super) card_widgets: RefCell<Vec<TempCard>>,
     cards_empty: gtk::Label,
-    pub(super) graph: Rc<FeedGraph>,
+    pub(super) graph: Rc<TempGraph>,
     offset: Cell<i32>,
 }
 
@@ -53,26 +53,26 @@ impl CalendarView {
         let grid_slot = gtk::Box::new(gtk::Orientation::Vertical, 0);
         root.append(&grid_slot);
 
-        let feed = gtk::Box::new(gtk::Orientation::Vertical, 5);
-        feed.add_css_class("FeedSection");
-        feed.set_vexpand(true);
-        feed.set_visible(false);
+        let temps = gtk::Box::new(gtk::Orientation::Vertical, 5);
+        temps.add_css_class("TempsSection");
+        temps.set_vexpand(true);
+        temps.set_visible(false);
 
-        let feed_title = section_title("");
-        feed_title.set_margin_top(4);
-        feed.append(&feed_title);
+        let temps_title = section_title("");
+        temps_title.set_margin_top(4);
+        temps.append(&temps_title);
 
         let cards = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-        cards.add_css_class("FeedRow");
+        cards.add_css_class("TempsRow");
         cards.set_homogeneous(true);
-        feed.append(&cards);
+        temps.append(&cards);
         let cards_empty = gtk::Label::new(None);
-        cards_empty.add_css_class("FeedEmpty");
+        cards_empty.add_css_class("TempsEmpty");
         cards_empty.set_xalign(0.0);
 
-        let graph = FeedGraph::new();
-        feed.append(graph.widget());
-        root.append(&feed);
+        let graph = TempGraph::new();
+        temps.append(graph.widget());
+        root.append(&temps);
 
         let month_click = month_label.clone();
         let view = Rc::new(Self {
@@ -80,8 +80,8 @@ impl CalendarView {
             date,
             month_label,
             grid_slot,
-            feed,
-            feed_title,
+            temps,
+            temps_title,
             cards,
             card_widgets: RefCell::new(Vec::new()),
             cards_empty,
@@ -126,17 +126,16 @@ impl CalendarView {
         &self.root
     }
 
-    /// `None` means the script is not running. The selected card stays
-    /// selected while it is listed, and the first card is selected otherwise.
-    pub(super) fn set_feed(self: &Rc<Self>, snapshot: Option<&FeedSnapshot>) {
-        self.feed.set_visible(true);
+    /// Keep the selected room while it remains available.
+    pub(super) fn set_temps(self: &Rc<Self>, snapshot: Option<&TemperatureSnapshot>) {
+        self.temps.set_visible(true);
 
         let title = snapshot.and_then(|snapshot| snapshot.title.as_deref());
-        self.feed_title.set_text(title.unwrap_or_default());
-        self.feed_title.set_visible(title.is_some());
+        self.temps_title.set_text(title.unwrap_or_default());
+        self.temps_title.set_visible(title.is_some());
 
         let cards = snapshot
-            .map(|snapshot| &snapshot.cards[..snapshot.cards.len().min(FEED_CARDS)])
+            .map(|snapshot| &snapshot.cards[..snapshot.cards.len().min(TEMP_CARDS)])
             .unwrap_or_default();
         let has_history = cards.iter().any(|card| !card.history.is_empty());
         self.graph.widget().set_visible(has_history);
@@ -175,7 +174,7 @@ impl CalendarView {
             }
         }
         while widgets.len() < cards.len() {
-            let card = FeedCardWidgets::new(self);
+            let card = TempCard::new(self);
             self.cards.append(&card.button);
             widgets.push(card);
         }

@@ -35,9 +35,6 @@ use crate::network::service::{NetworkService, NetworkServiceConfig};
 use crate::network::NetworkCommand;
 use crate::notifications::service::{NotificationService, NotificationServiceConfig};
 use crate::notifications::NotificationCommand;
-use crate::panel_feed::{
-    load_panel_feed_config, PanelFeedCommand, PanelFeedConfig, PanelFeedService,
-};
 use crate::polkit::service::PolkitService;
 use crate::polkit::PolkitCommand;
 use crate::power::model::PowerAction;
@@ -47,6 +44,7 @@ use crate::power_profiles::PowerProfileCommand;
 use crate::session_lock::service::SessionLockService;
 use crate::session_lock::SessionLockCommand;
 use crate::stats::service::{SystemStatsService, SystemStatsServiceConfig};
+use crate::temps::{load_temps_config, TempsCommand, TempsConfig, TempsService};
 use crate::tray::service::{TrayService, TrayServiceConfig};
 use crate::tray::TrayCommand;
 use crate::workspaces::service::{WorkspaceService, WorkspaceServiceConfig};
@@ -60,7 +58,7 @@ pub struct CoreSettings {
     pub brightness: BrightnessServiceConfig,
     pub battery: BatteryServiceConfig,
     pub stats: SystemStatsServiceConfig,
-    pub panel_feed: PanelFeedConfig,
+    pub temps: TempsConfig,
     pub idle_inhibit: IdleInhibitServiceConfig,
     pub power_profiles: PowerProfilesServiceConfig,
     pub network: NetworkServiceConfig,
@@ -98,10 +96,10 @@ impl Core {
                     Ok(config) => settings.menu.menus = Some(config.menus),
                     Err(error) => tracing::error!(%error, "the menu config could not be loaded"),
                 }
-                match load_panel_feed_config(&paths.config_dir) {
-                    Ok(config) => settings.panel_feed = config,
+                match load_temps_config(&paths.config_dir) {
+                    Ok(config) => settings.temps = config,
                     Err(error) => {
-                        tracing::error!(%error, "the panel feed config could not be loaded")
+                        tracing::error!(%error, "the temps config could not be loaded")
                     }
                 }
                 settings.menu.paths = Some(paths.clone());
@@ -132,7 +130,7 @@ impl Core {
         let (brightness_commands, brightness_receiver) = queue();
         let (battery_commands, battery_receiver) = queue();
         let (stats_commands, stats_receiver) = queue();
-        let (panel_feed_commands, panel_feed_receiver) = queue();
+        let (temps_commands, temps_receiver) = queue();
         let (idle_inhibit_commands, idle_inhibit_receiver) = queue();
         let (power_profiles_commands, power_profiles_receiver) = queue();
         let (network_commands, network_receiver) = queue();
@@ -164,7 +162,7 @@ impl Core {
             auth: auth_commands,
             polkit: polkit_commands,
             power: power_commands,
-            panel_feed: panel_feed_commands,
+            temps: temps_commands,
             session_lock: session_lock_commands,
             passive: [battery_commands, stats_commands],
         };
@@ -213,9 +211,8 @@ impl Core {
                                 .run(stats_receiver, events.clone()),
                         ),
                         spawn_service(
-                            "panel_feed",
-                            PanelFeedService::new(settings.panel_feed)
-                                .run(panel_feed_receiver, events.clone()),
+                            "temps",
+                            TempsService::new(settings.temps).run(temps_receiver, events.clone()),
                         ),
                         spawn_service(
                             "idle_inhibit",
@@ -380,7 +377,7 @@ struct ServiceSenders {
     auth: Sender<AuthCommand>,
     polkit: Sender<PolkitCommand>,
     power: Sender<PowerAction>,
-    panel_feed: Sender<PanelFeedCommand>,
+    temps: Sender<TempsCommand>,
     session_lock: Sender<SessionLockCommand>,
     passive: [Sender<Infallible>; 2],
 }
@@ -425,7 +422,7 @@ impl ServiceSenders {
             Command::Auth(command) => enqueue(&self.auth, "auth", command),
             Command::Polkit(command) => enqueue(&self.polkit, "polkit", command),
             Command::Power(action) => enqueue(&self.power, "power", action),
-            Command::PanelFeed(command) => enqueue(&self.panel_feed, "panel_feed", command),
+            Command::Temps(command) => enqueue(&self.temps, "temps", command),
             Command::SessionLock(command) => enqueue(&self.session_lock, "session_lock", command),
         }
     }
@@ -447,7 +444,7 @@ impl ServiceSenders {
         self.auth.close();
         self.polkit.close();
         self.power.close();
-        self.panel_feed.close();
+        self.temps.close();
         self.session_lock.close();
         for sender in &self.passive {
             sender.close();
@@ -495,7 +492,7 @@ mod tests {
             auth: channel!(),
             polkit: channel!(),
             power,
-            panel_feed: channel!(),
+            temps: channel!(),
             session_lock: channel!(),
             passive: [channel!(), channel!()],
         };

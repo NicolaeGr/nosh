@@ -9,11 +9,11 @@ use crate::menu::MenuCommand;
 use crate::monitors::MonitorCommand;
 use crate::network::NetworkCommand;
 use crate::notifications::NotificationCommand;
-use crate::panel_feed::PanelFeedCommand;
 use crate::polkit::PolkitCommand;
 use crate::power::PowerAction;
 use crate::power_profiles::PowerProfileCommand;
 use crate::session_lock::SessionLockCommand;
+use crate::temps::TempsCommand;
 use crate::tray::TrayCommand;
 use crate::workspaces::WorkspaceCommand;
 
@@ -35,7 +35,7 @@ pub enum Command {
     Auth(AuthCommand),
     Polkit(PolkitCommand),
     Power(PowerAction),
-    PanelFeed(PanelFeedCommand),
+    Temps(TempsCommand),
     SessionLock(SessionLockCommand),
 }
 
@@ -68,6 +68,6 @@ from_service_command!(
     Auth(AuthCommand),
     Polkit(PolkitCommand),
     Power(PowerAction),
-    PanelFeed(PanelFeedCommand),
+    Temps(TempsCommand),
     SessionLock(SessionLockCommand),
 );

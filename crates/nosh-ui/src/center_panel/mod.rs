@@ -1,9 +1,9 @@
 mod art;
 mod calendar;
-mod feed;
 mod marquee;
 mod media;
 mod notifications;
+mod temps;
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -14,7 +14,7 @@ use gtk::glib;
 use gtk::prelude::*;
 use gtk4 as gtk;
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
-use nosh_core::{Core, FeedSnapshot, MediaModel, PanelFeedCommand};
+use nosh_core::{Core, MediaModel, TemperatureSnapshot, TempsCommand};
 
 use crate::notifications::NotificationHistory;
 use calendar::CalendarView;
@@ -268,8 +268,8 @@ impl CenterPanelWindow {
         finish_close(inner);
     }
 
-    pub fn set_feed(&self, snapshot: Option<&FeedSnapshot>) {
-        self.inner.calendar.set_feed(snapshot);
+    pub fn set_temps(&self, snapshot: Option<&TemperatureSnapshot>) {
+        self.inner.calendar.set_temps(snapshot);
     }
 
     pub fn refresh_notifications(&self) {
@@ -347,7 +347,7 @@ impl CenterPanelWindow {
         self.inner.media.add_css_class("is-open");
         self.inner.stack.set_visible_child_name(tab_name(tab));
         self.inner.calendar.render();
-        self.inner.core.send(PanelFeedCommand::Opened);
+        self.inner.core.send(TempsCommand::Refresh);
         self.inner.notifications_view.refresh();
         *self.inner.restore.borrow_mut() = Some(Box::new(restore));
 
@@ -478,7 +478,6 @@ fn close_window(inner: &Rc<Inner>) {
 
 fn begin_close(inner: &Rc<Inner>) -> u64 {
     inner.state.set(State::Closing);
-    inner.core.send(PanelFeedCommand::Closed);
     inner.content.set_can_target(false);
     inner.clock.set_can_target(false);
     inner.media.set_can_target(false);
